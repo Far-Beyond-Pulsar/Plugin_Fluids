@@ -1,0 +1,285 @@
+# The integer column kernel
+
+This kernel steps liquids in columns. It is `fluids.md` section 3.3's
+"Columns" row and phase f1 step 2. This file derives what the kernel computes,
+its stability bound, what integer truncation does to it, how flux
+quantisation is handled, and the design of segments. The derivation came
+before the tests. The tests assert the properties derived here, and each
+test states its expected value's derivation.
+
+Units are in `UNITS.md`. Below, every height and amount is in the level's
+amount units (`delta / 4^L` of depth on a cell of the level). A segment's
+depth is therefore its amount.
+
+## 1. State
+
+The layout is a column, a segment, then a link.
+
+- **Segment**: a vertical interval of one column, `floor < ceiling`, holding
+  an amount `V >= 0`. An open segment has no ceiling. A heightfield column is
+  one open segment. A cave under an overhang is a second segment above or
+  below it.
+- **Link**: a face between two horizontally adjacent columns, joining
+  segment `a` on its minus side to segment `b` on its plus side, wherever
+  their intervals overlap. Its opening is `[zf, zc)` with
+  `zf = max(floor_a, floor_b)` and `zc = min(ceil_a, ceil_b)`. A link carries:
+  - a Courant velocity `c` (Q60, positive from `a` to `b`);
+  - a flux remainder `r` (Q60);
+  - the last step's integer flux `F`.
+
+A flat heightfield grid is the special case of one segment a column and
+one link a face. A closed wall is no link. A reservoir (fixed level) is a
+segment whose amount is reset to its prescribed value after every step,
+with the difference booked in the ledger.
+
+## 2. The scheme
+
+This is the conservative staggered scheme of Stelling and Duinmeijer (2003),
+the bulk solver of Jeschke and Wojtan (2023, appendix A), in Courant units.
+It adds Audusse et al.'s (2004) hydrostatic reconstruction at every link and
+replaces Chentanez and Müller's (2010) overshoot clamps with an exact outflow
+limiter. One step reads the old state and writes the new one. It has three
+phases, and each phase reads only the outputs of the phase before it:
+
+**Phase A, the pressure head of each segment.**
+
+```
+P = floor + V                          if V <= cap = ceiling - floor (free surface)
+P = ceiling + (V - cap) * K            if V >  cap (full: the slot, section 6)
+```
+
+**Phase B, momentum at each link.** Reconstruct the head on each side of
+the opening (Audusse):
+
+```
+Pa* = max(P_a, zf)      Pb* = max(P_b, zf)
+ha* = min(Pa*, zc) - zf hb* = min(Pb*, zc) - zf        (flow depths in the opening)
+dP  = Pb* - Pa*
+```
+
+Then:
+
+```
+c' = c - G dP                                       (gravity: G = g dt^2 / dx^2 per unit)
+       + sum_k w_k (c_k - c)                        (momentum-conservative advection)
+       - friction
+```
+
+then the static rule (section 5) and the clamp `|c'| <= 1/2`.
+
+Advection is Stelling and Duinmeijer's momentum-conservative form. Its
+continuous form is
+
+```
+h du/dt + d(q u)/dx - u dq/dx = 0
+```
+
+Evaluated at the face, with upwind `u` at cell centres and cell-centre
+fluxes `q_i = (q_{i-1/2} + q_{i+1/2}) / 2`, this gives, for a face with
+`a` behind and `b` ahead:
+
+```
+du/dt = [ max(q_a, 0) (u_back - u) + max(-q_b, 0) (u_fwd - u) ] / (h dx)
+```
+
+The same holds across the face's row in the cross direction. In Courant
+units, with fluxes `F` in amount a step, the weights are
+`w_k = m_k / (2 h_bar)`, where:
+
+- `m_back = max(F_back + F, 0)`;
+- `m_fwd = max(-(F + F_fwd), 0)`;
+- `m_down = max(F^y` of the two cross faces on the low side, summed`, 0)`;
+- `m_up` is the same on the high side, negated;
+- `h_bar = (ha* + hb*) / 2`.
+
+The neighbour links are the same-axis link into `a`, the link out of `b`,
+and the parallel links one row down and up. Where a column has several
+segments, each is the link with the largest opening overlap. A missing
+neighbour (a wall) reads as zero.
+
+**Phase C, flux at each link.** The upwind segment is `a` if `c' > 0`,
+otherwise `b`:
+
+```
+X = h_up* c' + r            (i128, Q60)
+F = trunc(X / 2^60)         (integer amount, toward zero)
+r' = X - F 2^60
+```
+
+**Phase D, outflow limit and apply.** Each segment sums its outgoing raw
+fluxes `O`. If `O > V`, every outgoing flux of that segment becomes
+`floor(F V / O)` and its remainder is cleared, so the sum is at most `V`.
+Then `V' = V - outflow + inflow`.
+
+Every phase is a pure function of the previous phase's arrays. Each link's
+flux is one integer, subtracted from `a` and added to `b`, and phase D
+gathers it with integer addition, which is associative. So the result does
+not depend on the order of links, segments or tiles, or on the number of
+threads (gate 5).
+
+## 3. Properties derived from the scheme
+
+**Exact conservation.** A link's flux `F` is one integer: `V_a` loses it
+and `V_b` gains it. A reservoir's correction goes to the ledger. So
+`sum V + boundary ledger` is invariant (gate 2).
+
+**Positivity.** Phase D makes outgoing fluxes total at most `V`, so
+`V' >= 0` for any `dt`.
+
+**Lake at rest (well balanced), gate 1.** Take a state with every wet
+segment at the same `P = eta`, every dry segment's floor at or above `eta`,
+`c = 0`, `r = 0` and `F = 0`. Consider every link:
+
+- Both sides wet: `Pa* = Pb* = eta`.
+- One side dry with its floor above `eta`: then `zf >= that floor > eta`, so
+  `Pa* = Pb* = zf`.
+- Both sides dry: `Pa* = Pb* = zf`.
+
+So `dP = 0` exactly, being integers. Advection is zero because every
+`m_k = 0`. Friction is zero at `c = 0`. So `c' = 0`, `X = 0`, `F = 0`, and the
+state is a fixed point bit for bit. A cell-centred scheme without
+reconstruction would see `P_dry - P_wet = floor - eta` at an island's shore
+and push water uphill. Reconstruction against the opening's floor `zf` is
+what removes it.
+
+**Gravity waves.** Linearised about depth `H` (`F = H c`), the
+continuity–momentum pair is forward–backward on a C-grid:
+`V' = V - H (c'_{i+1/2} - c'_{i-1/2})`, `c' = c - G (V_{i+1} - V_i)`. Its
+dispersion relation is
+
+```
+sin(omega dt / 2) = nu sin(k dx / 2),   nu = sqrt(G H) = sqrt(g H) dt / dx
+```
+
+It is neutrally stable for `nu <= 1` in 1D and for `nu sqrt(2) <= 1` in 2D.
+Gate 4 checks the sloshing period against this relation, and against the
+continuous `T = 2 L / sqrt(g H)` to within the relation's offset
+`(k dx)^2 (1 - nu^2) / 24`.
+
+## 4. Stability bound
+
+- **Waves**: `sqrt(g h) dt / dx <= 1/sqrt(2)` (2D forward–backward).
+- **Advection**: `c'_adv = (1 - sum w) c + sum w_k c_k`. If `sum m_k > 2 h_bar`,
+  the weights are divided by `sum m_k` instead, so `sum w <= 1` always. The
+  update is then a convex combination, which cannot create a new extremum of
+  `c`: monotone, unconditionally.
+- **Velocity**: `|c| <= 1/2`. Upwind transport needs `|cx| + |cy| <= 1`. The
+  clamp is a guard; the step policy keeps a correctly stepped flow
+  under it.
+- **Positivity**: unconditional, from the outflow limiter.
+
+**Step policy** (the caller's, per level): choose substeps `n` so that
+`(|u| + sqrt(g h)) dt / dx <= 1/2` over the awake columns. This covers both
+the wave bound and the clamp, since at a dry front (Ritter) `u = 2 sqrt(g h0)`
+and `sqrt(g h) = 0`. The tests choose `n` this way.
+
+## 5. Integer truncation and flux quantisation
+
+Truncation sources, and what each does:
+
+1. **Gravity increment** rounded to the nearest Q60 count, symmetric. Error
+   at most 2^-61 of a cell a step, relative error in `G` 2^-61.
+2. **Advection increment** truncated toward zero. Under 1 count a step.
+   Toward zero is dissipative, never amplifying.
+3. **Flux** truncated to an integer, with the fraction carried in `r`.
+
+Without (3)'s remainder, a face whose `h c` stays below one unit a step
+would move nothing for ever, even with momentum. Take a 1 mm film at
+level 0 (16 units): it needs `c >= 1/16`, which is 3.75 m/s with
+`dt = 1/240 s`, before a single unit moves. The water would be "sticky".
+With the remainder the delivered flux is the time integral of `h c` to
+within one unit, at any velocity.
+
+**Rest and the residual slope.** Amounts are integers, so two cells of a
+lake cannot hold equal levels unless their total divides evenly. An exact
+gravity force would then never stop: an odd unit rocks between two cells
+for ever, the fluxes are never zero, and a tile could never sleep. The
+discrete potential energy settles it. Moving the top unit of a column at
+`P_h` onto a neighbour at `P_l` changes the potential by
+`(P_l + 1/2) - (P_h - 1/2) = 1 - dP` (in `g` times unit squared). So a
+transfer lowers the energy only if `dP > 1`, and at `|dP| <= 1` no single
+transfer can.
+
+The rule (phase B, "static"): if `|dP| <= 1` and the face's kinetic energy
+after the step is below one unit lifted one unit, `c' = 0` and `r' = 0`.
+In Courant units that energy condition is `h_bar c'^2 < 2 G`.
+
+- A face at rest with `|dP| <= 1` stays at rest. It would gain `c' = G`,
+  and `h_bar G^2 < 2 G` holds whenever `nu^2 = G h_bar < 2`, which the step
+  policy always gives.
+- A moving face keeps the exact force at every `dP`. A seiche of 4 units a
+  face is not damped by a dead band.
+- Every state with all `|dP| <= 1` is at rest, so a rest state exists for
+  any total. Two basins that equalise can hold zero flux (gate 6).
+
+The residual this can leave is at most one unit of head a face. That is a
+slope of `(delta / 4^L) / dx_L = 2^-12 / 8^L` (0.24 mm a metre at the 0.25 m
+level, 30 micrometres a metre at 0.5 m). A surface tilted by 2.4e-4 rad turns a
+reflection by 0.03 degrees, under the eye's acuity at any distance. The
+presentation tier draws its own surface over the cells in any case. A
+smooth tilt larger than this can freeze only if every face of it is under
+one unit at the moment its velocity is under the energy quantum. A flow is
+stopped only below `u = delta_L sqrt(2 g / h)`: 0.27 mm/s at 1 m depth at
+level 0.
+
+The tests do not assume a tilt never forms. Gate 6 measures the residual
+spread of two equalised basins and reports it against this bound.
+
+## 6. Segments: a full segment's pressure head
+
+A segment under a ceiling that is full no longer has a free surface. Its
+pressure is set by the water around it (a submerged passage under a wall),
+not by its own amount. Water is incompressible, so the head of a full
+region is a Lagrange multiplier of `V <= cap`. Four ways to get it:
+
+| Option | How | Cost | Breaks |
+|---|---|---|---|
+| Pressure Poisson / projection over each confined region | Solve for the head that keeps every full segment at `cap` | A global implicit solve each step, over regions that merge and split | Not local, not cheap. Exact integer solves need iteration to convergence, so bit-identical results across thread counts need a fixed iteration order and count. |
+| Semi-implicit subgrid (Casulli 2009, Casulli and Stelling 2011) | A mildly nonlinear system in the heads, `V(head)` capped at `cap`, solved by nested Newton | One sparse solve a step, large `dt` | The best published treatment of free and pressurised flow in one model, and implicit. It needs a linear solver in the kernel and gives up locality. It belongs with a later implicit coarse-level stepper, not the explicit tile kernel. |
+| Two-component pressure (Vasconcelos et al. 2006) | Like a slot, but lets a full conduit's head fall below its crown (sub-atmospheric) | Local, explicit | Needs an elastic pipe-wall model for the negative branch. A siphon is the case it adds. |
+| **Preissmann slot** | A narrow vertical slot above the ceiling: amount above `cap` raises the head by `K` per unit | Local, explicit: it is the same kernel | Pressure waves travel at a finite speed set by the slot, not at the speed of sound. No sub-atmospheric heads. |
+
+**Choice: the slot, its width derived from the step's Courant limit.** It is
+the only option that keeps the tile kernel local, explicit and integer, with
+the order independence of section 2. A full segment is then just a segment
+whose head rises steeply with amount. The links, fluxes, ledger and
+reconstruction are unchanged. A cell joined to the world by a passage, as
+in gate 6, has the same code path as a lake.
+
+**Slot width.** Linearised, a full segment of height `H` with head
+`P = ceiling + K (V - cap)` carries waves at `a^2 = g K H` (in the units
+above, Courant `sqrt(G K H)`). The slot is set to the step's Courant target,
+`K = floor(1 / (4 G H))`, so `sqrt(G K H) <= 1/2`. This is the stiffest slot
+the explicit step can carry. A wider slot (smaller `K`) would store more
+water above the crown and give slower, less accurate pressure transients for
+no gain. A narrower slot would be unstable. `K` follows from `G` and `H`
+and is not tuned.
+
+**Error.** The steady state is exact: at rest, heads are equal across every
+link (`|dP| <= 1`), full or not, so two basins under a wall reach the
+level they would with a rigid pipe. The water stored above the crown is
+`(head - ceiling) / K` units a full segment. It is counted in the amount
+and so in the total, and the presentation draws the segment as full.
+Transients are wrong in one way: a pressure change crosses a confined
+region at `dx / (2 dt)` instead of the speed of sound, so a long pipe
+responds `L / (dx/(2dt))` late. A siphon (head below the crown) is not
+represented. A full segment that loses amount becomes a free surface
+with an air pocket at its top.
+
+**Links under a ceiling.** The opening `[zf, zc)` bounds the flow depth:
+`h* = min(P*, zc) - zf`. A passage whose upstream head is above its roof
+flows with its full height. Reconstruction uses `zf` as for an open link.
+A pressurised passage at rest between two basins at the same level has
+`Pa* = Pb*` and zero force, as an open face does.
+
+## 7. What this kernel does not do (later steps)
+
+- **Tiles, sleep, levels, the hierarchy**: step 3. The kernel's arrays are
+  one tile set at one level, and the gate's grids are one tile.
+- **Solids answering floors and ceilings**: step 4. The tests build segments
+  by hand.
+- **Friction law**: Chézy, `du/dt = -g u |u| / (C^2 h)`. Manning's depth
+  dependence (`C = h^(1/6) / n`) needs an integer root and comes with
+  substances.
+- **Coriolis, wind stress, metric terms of a cube-sphere chart**: f3/f4.
+- **Sub-atmospheric pressure in full segments**: not represented (section 6).

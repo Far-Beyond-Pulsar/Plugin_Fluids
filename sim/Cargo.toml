@@ -1,0 +1,19 @@
+[workspace]
+members = ["."]
+resolver = "3"
+
+[package]
+name = "fluids_sim"
+version = "0.1.0"
+edition = "2024"
+description = "Exact integer fluid state and kernels (columns for liquids)."
+publish = false
+
+[dependencies]
+
+[profile.release]
+debug = 1
+
+[lints.clippy]
+float_arithmetic = "deny"
+float_cmp = "deny"
