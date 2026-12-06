@@ -56,7 +56,7 @@
 //! segment's height, not the deepest head. And friction is not the main
 //! loss: the chamber's last motion is a circulation around a ring of full
 //! segments whose neighbours already rest, and the momentum-conservative
-//! advection (KERNEL.md section 3) relaxes such a face toward its resting
+//! advection (KERNEL.md section 2) relaxes such a face toward its resting
 //! neighbours by `h_up / (2 h_bar)`, a half, of the difference a step, a
 //! linear decay. An estimate of the ring's tail from that rate is 28,600
 //! steps against the 9,500 measured after the last larger motion.

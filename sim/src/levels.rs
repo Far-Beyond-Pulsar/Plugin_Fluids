@@ -150,7 +150,8 @@ mod tests {
                 assert!(parent.1 < unit(level + 1));
                 assert_eq!(join(parent.0, parent.1, level + 1), sum);
 
-                let weights: [u32; 4] = std::array::from_fn(|_| (next() >> 32) as u32 >> (next() % 33));
+                let weights: [u32; 4] =
+                    std::array::from_fn(|_| ((next() >> 32) as u32).checked_shr((next() % 33) as u32).unwrap_or(0));
                 let kids = refine(parent, level, weights);
                 let back: i128 = kids.iter().map(|&(v, r)| join(v, r, level)).sum();
                 assert_eq!(back, sum);

@@ -30,7 +30,7 @@ use crate::kernel::{
     self, LinkIn, NC_BACK, NC_DOWN, NC_FWD, NC_UP, NF_A_HI, NF_A_LO, NF_B_HI, NF_B_LO, NF_BACK, NF_FWD, Side,
 };
 use crate::levels;
-use crate::units::{C_SHIFT, CT_SHIFT, HEIGHT_LIMIT, LevelConsts, OPEN};
+use crate::units::{HEIGHT_LIMIT, LevelConsts, OPEN};
 
 /// Columns on a tile's side (KERNEL.md section 8, "Tile size").
 pub const TILE: usize = 32;
@@ -92,11 +92,6 @@ pub struct TileSummary {
     pub moved: bool,
     /// The largest `|c|` (Q62) on a link the tile owns.
     pub max_speed: u64,
-    /// `sum 2 h_bar c_t^2` over the tile's links (`c_t` the transport
-    /// velocity, so Q60), saturating: twice the kinetic energy in `G` times
-    /// level units (the rest rule compares one link's `h_bar c^2` with
-    /// `G band`).
-    pub kinetic: u128,
 }
 
 /// How a step visits its tiles. Every schedule gives the same bits.
@@ -484,22 +479,11 @@ fn dense_links<const Y: bool>(win: &mut Window, k: &LevelConsts, (x0, x1): (usiz
     }
 }
 
-/// `2 h_bar` of a link (the reconstructed depths in its opening).
-#[inline(always)]
-fn h2(zf: i32, zc: i32, pa: i32, pb: i32) -> i64 {
-    (i64::from(pa.max(zf).min(zc)) - i64::from(zf)) + (i64::from(pb.max(zf).min(zc)) - i64::from(zf))
-}
-
 /// Adds one owned link's new state to a tile's summary.
 #[inline(always)]
-fn summarise(s: &mut TileSummary, c: i64, f: i32, h2: i64) {
+fn summarise(s: &mut TileSummary, c: i64, f: i32) {
     s.moved |= f != 0;
-    let m = c.unsigned_abs();
-    s.max_speed = s.max_speed.max(m);
-    let ct = m >> (C_SHIFT - CT_SHIFT);
-    if ct != 0 {
-        s.kinetic = s.kinetic.saturating_add(u128::from(ct * ct) * h2.max(0) as u128);
-    }
+    s.max_speed = s.max_speed.max(c.unsigned_abs());
 }
 
 /// What one tile's step booked.
@@ -729,8 +713,6 @@ fn step_tile(
             run(&win.fr, q0, t),
             run(&win.fr, n + q0, t),
         );
-        let (fl, fl_e, fl_n) = (run(&win.fl, q0, t), run(&win.fl, q0 + 1, t), run(&win.fl, q0 + w, t));
-        let (hd, hd_e, hd_n) = (run(&win.hd, q0, t), run(&win.hd, q0 + 1, t), run(&win.hd, q0 + w, t));
         let i0 = ly * t;
         let (ov, ocx, ofx, orx) = (
             run_mut(&mut out.v, i0, t),
@@ -751,10 +733,8 @@ fn step_tile(
             }
             ov[i] = kernel::apply(v[i], d);
             res.limited += u64::from(o[i] > i64::from(v[i]));
-            if cx[i] != 0 || cy[i] != 0 || f_e[i] != 0 || f_n[i] != 0 {
-                summarise(summary, cx[i], f_e[i], h2(fl[i].max(fl_e[i]), OPEN, hd[i], hd_e[i]));
-                summarise(summary, cy[i], f_n[i], h2(fl[i].max(fl_n[i]), OPEN, hd[i], hd_n[i]));
-            }
+            summarise(summary, cx[i], f_e[i]);
+            summarise(summary, cy[i], f_n[i]);
         }
     }
     for &(wi, li) in &g.own_segs {
@@ -768,14 +748,7 @@ fn step_tile(
         let (wi, li) = (wi as usize, li as usize);
         let l = 2 * n + wi;
         (out.gc[li], out.gf[li], out.gr[li]) = (win.nc[l], win.ff[l], win.fr[l]);
-        let (a, b) = g.link_ab[wi];
-        let z = g.link_z[wi];
-        summarise(
-            summary,
-            win.nc[l],
-            win.ff[l],
-            h2(z.0, z.1, win.hd[a as usize], win.hd[b as usize]),
-        );
+        summarise(summary, win.nc[l], win.ff[l]);
     }
 
     // Reservoirs: restore and book, in base units.

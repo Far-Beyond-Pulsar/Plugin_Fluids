@@ -7,9 +7,11 @@ quantisation is handled, and the design of segments. The derivation came
 before the tests. The tests assert the properties derived here, and each
 test states its expected value's derivation.
 
-Units are in `UNITS.md`. Below, every height and amount is in the level's
-amount units (`delta / 4^L` of depth on a cell of the level). A segment's
-depth is therefore its amount.
+Units are in `UNITS.md`. Below, every height is in delta (2^-14 m) and every
+amount in the level's units (one delta of depth over a cell of the level),
+so a segment's depth is its amount. The part of an amount under one level
+unit is the segment's remainder in base units, which the step does not
+touch (`UNITS.md`, "Amounts").
 
 ## 1. State
 
@@ -23,8 +25,10 @@ The layout is a column, a segment, then a link.
   segment `a` on its minus side to segment `b` on its plus side, wherever
   their intervals overlap. Its opening is `[zf, zc)` with
   `zf = max(floor_a, floor_b)` and `zc = min(ceil_a, ceil_b)`. A link carries:
-  - a Courant velocity `c` (Q60, positive from `a` to `b`);
-  - a flux remainder `r` (Q60);
+  - a Courant velocity `c` (Q62 accumulator, positive from `a` to `b`),
+    whose transport velocity `c_t = trunc(c / 2^32)` (Q30) the flux,
+    friction and the static rule read;
+  - a flux remainder `r` (Q30 level units);
   - the last step's integer flux `F`.
 
 A flat heightfield grid is the special case of one segment a column and
@@ -102,10 +106,17 @@ neighbour (a wall) reads as zero.
 otherwise `b`:
 
 ```
-X = h_up* c' + r            (i128, Q60)
-F = trunc(X / 2^60)         (integer amount, toward zero)
-r' = X - F 2^60
+X = h_up* c_t' + r          (i64, Q30)
+F = trunc(X / 2^30)         (integer amount, toward zero)
+r' = X - F 2^30
 ```
+
+Phases C and D (`kernel::flux`, `kernel::outflow`, `kernel::limit`,
+`kernel::apply`) are functions of one amount-like quantity (the upwind
+depth, a segment's amount and outflow), the link's transport velocity and
+one remainder. Nothing in them assumes one amount a segment, so a second
+conserved quantity carried by the same flow runs through the same
+functions with its own amount and remainder.
 
 **Phase D, outflow limit and apply.** Each segment sums its outgoing raw
 fluxes `O`. If `O > V`, every outgoing flux of that segment becomes
@@ -190,8 +201,9 @@ and `sqrt(g h) = 0`. The tests choose `n` this way.
 
 Truncation sources, and what each does:
 
-1. **Gravity increment** rounded to the nearest Q60 count, symmetric. Error
-   at most 2^-61 of a cell a step, relative error in `G` 2^-61.
+1. **Gravity increment** rounded to the nearest Q62 count, symmetric. Error
+   at most 2^-63 of a cell a step; `G` itself is rounded to a relative
+   6.8e-7 at most (`UNITS.md`, "Velocity").
 2. **Advection increment** truncated toward zero. Under 1 count a step.
    Toward zero is dissipative, never amplifying.
 3. **Flux** truncated to an integer, with the fraction carried in `r`.
@@ -222,14 +234,14 @@ The remainder is exactly the fraction of a unit the exact flux has
 already moved past the integer delivered. So a segment's effective amount is
 
 ```
-V_eff = V + (sum of r on links into it - sum of r on links out of it) / 2^60
+V_eff = V + (sum of r on links into it - sum of r on links out of it) / 2^30
 ```
 
 Phase A computes it. Gravity uses the effective heads, with the fraction
-at 2^-20 of a unit (`K` times it above a crown). The flux uses the effective
+at 2^-16 of a unit (`K` times it above a crown). The flux uses the effective
 upwind depth while the surface is inside the opening. Then
 `V_eff' = V_eff - sum h_eff c` exactly, so the effective state follows the
-real-valued scheme to the velocity's Q60 rounding. The integer amounts
+real-valued scheme to the velocity's rounding. The integer amounts
 stay the authoritative, exactly conserved state. Each differs from its
 effective value by less than one unit per link, and the in-transit
 fractions sum to zero over the domain. With every remainder zero (a lake at
@@ -268,9 +280,9 @@ face's kinetic energy after the step is below the smaller band's energy
 - Every state with all `|dP| <= 1` is at rest, so a rest state exists for
   any total. Two basins that equalise can hold zero flux (gate 6).
 
-The residual this can leave is at most one unit of head a face. That is a
-slope of `(delta / 4^L) / dx_L = 2^-12 / 8^L` (0.24 mm a metre at the 0.25 m
-level, 30 micrometres a metre at 0.5 m). A surface tilted by 2.4e-4 rad turns a
+The residual this can leave is at most one unit of head a face, one delta.
+That is a slope of `delta / dx_L = 2^-12 / 2^L` (0.24 mm a metre at the
+0.25 m level, 0.12 mm a metre at 0.5 m). A surface tilted by 2.4e-4 rad turns a
 reflection by 0.03 degrees, under the eye's acuity at any distance. The
 presentation tier draws its own surface over the cells in any case. A
 smooth tilt larger than this can freeze only if every face of it is under
@@ -280,6 +292,23 @@ level 0.
 
 The tests do not assume a tilt never forms. Gate 6 measures the residual
 spread of two equalised basins and reports it against this bound.
+
+**Every state comes to rest, by a bound.** No state moves for ever: Chezy
+friction takes at least the exact `kappa c |c|` a step (`kappa = Kf /
+h_bar`, rounded up, at least one count while `c != 0`), and advection and
+the limiter only remove energy. Friction alone brings any amplitude under
+`c_th = sqrt(G band / h_bar)`, the static rule's threshold, within
+`N = 3 pi / (4 kappa c_th)` steps whatever the start (an oscillation's
+amplitude obeys `dA/dn = -(4 / 3 pi) kappa A^2`), and then every face meets
+the rule. With the worst link (`h_bar` the deepest opening, band 2) this is
+the bound gate 6 asserts: 3.97e7 steps for its sealed chamber and 9.4e8 for
+its basins, against 19,056 and 198,665 measured. The margin is the
+advection, which relaxes a face toward resting neighbours by
+`h_up / (2 h_bar)` of the difference a step (the chamber's last motion is a
+ring of full segments circulating against resting ones), and the larger
+band (`2K`) of faces between full segments. So the rule needs no change:
+the first kernel's chamber failure (no rest in 20,000 steps) was a window
+too short for that ring, not a state that never rests.
 
 **Stiction at turning points.** The rule is local, so it cannot tell a
 region that is flat to one unit at the turning point of a resolved wave
@@ -301,8 +330,8 @@ unit.
 a link touching one rests within `(K + 1) / 2`, and a link between two full
 segments within `K`. Two basins joined by a full passage of `M` links can
 therefore rest with levels differing by up to
-`(K + 1) / 2 + (M - 1) K + (K + 1) / 2`. With `K = 11` (a 0.5 m passage at
-level 0, `n = 1`) that is 0.7 mm a link. The slot's head resolution is
+`(K + 1) / 2 + (M - 1) K + (K + 1) / 2`. With `K = 45` (a 0.5 m passage at
+level 0, `n = 2`) that is 2.7 mm a link. The slot's head resolution is
 `K`: a wider slot (smaller `K`) resolves heads more finely but stores more
 water above the crown and carries slower pressure waves. The derived `K` is
 the stiffest slot the step can carry. Gate 6 reports the measured
@@ -365,6 +394,15 @@ A pressurised passage at rest between two basins at the same level has
 - **Friction law**: Chézy, `du/dt = -g u |u| / (C^2 h)`. Manning's depth
   dependence (`C = h^(1/6) / n`) needs an integer root and comes with
   substances.
+- **Stiff friction**: the decrement is explicit. Where `kappa |c| > 1`
+  (`kappa = Kf / h_bar`, and `Kf` grows as `2^L`: a 1 m opening at level
+  17 has `kappa` = 200 a Courant), the decrement exceeds `|c|` and its clamp
+  sets `c` to zero every step, so the link does not flow at all instead of
+  at its steady `sqrt(G dP / kappa)` (`tests/widths.rs` shows it). A
+  semi-implicit decrement, `c' = c* / (1 + kappa |c_old|)` (Bates et al.
+  2010, LISFLOOD-FP), reaches the steady flow at any `kappa` and equals the
+  explicit one to first order where it is small. It needs one more
+  reciprocal a moving link and belongs with the friction law's change.
 - **Coriolis, wind stress, metric terms of a cube-sphere chart**: f3/f4.
 - **Sub-atmospheric pressure in full segments**: not represented (section 6).
 
@@ -431,92 +469,130 @@ neighbour is a patch: it is computed again with its neighbours given
 explicitly. In the throughput example's caves (a cave every fourth
 column), no patches remain.
 
-**Tile size.** The window holds, per column, the floor, amount and transit
-(8 bytes each), the old velocity, remainder and flux of two links (48), the
-new ones (48), and the outflow (16 bytes, `i128`): 136 bytes. The window
-should stay in the core's L2 cache while the phases sweep it four times.
-With 256 KiB, the smallest L2 per core among current x86 and Arm desktop
-cores, `(T + 6)^2 x 136 <= 262144` gives `T <= 37`. `T = 32` is the largest
-power of two below it, so a tile of level `L + 1` covers 2 x 2 tiles of
-level `L` exactly (step 3). Its window is 38 x 38 columns, 192 KiB.
+**Tile size.** The window holds, per column, the floor, head, amount,
+transit, capacity and slot stiffness (4 bytes each), the outflow and the
+general net (8 each), and for two links the old velocity (8), remainder and
+flux (4 each) and the new ones (16): 104 bytes, of which the dense phases
+sweep 88 (capacity, stiffness and net are read only through general
+items). The window should stay in the core's L2 cache while the phases
+sweep it. With 256 KiB, the smallest L2 per core among current x86 and Arm
+desktop cores, `(T + 6)^2 x 104 <= 262144` gives `T <= 44`. `T = 32` is the
+largest power of two below it, so a tile of level `L + 1` covers 2 x 2
+tiles of level `L` exactly (step 3). Its window is 38 x 38 columns, 150 KB
+(the first kernel's 136 bytes a column took 192 KiB).
+
+The phases run over the window a row at a time, through slices of one
+length per row (`tiles::run`), so the loops carry no bounds checks.
 
 The halo costs recomputation. Phases B and C compute `2 (T + 3)(T + 2)`
 links for the tile's `2 T^2`, 16 % more at `T = 32`; phase A `(T + 4)^2 / T^2`,
 27 % more of its two subtractions; phase D1 13 % more. Larger tiles lower
-this but leave L2. The tile's resident state is 120 bytes a column (seven
-`i64` arrays in two buffers and the floor). A step reads the old buffer with
-its halo (64 bytes a column, 1.41 times for the halo) and writes the new
-one (56 bytes).
+this but leave L2. The tile's resident state is 76 bytes a column: the
+amount (4), two velocities (8 each) and two remainders and fluxes (4 each)
+in two buffers, and the floor (4); above level 0 the remainder adds 8. A
+step reads the old buffer with its halo (40 bytes a column, 1.41 times for
+the halo) and writes the new one (36 bytes).
 
 **Threads.** `Schedule::Threads(n)` splits the list of tiles into `n`
 contiguous runs, each with its own window, and swaps each tile's buffers
 when every tile is done. Any `n` gives the same bits (gate 5).
 
-**Per-tile summary.** Phase E records, for each tile, whether any flux moved,
-the largest `|c|`, and `sum h_bar c^2` over its links (`TileSummary`), for
-step 3's sleep and step policy.
+**Per-tile summary.** Phase E records, for each tile, whether any flux moved
+and the largest `|c|` over its links (`TileSummary`), for step 3's sleep
+and step policy. A tile is at rest exactly when no flux moved and the
+largest `|c|` is zero.
 
 ## 9. Widths
 
-Each quantity's width, its bound, and the narrowest exact width on the hot
-path. `UNITS.md` derives the stored widths; this section covers the
-intermediates and the formulations chosen to avoid wide arithmetic.
+`UNITS.md` gives every stored width and every intermediate's bound
+("Widths on the step's path"). This section covers the formulations that
+keep each product at most 64 bits wide, which is also the form a GPU with
+32-bit integers can run.
 
 **Rounding without branches.** A moving flow's signs are not predictable,
 so every rounding is a bias and an arithmetic shift. Halves away from zero
-is `(x + 2^(s-1) + (x >> 127)) >> s` (the sign word adds `-1` for a negative
-`x`). Truncation toward zero is `(x + ((x >> 127) & (2^s - 1))) >> s`.
+is `(x + 2^(s-1) + (x >> 63)) >> s` (the sign word adds `-1` for a negative
+`x`). Truncation toward zero is `(x + ((x >> 63) & (2^s - 1))) >> s`.
 Both are symmetric under negation, which a mirrored grid needs.
 
-**Amounts in transit: Q20 in `i64`.** A link's share is its remainder
-rounded to Q20, `round(r / 2^40)`, under `2^20` in magnitude with an error
-under `2^-21` of a unit. A segment's amount in transit is the sum of its
-links' shares (four for a dense column). Summing rounded shares instead of
-rounding the sum keeps it in `i64` and makes each link's contribution a
-function of that link alone, so two tiles that each compute a segment's
-transit get the same bits. The error is under `n 2^-21` of a unit for `n`
-links, against the step's own quantum of one unit. Its head is the amount
-times `Side::rise`, saturating.
+**Amounts in transit: Q16 in `i32`.** A link's share is its remainder
+rounded to Q16, `round(r / 2^14)`, at most 2^16 in magnitude with an error
+under 2^-17 of a unit. A segment's amount in transit is the sum of its
+links' shares. Summing rounded shares instead of rounding the sum makes each
+link's contribution a function of that link alone, so two tiles that each
+compute a segment's transit get the same bits. Its head is the amount times
+`Side::rise`, at most 2^49, in `i64`.
 
-**Gravity: `i128`.** `dP x Gm` with `|dP| < 2^63` and `Gm < 2^62` needs 125
-bits at any level, as does the transit head difference times `Gm`. A
-narrower product would need a bound on `dP` per level, which a pressurised
-column at the slot's saturation does not give.
+**Gravity: two products against `g62`.** The force is `G x` for `x` the
+head difference in Q16 (whole delta and the transit fraction). It is
+computed in sign and magnitude: the whole part, capped at `g_sat`
+(the head difference that already gives one Courant, which the clamp
+saturates), times `g62`, plus the 16-bit fraction times `g62` rounded once.
+`g_sat g62 < 2^62 + g62` and `2^16 g62 < 2^60`, so both are `u64` products
+and the result is `round(G x)` exactly, saturated at 2^62
+(`kernel::tests::heads_and_gravity_saturate`). The first kernel needed an
+`i128` product here.
+
+**The accumulator and the transport velocity.** Gravity and advection add
+to the Q62 accumulator, which resolves a transit quantum of head at every
+substep count (`UNITS.md`, "Velocity"). The flux, friction and the static
+rule read its high word `c_t` (Q30, at most 2^29), so every product with a
+velocity is 32 x 32 bits.
 
 **Reciprocals.** The advection weights divide by `D = max(sum m_k, 2 h_bar)`
-and friction by `2 h_bar`. Both use `fixed::recip_below`: `D` is
-normalised to `D_n` in `[2^31, 2^32)`, a 256-entry table gives `2^62 / D_n`
-from below to 2^-8, and two Newton steps `y' = y (2 - D_n y)` square the
-error. Newton's step from below stays below, and each step truncates, so
-the result `y` satisfies `2^62 / D_n - 3 < y <= 2^62 / D_n`
+and friction by `2 h_bar`. Both use `fixed::Recip`: `D` is normalised to
+`D_n` in `[2^31, 2^32)`, a 256-entry table gives `2^62 / D_n` from below to
+1/257, and two Newton steps `y' = y + y e / 2^62`, `e = 2^62 - D_n y`,
+square the error. After the seed `e` is under 2^55 and after one step under
+2^47, so `e >> 23` and then `e >> 15` fit 32 bits and every product is
+`u32 x u32`. Newton's step from below stays below and each step truncates,
+so `2^62 / D_n - 3 < y <= 2^62 / D_n`
 (`fixed::tests::recip_below_is_within_three_from_below` checks every bucket
-edge and a million random `D_n`). This is one 64-bit multiply and one
-128-bit high product a step, with no division.
+edge and a million random `D_n`). No division.
 
-**Advection weights.** With `D_n = D >> down` (or `D << up` when `D` is
-under 2^32), the weight is `w_k = ((m_k >> down) << up) y >> 32`, Q30. Since
-`m_k <= D`, each `w_k <= 2^30`. The sum of truncated `m_k >> down` is at most
-`D >> down`, and `y <= 2^62 / D_n`, so `sum w_k <= 2^30`: the update stays a
-convex combination, and section 4's monotonicity is kept exactly. Each
-weight is under its exact value by at most `2^-28` (the reciprocal's
-`3 2^-30`, the normalisation's `2^-31` and the final truncation's `2^-30`).
-The update `sum w_k (c_k - c)` is Q30 times Q60, summed in `i128`, then
-truncated toward zero (dissipative).
+**One reciprocal a link.** When `sum m_k <= 2 h_bar` (every flow the step
+policy chooses: a neighbour's flux is at most `h c` with `|c| <= 1/2`),
+advection's denominator is `2 h_bar`, friction's, and the link forms one
+reciprocal for both. Otherwise advection forms its own.
+
+**Advection weights.** With `m_n` the normalised `m_k` (under 2^32),
+`w_k = m_n y >> 30` is Q32, at most 2^32, and the weights sum to at most
+2^32: the update stays a convex combination, and section 4's monotonicity
+is kept exactly. Each weight is under its exact value by at most 2^-28
+relative. The update `sum w_k trunc((c_k - c) / 2^32)` is Q32 times Q30
+(each term at most 2^62, the sum at most 2^62), truncated toward zero
+(dissipative).
 
 **Friction.** The Chezy decrement is `dc = Kf c |c| / h_bar`, with
-`Kf = g 2^(3L + 12) / C^2` per level unit of depth (`LevelConsts::new`). It is computed as
-`ceil(2 (c^2 >> 60) Kf / (2 h_bar))` from 32-bit mantissas of `Kf` and of
-`1 / (2 h_bar)` (`recip_below`): `c^2 >> 60` is under 2^58, so every product
-is `u64 x u64`. Each factor is taken from below, so the product is under
-the exact decrement by a relative `2^-28` at most, and the ceiling then
-makes it at least one count. It is clamped to `|c|`, so friction never
-reverses a flow. The exact form needed a 128-bit division a moving link.
+`Kf = g 2^(L + 12) / C^2` per delta of depth (`LevelConsts::new`). It is
+computed as `ceil(8 Kf c_t^2 / (2 h_bar))` in Q62 from 32-bit mantissas:
+the top 32 bits of `c_t^2` (under 2^58), `Kf`'s mantissa and the reciprocal
+of `2 h_bar`, so the products are `u32 x u32` and `u32 x u31`. Each factor
+is taken from below, so the product is under the exact decrement by a
+relative 2^-28 at most, and the ceiling then makes it at least one count.
+It is clamped to `|c|`, so friction never reverses a flow (section 7 on
+where that clamp acts).
 
-**Static rule.** The energy comparison `h2 c^2 2^s < band Gm 2^61` uses
-32-bit mantissas of each side (relative precision 2^-31). A comparison that
-close to its threshold is decided either way by one count of `c`.
+**Static rule.** `2 h2 c_t^2 < band g62` is compared exactly: each side is
+two 64-bit words formed from four `u32 x u32` products (`fixed::mul_wide`),
+so the rule decides on the exact energies. It runs only on faces whose
+heads are already within their band.
 
-**What stays wide.** The flux `h_up c + r` (`i128`, up to 2^123), the
-outflow sums (`i128`: four fluxes of up to 2^62), and the limiter's
-`F V / O` (`i128`, only on the steps it acts). The stored state is `i64`
-throughout.
+**Flux, outflow, limiter, apply.** `h_up c_t + r` is under 2^61 and the
+transit term `frac c_t >> 16` under 2^47 (`i64`). The integer flux is at
+most 2^30 + 2 and the remainder under 2^30 (`i32` each). Outflow sums are
+`i64`, the limiter's `F V / O` is under 2^62 and divides only on the steps
+it acts, and `apply` refuses an amount past `i32`.
+
+**What stays wide.** Only what is built once a level (`g62`, `Kf`, the
+slot stiffness, in `u128`) and the ledgers and hand-overs (`i128` base
+units). No product on a step's path is past 64 bits.
+
+**Vectorisation.** The phase loops over rows are branch-light and free of
+bounds checks; the momentum loop is not vectorised by the compiler (its
+reciprocal table lookup, normalising shifts and the static rule's
+condition keep it scalar). Compiling the same step for x86-64-v3 (AVX2,
+BMI2, LZCNT) and choosing it at run time measured no change, so it is not
+kept. A hand-written four-lane form is possible because every product is
+`u32 x u32` (`vpmuludq`, four lanes of AVX2), and is the route to a higher
+rate a core; it is not built.
