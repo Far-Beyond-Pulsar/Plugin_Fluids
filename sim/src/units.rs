@@ -5,7 +5,7 @@
 //! Inside the kernel every height of level `L` is in that level's amount
 //! units (`delta / 4^L`), so a free surface is `floor + amount`.
 
-use crate::fixed::{bits_u128, mantissa};
+use crate::fixed::{bits_u128, mantissa, norm32};
 
 /// log2 of the height quantum in metres: delta = 2^-14 m (0.061 mm).
 pub const HEIGHT_SHIFT: u32 = 14;
@@ -42,9 +42,13 @@ pub struct LevelConsts {
     /// velocity by `dP * g_mul / 2^g_shift` (Q60).
     pub g_mul: i64,
     pub g_shift: u32,
-    /// Chezy friction: `dc = -(c|c| >> 60) * f_mul / 2^f_shift / h_bar`
-    /// (Q60), or none.
-    pub friction: Option<(i64, u32)>,
+    /// `g_mul` as a 32-bit mantissa and exponent, for the rest rule's energy
+    /// comparison (KERNEL.md section 5).
+    pub g_norm: (u64, i32),
+    /// Chezy friction `Kf = m / 2^e` per level unit of depth, `m` a 32-bit
+    /// mantissa in `[2^31, 2^32)`: `dc = -Kf c|c| / h_bar` (KERNEL.md
+    /// section 9, "Friction"), or none.
+    pub friction: Option<(u64, i32)>,
 }
 
 impl LevelConsts {
@@ -67,13 +71,15 @@ impl LevelConsts {
             let c2 = u128::from(c) * u128::from(c);
             let (m, s) = mantissa(G_NUM, 3 * level as i32 + 12, G_DEN * c2);
             assert!((1..=126).contains(&s), "friction shift {s}");
-            (m, s as u32)
+            // The top 32 bits of the 62-bit mantissa: relative error 2^-31.
+            ((m as u64) >> 30, s - 30)
         });
         Self {
             level,
             substeps,
             g_mul,
             g_shift: g_shift as u32,
+            g_norm: norm32(g_mul as u128),
             friction,
         }
     }

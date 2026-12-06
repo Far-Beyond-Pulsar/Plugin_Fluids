@@ -28,11 +28,7 @@
 
 mod common;
 use common::*;
-use fluids_sim::{Columns, GridSpec, LevelConsts, SegmentSpec};
-
-fn at_rest(c: &Columns) -> bool {
-    c.c.iter().all(|&v| v == 0) && c.flux.iter().all(|&f| f == 0)
-}
+use fluids_sim::{GridSpec, LevelConsts, SegmentSpec, TileSet};
 
 #[test]
 fn basins_equalise_under_a_wall() {
@@ -56,7 +52,7 @@ fn basins_equalise_under_a_wall() {
             SegmentSpec::open(0, amount_for_depth(0.2, &k))
         }]);
     }
-    let mut c = Columns::new(
+    let mut c = TileSet::new(
         &GridSpec {
             nx: columns.len(),
             ny: 1,
@@ -65,8 +61,8 @@ fn basins_equalise_under_a_wall() {
         k,
     );
     let total = c.total();
-    let kk = c.slot_k[na];
-    let cap = c.cap[na];
+    let kk = c.slot_k(na, 0, 0);
+    let cap = c.cap(na, 0, 0);
 
     let mut steps_to_rest = None;
     let limit = 2_000_000u64;
@@ -78,20 +74,25 @@ fn basins_equalise_under_a_wall() {
         }
     }
     let rest = steps_to_rest.unwrap_or_else(|| {
-        let moving = c.flux.iter().filter(|&&f| f != 0).count();
-        let max_c = c.c.iter().map(|v| v.unsigned_abs()).max().unwrap();
+        let links = c.links();
+        let moving = links.iter().filter(|l| l.flux != 0).count();
+        let max_c = links.iter().map(|l| l.c.unsigned_abs()).max().unwrap();
         panic!("no rest within {limit} steps: {moving} links moving, max |c| {max_c}");
     });
     let before = snapshot(&c);
     for _ in 0..10_000 {
         step(&mut c);
-        assert!(c.flux.iter().all(|&f| f == 0), "a flux after rest at step {}", c.steps);
+        assert!(
+            c.links().iter().all(|l| l.flux == 0),
+            "a flux after rest at step {}",
+            c.steps
+        );
     }
     assert_eq!(snapshot(&c), before, "state changed after rest");
 
     // Heads in units.
-    let heads: Vec<i64> = (0..c.n_segments()).map(|s| c.head(s)).collect();
-    let passage_full = (na..na + nw).all(|s| c.amount[s] >= cap);
+    let heads: Vec<i64> = (0..na + nw + nb).map(|i| c.head(i, 0, 0)).collect();
+    let passage_full = (na..na + nw).all(|i| c.amount(i, 0, 0) >= cap);
     assert!(passage_full, "the passage must end pressurised");
     let (a_lo, a_hi) = (heads[..na].iter().min().unwrap(), heads[..na].iter().max().unwrap());
     let (b_lo, b_hi) = (
@@ -159,25 +160,25 @@ fn sealed_chamber_keeps_its_amount() {
             ]);
         }
     }
-    let mut c = Columns::new(&GridSpec { nx, ny, columns }, k);
+    let mut c = TileSet::new(&GridSpec { nx, ny, columns }, k);
     let total = c.total();
     let mut rest_at = None;
     for _ in 0..20_000 {
         step(&mut c);
         assert_eq!(c.total(), total, "the chamber's total changed at step {}", c.steps);
-        assert!(c.amount.iter().all(|&v| v >= 0));
+        assert!(c.snapshot().0.iter().all(|&v| v >= 0));
         if rest_at.is_none() && at_rest(&c) {
             rest_at = Some(c.steps);
         }
     }
     let rest = rest_at.expect("the chambers must come to rest");
-    let k1 = c.slot_k[0];
-    let lower: Vec<i64> = (0..nx * ny).map(|q| c.head(2 * q)).collect();
+    let k1 = c.slot_k(0, 0, 0);
+    let lower: Vec<i64> = (0..nx * ny).map(|q| c.head(q % nx, q / nx, 0)).collect();
     let spread = lower.iter().max().unwrap() - lower.iter().min().unwrap();
     eprintln!(
         "gate 6 chamber: {} segments, total {total} unchanged for 20000 steps, rest after {rest} steps, lower chamber heads spread {spread} units (K {k1}), {} links",
         c.n_segments(),
-        c.n_links
+        c.n_links()
     );
     assert!(at_rest(&c));
 }

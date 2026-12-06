@@ -131,13 +131,20 @@ more. The remainder is a debt of less than one unit, not mass: dropping it
 
 ## Intermediate widths
 
+KERNEL.md section 9 derives the formulations behind these.
+
 | Product | Operands | Width |
 |---|---|---|
 | Flux `h_up x c + r` | 2^63, 2^59, 2^60 | `i128` |
-| Gravity `dP x Gm` | 2^63, 2^62 | `i128` |
-| Advection `w x (c_k - c)`, four terms | Q30 weight, 2^60 | `i128` (2^93) |
-| Advection weight `m x R` | `m <= D`, `R = 2^62 / D_n` | `u64` (at most 2^62) |
-| Friction `c x abs(c)` | 2^59 each | `i128` (2^118) |
+| Transit in the flux `frac x c` | Q20 transit, 2^59 | `i128`, truncated by 2^20 |
+| A link's share of transit `round(r / 2^40)` | 2^60 | `i64` (at most 2^20) |
+| Gravity `dP x Gm` and `dT x Gm` | 2^63, 2^62 | `i128` |
+| Advection weight `m_n x y` | `m_n < 2^32`, `y <= 2^31` | `u64` (Q30 after `>> 32`, at most 2^30) |
+| Advection `w x (c_k - c)`, four terms | Q30, 2^60 | `i128` (2^93) |
+| Reciprocal `recip_below` | `D_n < 2^32`, `y < 2^32` | `u64`, one `u128` high product |
+| Friction `c x abs(c)`, then `>> 60` | 2^59 each | `u128`, then `u64` (2^58) |
+| Friction `(c^2 >> 60) x Kf_m x y` | 2^58, 2^32, 2^31 | `u64 x u64` products into `u128` |
+| Outflow sums | four fluxes of up to 2^62 | `i128` |
 | Outflow limiter `F x V` | 2^62, 2^63 | `i128` |
 | Slot head `(V - cap) x K` | | `i64`, saturating |
 | Ledger sums | | `i128` |
@@ -149,6 +156,7 @@ more. The remainder is a debt of less than one unit, not mass: dropping it
 | Amount, totals | `i64`, `i128` units | none; exact |
 | Depth | amount / 4^L | none at the state's resolution (`delta / 4^L`) |
 | Bed, floor, ceiling | `i32` delta | at most delta/2 when authored |
-| Velocity | Q60 Courant | at most 2^-61 a step from gravity, under 2^-60 from advection |
+| Velocity | Q60 Courant | at most 2^-61 a step from gravity; advection under 2^-60, with weights under exact by at most 2^-28 relative; friction under exact by at most 2^-28 relative, then rounded up |
+| Amount in transit | Q20 | under 2^-21 of a unit a link |
 | Delivered flux | integer, with a Q60 remainder | under one unit at any time, against the exact time integral of `h c` |
 | Time | step count | none |

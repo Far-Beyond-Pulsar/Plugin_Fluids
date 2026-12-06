@@ -114,9 +114,17 @@ Then `V' = V - outflow + inflow`.
 
 Every phase is a pure function of the previous phase's arrays. Each link's
 flux is one integer, subtracted from `a` and added to `b`, and phase D
-gathers it with integer addition, which is associative. So the result does
-not depend on the order of links, segments or tiles, or on the number of
-threads (gate 5).
+gathers it with integer addition, which is associative. The step runs over
+square tiles, each a pure function of the old state of the tile and a halo
+around it (section 8). So the result does not depend on the order of links,
+segments or tiles, on the tile size, or on the number of threads (gate 5).
+
+Each quantity is defined in one place in `src/kernel.rs`, which both storage
+paths of section 8 call. A segment's head is `kernel::head`; its head change
+from adding or removing one unit is `Side::rise` and `Side::fall`. The
+head of the amount in transit and the static rule's bands go only through
+`rise` and `fall`, so a segment with another storage relation (a coarse
+level's table, step 3) changes those three and nothing else.
 
 ## 3. Properties derived from the scheme
 
@@ -349,8 +357,9 @@ A pressurised passage at rest between two basins at the same level has
 
 ## 7. What this kernel does not do (later steps)
 
-- **Tiles, sleep, levels, the hierarchy**: step 3. The kernel's arrays are
-  one tile set at one level, and the gate's grids are one tile.
+- **Sleep, levels, the hierarchy**: step 3. The tiles of section 8 are the
+  unit step 3 allocates, frees, puts to sleep and hands to threads; today
+  every tile is awake, and a tile set is one level.
 - **Solids answering floors and ceilings**: step 4. The tests build segments
   by hand.
 - **Friction law**: Chézy, `du/dt = -g u |u| / (C^2 h)`. Manning's depth
@@ -358,3 +367,156 @@ A pressurised passage at rest between two basins at the same level has
   substances.
 - **Coriolis, wind stress, metric terms of a cube-sphere chart**: f3/f4.
 - **Sub-atmospheric pressure in full segments**: not represented (section 6).
+
+## 8. Tiles
+
+The step runs over square tiles of `T x T` columns (`tiles::TILE`). A tile
+is the unit that step 3 allocates, frees, puts to sleep and hands to
+threads. The step takes a list of awake tiles (`TileSet::step_tiles`).
+
+**Storage.** A tile keeps two buffers of its state, the old and the new, and
+the floors of its columns. A column whose only segment is open is dense: its
+amount and the velocity, remainder and flux of the links on its `+x` and
+`+y` faces sit in plain arrays indexed by the column, and its neighbours are
+found by position. Every other column (several segments, a ceiling, a
+reservoir, no segment) is general: its segments and links sit in index
+tables. A general or void column reads as a wall in the dense arrays (floor
+`HEIGHT_LIMIT`, amount 0), so a positional link that touches one is dry and
+moves nothing. Both kinds of column live in the same tile and are stepped
+by the same kernel functions.
+
+A link belongs to the column on its minus side. A tile therefore owns the
+links on the `+x` and `+y` faces of its columns, including those that cross
+into the next tile.
+
+**The window.** A tile's step is a pure function of the old state of the
+tile and of the columns within `H = 3` of it (`tiles::HALO`). It gathers
+that state into a window of `W = T + 2H` columns a side, runs the phases on
+shrinking regions of it, and writes only its own columns and links into its
+new buffer. Columns within `r` means those at Chebyshev distance `r` or less
+from the tile:
+
+| Phase | Computes | Over | Reads |
+|---|---|---|---|
+| A, transit | amounts in transit | columns within 2 | remainders of links touching them (within 3) |
+| B, C, momentum and flux | new velocity, raw flux, remainder | links touching a column within 1 | heads and transit of both ends (within 2); neighbour links' old velocity and flux (within 3) |
+| D1, outflow | each segment's outgoing raw flux | columns within 1 | raw fluxes of links touching them |
+| D2, limit | limited flux | links touching the tile | outflow and amount of both ends (within 1) |
+| E, apply | new amounts and link state | the tile | limited fluxes of links touching the tile |
+
+Each region is exactly what the next phase reads, so `H = 3` is the
+smallest halo for which every value a tile writes is computed inside its
+window. A value near a tile edge (a link's flux across it, a neighbour's
+outflow) is computed by each tile that needs it, from the same old state by
+the same functions, so every copy has the same bits. No tile reads another
+tile's new buffer, and no tile writes anything but its own. The result is
+therefore independent of the tile size, the order of tiles and the number of
+threads, which gate 5 checks with tiles of 4, 7, 16, 32 and 40 columns,
+listed, reversed and shuffled orders, and 1 to 4 threads, bit for bit after
+every step, on a scene whose flow crosses tile edges and corners.
+
+**General columns in the window.** Each tile builds, once, a window graph:
+the general segments and links within the halo, each with the region of each
+phase it falls in, and its advection neighbours as references (a dense link
+by position, a general link by index). Its general links run through the
+same `kernel::momentum`, `kernel::flux`, `kernel::outflow` and
+`kernel::limit` as the dense ones. A dense link reads its neighbours by
+position. Where a neighbour is a general link, the slot it reads holds
+nothing (one end of that slot is general). If every dense link reading that
+slot chose the same general link, the window writes that link's old velocity
+and flux into the slot (a proxy) before phase B. The slot's own link is dry,
+and no phase reads its remainder, so the proxy changes nothing else. A dense
+link that would read a slot holding something other than its chosen
+neighbour is a patch: it is computed again with its neighbours given
+explicitly. In the throughput example's caves (a cave every fourth
+column), no patches remain.
+
+**Tile size.** The window holds, per column, the floor, amount and transit
+(8 bytes each), the old velocity, remainder and flux of two links (48), the
+new ones (48), and the outflow (16 bytes, `i128`): 136 bytes. The window
+should stay in the core's L2 cache while the phases sweep it four times.
+With 256 KiB, the smallest L2 per core among current x86 and Arm desktop
+cores, `(T + 6)^2 x 136 <= 262144` gives `T <= 37`. `T = 32` is the largest
+power of two below it, so a tile of level `L + 1` covers 2 x 2 tiles of
+level `L` exactly (step 3). Its window is 38 x 38 columns, 192 KiB.
+
+The halo costs recomputation. Phases B and C compute `2 (T + 3)(T + 2)`
+links for the tile's `2 T^2`, 16 % more at `T = 32`; phase A `(T + 4)^2 / T^2`,
+27 % more of its two subtractions; phase D1 13 % more. Larger tiles lower
+this but leave L2. The tile's resident state is 120 bytes a column (seven
+`i64` arrays in two buffers and the floor). A step reads the old buffer with
+its halo (64 bytes a column, 1.41 times for the halo) and writes the new
+one (56 bytes).
+
+**Threads.** `Schedule::Threads(n)` splits the list of tiles into `n`
+contiguous runs, each with its own window, and swaps each tile's buffers
+when every tile is done. Any `n` gives the same bits (gate 5).
+
+**Per-tile summary.** Phase E records, for each tile, whether any flux moved,
+the largest `|c|`, and `sum h_bar c^2` over its links (`TileSummary`), for
+step 3's sleep and step policy.
+
+## 9. Widths
+
+Each quantity's width, its bound, and the narrowest exact width on the hot
+path. `UNITS.md` derives the stored widths; this section covers the
+intermediates and the formulations chosen to avoid wide arithmetic.
+
+**Rounding without branches.** A moving flow's signs are not predictable,
+so every rounding is a bias and an arithmetic shift. Halves away from zero
+is `(x + 2^(s-1) + (x >> 127)) >> s` (the sign word adds `-1` for a negative
+`x`). Truncation toward zero is `(x + ((x >> 127) & (2^s - 1))) >> s`.
+Both are symmetric under negation, which a mirrored grid needs.
+
+**Amounts in transit: Q20 in `i64`.** A link's share is its remainder
+rounded to Q20, `round(r / 2^40)`, under `2^20` in magnitude with an error
+under `2^-21` of a unit. A segment's amount in transit is the sum of its
+links' shares (four for a dense column). Summing rounded shares instead of
+rounding the sum keeps it in `i64` and makes each link's contribution a
+function of that link alone, so two tiles that each compute a segment's
+transit get the same bits. The error is under `n 2^-21` of a unit for `n`
+links, against the step's own quantum of one unit. Its head is the amount
+times `Side::rise`, saturating.
+
+**Gravity: `i128`.** `dP x Gm` with `|dP| < 2^63` and `Gm < 2^62` needs 125
+bits at any level, as does the transit head difference times `Gm`. A
+narrower product would need a bound on `dP` per level, which a pressurised
+column at the slot's saturation does not give.
+
+**Reciprocals.** The advection weights divide by `D = max(sum m_k, 2 h_bar)`
+and friction by `2 h_bar`. Both use `fixed::recip_below`: `D` is
+normalised to `D_n` in `[2^31, 2^32)`, a 256-entry table gives `2^62 / D_n`
+from below to 2^-8, and two Newton steps `y' = y (2 - D_n y)` square the
+error. Newton's step from below stays below, and each step truncates, so
+the result `y` satisfies `2^62 / D_n - 3 < y <= 2^62 / D_n`
+(`fixed::tests::recip_below_is_within_three_from_below` checks every bucket
+edge and a million random `D_n`). This is one 64-bit multiply and one
+128-bit high product a step, with no division.
+
+**Advection weights.** With `D_n = D >> down` (or `D << up` when `D` is
+under 2^32), the weight is `w_k = ((m_k >> down) << up) y >> 32`, Q30. Since
+`m_k <= D`, each `w_k <= 2^30`. The sum of truncated `m_k >> down` is at most
+`D >> down`, and `y <= 2^62 / D_n`, so `sum w_k <= 2^30`: the update stays a
+convex combination, and section 4's monotonicity is kept exactly. Each
+weight is under its exact value by at most `2^-28` (the reciprocal's
+`3 2^-30`, the normalisation's `2^-31` and the final truncation's `2^-30`).
+The update `sum w_k (c_k - c)` is Q30 times Q60, summed in `i128`, then
+truncated toward zero (dissipative).
+
+**Friction.** The Chezy decrement is `dc = Kf c |c| / h_bar`, with
+`Kf = g 2^(3L + 12) / C^2` per level unit of depth (`LevelConsts::new`). It is computed as
+`ceil(2 (c^2 >> 60) Kf / (2 h_bar))` from 32-bit mantissas of `Kf` and of
+`1 / (2 h_bar)` (`recip_below`): `c^2 >> 60` is under 2^58, so every product
+is `u64 x u64`. Each factor is taken from below, so the product is under
+the exact decrement by a relative `2^-28` at most, and the ceiling then
+makes it at least one count. It is clamped to `|c|`, so friction never
+reverses a flow. The exact form needed a 128-bit division a moving link.
+
+**Static rule.** The energy comparison `h2 c^2 2^s < band Gm 2^61` uses
+32-bit mantissas of each side (relative precision 2^-31). A comparison that
+close to its threshold is decided either way by one count of `c`.
+
+**What stays wide.** The flux `h_up c + r` (`i128`, up to 2^123), the
+outflow sums (`i128`: four fluxes of up to 2^62), and the limiter's
+`F V / O` (`i128`, only on the steps it acts). The stored state is `i64`
+throughout.

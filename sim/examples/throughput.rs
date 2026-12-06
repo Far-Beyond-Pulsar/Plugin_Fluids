@@ -1,20 +1,33 @@
-//! Gate 7: column-steps a second on one core, in release.
+//! Gate 7: column-steps a second, in release.
 //!
-//! `cargo run --release --example throughput`. Three states of a 512 x 512
-//! single-segment grid at level 0 (0.25 m cells), one substep a tick:
-//! - moving: a wet dam break over a rough bed with friction, every link
-//!   carrying flux (the kernel's full cost);
+//! `cargo run --release --example throughput [threads...]` (default: 1 2 4).
+//! Four states of a 512 x 512 grid at level 0 (0.25 m cells), one substep a
+//! tick, in tiles of `TILE`:
+//! - moving: a wet dam break over a rough bed with friction (the front
+//!   reaches a sixth of the links in the measured steps);
 //! - at rest: a lake at rest (what a tile costs before step 3 puts it to
 //!   sleep);
 //! - caves: the moving state with every 4th column a cave under a slab
-//!   (two segments, more links a column).
+//!   (two segments, more links a column);
+//! - waves: a 1 m deep basin under a standing wave, every link carrying
+//!   flux (the target's "moving single-segment columns").
+//!
+//! Pin the process to as many cores as threads when measuring.
 
-use fluids_sim::{Columns, GridSpec, LevelConsts, SegmentSpec};
+use fluids_sim::{GridSpec, LevelConsts, Schedule, SegmentSpec, TileSet};
 use std::time::Instant;
 
 const N: usize = 512;
 
-fn grid(moving: bool, caves: bool) -> Columns {
+#[derive(Clone, Copy, PartialEq)]
+enum Scene {
+    Moving,
+    Rest,
+    Caves,
+    Waves,
+}
+
+fn grid(scene: Scene) -> TileSet {
     let k = LevelConsts::new(0, 1, Some(40));
     let d = |m: f64| (m * 16384.0).round() as i32;
     let mut columns = Vec::with_capacity(N * N);
@@ -22,9 +35,16 @@ fn grid(moving: bool, caves: bool) -> Columns {
         for i in 0..N {
             let h = ((i * 7919 + j * 104_729) % 1000) as f64 / 1000.0;
             let bed = d(0.1 * h);
-            let level = if moving && i < N / 2 { d(1.0) } else { d(0.4) };
+            let level = match scene {
+                Scene::Moving | Scene::Caves if i < N / 2 => d(1.0),
+                Scene::Waves => {
+                    let (x, y) = (i as f64 / 16.0, j as f64 / 16.0);
+                    d(1.0 + 0.2 * (x * std::f64::consts::PI).cos() * (y * std::f64::consts::PI).cos())
+                }
+                _ => d(0.4),
+            };
             let wet = |f: i32| i64::from((level - f).max(0));
-            if caves && (i + j) % 4 == 0 {
+            if scene == Scene::Caves && (i + j) % 4 == 0 {
                 let ceil = bed + d(0.2);
                 columns.push(vec![
                     SegmentSpec {
@@ -40,32 +60,42 @@ fn grid(moving: bool, caves: bool) -> Columns {
             }
         }
     }
-    Columns::new(&GridSpec { nx: N, ny: N, columns }, k)
+    TileSet::new(&GridSpec { nx: N, ny: N, columns }, k)
 }
 
-fn measure(name: &str, mut c: Columns, steps: u32) {
+fn measure(name: &str, mut c: TileSet, steps: u32, threads: usize) {
+    let sched = Schedule::Threads(threads);
     for _ in 0..20 {
-        c.step();
+        c.step_with(sched);
     }
     let t = Instant::now();
     for _ in 0..steps {
-        c.step();
+        c.step_with(sched);
     }
     let s = t.elapsed().as_secs_f64();
     assert!(c.ledger_holds());
-    let moving = c.flux.iter().filter(|&&f| f != 0).count();
+    let links = c.links();
+    let moving = links.iter().filter(|l| l.flux != 0).count();
     let rate = (N * N) as f64 * f64::from(steps) / s;
     println!(
-        "{name:8}: {} segments, {} links ({moving} moving), {steps} steps in {s:.3} s: {:.1} M column-steps/s ({:.1} ns a column-step)",
+        "{name:8} {threads} thread(s): {} segments, {} links ({moving} moving), {steps} steps in {s:.3} s: {:.1} M column-steps/s ({:.1} ns a column-step)",
         c.n_segments(),
-        c.n_links,
+        links.len(),
         rate / 1e6,
         1e9 / rate
     );
 }
 
 fn main() {
-    measure("moving", grid(true, false), 200);
-    measure("at rest", grid(false, false), 200);
-    measure("caves", grid(true, true), 200);
+    let threads: Vec<usize> = std::env::args()
+        .skip(1)
+        .map(|a| a.parse().expect("thread count"))
+        .collect();
+    let threads = if threads.is_empty() { vec![1, 2, 4] } else { threads };
+    for &n in &threads {
+        measure("moving", grid(Scene::Moving), 200, n);
+        measure("at rest", grid(Scene::Rest), 200, n);
+        measure("caves", grid(Scene::Caves), 200, n);
+        measure("waves", grid(Scene::Waves), 200, n);
+    }
 }

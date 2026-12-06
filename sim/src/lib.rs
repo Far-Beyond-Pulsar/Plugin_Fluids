@@ -1,6 +1,7 @@
 //! Exact integer fluid state and its kernels (`fluids.md`, section 3).
 //!
-//! This crate holds the liquid column kernel (phase f1 step 2): integer
+//! This crate holds the liquid column kernel (phase f1 step 2) and the tiles
+//! it steps (`tiles.rs`): integer
 //! amounts moved as integer fluxes, so a domain's total never drifts and
 //! the state is the same bits on every machine and for any thread count.
 //! `UNITS.md` derives the units; `KERNEL.md` derives the scheme.
@@ -11,11 +12,10 @@
 
 #![deny(clippy::float_arithmetic, clippy::float_cmp, clippy::cast_precision_loss)]
 
-pub mod columns;
 pub mod fixed;
 pub mod kernel;
+pub mod tiles;
 pub mod units;
 
-pub use columns::{Columns, GridSpec, Ledger, SegmentSpec};
-pub use kernel::Schedule;
+pub use tiles::{GridSpec, Ledger, LinkId, LinkView, Schedule, SegmentSpec, TileSet, TileSummary};
 pub use units::LevelConsts;

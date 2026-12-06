@@ -14,9 +14,9 @@
 
 mod common;
 use common::*;
-use fluids_sim::{Columns, GridSpec, LevelConsts, SegmentSpec};
+use fluids_sim::{GridSpec, LevelConsts, SegmentSpec, TileSet};
 
-fn rough_lake(level: u32, nx: usize, ny: usize) -> (Columns, usize, usize) {
+fn rough_lake(level: u32, nx: usize, ny: usize) -> (TileSet, usize, usize) {
     let k = LevelConsts::new(level, 1, Some(40));
     let eta = delta(1.0);
     let upd = k.units_per_delta();
@@ -66,25 +66,30 @@ fn rough_lake(level: u32, nx: usize, ny: usize) -> (Columns, usize, usize) {
             columns.push(vec![SegmentSpec::open(bed, wet(bed))]);
         }
     }
-    (Columns::new(&GridSpec { nx, ny, columns }, k), islands, caves)
+    (TileSet::new(&GridSpec { nx, ny, columns }, k), islands, caves)
 }
 
 fn check_rest(level: u32, nx: usize, ny: usize) {
     let (mut c, islands, caves) = rough_lake(level, nx, ny);
     assert!(islands > 50, "the bed must have dry islands: {islands}");
     assert!(caves > 50, "the lake must have submerged caves: {caves}");
-    let dry = (0..c.n_segments()).filter(|&s| c.amount[s] == 0).count();
+    let dry = c
+        .segment_ids()
+        .iter()
+        .filter(|&&(i, j, k)| c.amount(i, j, k) == 0)
+        .count();
     assert!(dry > 0);
     let before = snapshot(&c);
     for _ in 0..10_000 {
         step(&mut c);
+        let links = c.links();
         assert!(
-            c.flux.iter().all(|&f| f == 0),
+            links.iter().all(|l| l.flux == 0),
             "level {level}: a flux moved at step {}",
             c.steps
         );
         assert!(
-            c.c.iter().all(|&v| v == 0),
+            links.iter().all(|l| l.c == 0),
             "level {level}: a velocity at step {}",
             c.steps
         );
@@ -94,7 +99,7 @@ fn check_rest(level: u32, nx: usize, ny: usize) {
     eprintln!(
         "gate 1, level {level}: {nx}x{ny}, {} segments, {} links, {islands} island cells, {caves} caves: 10000 steps, all fluxes 0, bit-identical",
         c.n_segments(),
-        c.n_links
+        c.n_links()
     );
 }
 
