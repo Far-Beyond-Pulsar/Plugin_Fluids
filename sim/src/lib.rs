@@ -11,11 +11,20 @@
 
 #![deny(clippy::float_arithmetic, clippy::float_cmp, clippy::cast_precision_loss)]
 
+pub mod cell;
 pub mod columns;
 pub mod fixed;
 pub mod kernel;
+pub mod process;
+pub mod substance;
+pub mod transport;
 pub mod units;
+pub mod wide;
 
+pub use cell::{Booked, Cell, Slot, Uniform};
 pub use columns::{Columns, GridSpec, Ledger, SegmentSpec};
 pub use kernel::Schedule;
+pub use process::{Effect, react};
+pub use substance::{Compiled, Phase, Rate, SubstanceId, Table, TableError};
+pub use transport::{Packet, SplitScratch, receive, split_outflow};
 pub use units::LevelConsts;
