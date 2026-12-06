@@ -12,10 +12,18 @@
 #![deny(clippy::float_arithmetic, clippy::float_cmp, clippy::cast_precision_loss)]
 
 pub mod columns;
+pub mod drainage;
 pub mod fixed;
+pub mod graph;
+pub mod handover;
 pub mod kernel;
+pub mod scaled;
+pub mod storage;
 pub mod units;
 
 pub use columns::{Columns, GridSpec, Ledger, SegmentSpec};
+pub use drainage::{Drainage, DrainageSpec, Terrain};
+pub use graph::{Graph, GraphSchedule, GraphSpec, LinkSpec, NodeSpec};
 pub use kernel::Schedule;
+pub use storage::Storage;
 pub use units::LevelConsts;
