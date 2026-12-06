@@ -6,7 +6,7 @@
 //! segment). Any visiting order and any thread count give the same bits.
 
 use crate::columns::{BACK, CROSS_A_HI, CROSS_A_LO, CROSS_B_HI, CROSS_B_LO, Columns, DOWN, FWD, UP};
-use crate::fixed::{bits_u64, bits_u128, shr_round, shr_trunc};
+use crate::fixed::{bits_u128, shr_round, shr_trunc};
 use crate::units::{C_MAX, C_SHIFT, HEIGHT_LIMIT, LevelConsts, OPEN};
 
 /// How a step visits its items. Every schedule gives the same bits.
@@ -31,6 +31,23 @@ pub fn head(floor: i64, ceil: i64, cap: i64, k: i64, v: i64) -> i64 {
     }
 }
 
+/// Phase A, second half: the amount a segment has in transit, Q60. A link's
+/// remainder `r` is the fraction of a unit its exact flux has moved from
+/// `a` to `b` beyond the integer delivered, so a segment's effective amount
+/// is `V + (sum of r into it - sum of r out of it) / 2^60` (KERNEL.md
+/// section 5, "Amounts in transit"). Returns that sum and the head it adds
+/// (`K` times it above the crown).
+#[inline]
+fn in_transit(seg_link: &[u32], r: &[i64], v: i64, cap: i64, k: i64) -> (i128, i128) {
+    let mut f = 0i128;
+    for &e in seg_link {
+        let x = i128::from(r[(e >> 1) as usize]);
+        if e & 1 == 1 { f += x } else { f -= x }
+    }
+    let full = cap != OPEN && v >= cap;
+    (f, if full { f * i128::from(k) } else { f })
+}
+
 /// Phase B inputs.
 struct Momentum<'a> {
     consts: LevelConsts,
@@ -40,6 +57,11 @@ struct Momentum<'a> {
     zc: &'a [i64],
     nb: &'a [[u32; 8]],
     head: &'a [i64],
+    /// Phase A: (amount in transit, head in transit), Q60.
+    transit: &'a [(i128, i128)],
+    amount: &'a [i64],
+    cap: &'a [i64],
+    slot_k: &'a [i64],
     c: &'a [i64],
     r: &'a [i64],
     flux: &'a [i64],
@@ -50,9 +72,10 @@ impl Momentum<'_> {
     #[inline]
     fn link(&self, l: usize) -> (i64, i64) {
         let (zf, zc) = (self.zf[l], self.zc[l]);
+        let (a, b) = (self.link_a[l] as usize, self.link_b[l] as usize);
         // Hydrostatic reconstruction against the opening's floor.
-        let pa = self.head[self.link_a[l] as usize].max(zf);
-        let pb = self.head[self.link_b[l] as usize].max(zf);
+        let pa = self.head[a].max(zf);
+        let pb = self.head[b].max(zf);
         if pa == zf && pb == zf {
             // A dry opening: nothing to move, nothing owed.
             return (0, 0);
@@ -64,8 +87,13 @@ impl Momentum<'_> {
         let c0 = self.c[l];
         let k = &self.consts;
 
-        // Gravity: c -= G dP, rounded to nearest.
-        let mut c1 = i128::from(c0) - shr_round(dp * i128::from(k.g_mul), k.g_shift);
+        // Gravity: c -= G dP, rounded to nearest, with the heads' amounts in
+        // transit (above the opening floor) at 2^-20 of a unit.
+        let fa = if self.head[a] > zf { self.transit[a].1 } else { 0 };
+        let fb = if self.head[b] > zf { self.transit[b].1 } else { 0 };
+        let df = shr_round(fb - fa, C_SHIFT - 20);
+        let g = dp * i128::from(k.g_mul) + shr_round(df * i128::from(k.g_mul), 20);
+        let mut c1 = i128::from(c0) - shr_round(g, k.g_shift);
 
         // Momentum-conservative advection: c += sum w_k (c_k - c), weights
         // m_k / max(sum m, 2 h_bar) (a convex combination).
@@ -113,32 +141,79 @@ impl Momentum<'_> {
 
         let c1 = c1.clamp(-i128::from(C_MAX), i128::from(C_MAX)) as i64;
 
-        // Static rule (KERNEL.md section 5): no single-unit transfer lowers
-        // the potential at |dP| <= 1; below one quantum of kinetic energy
-        // the face is at rest.
-        if dp.abs() <= 1 && below_energy_quantum(c1, h2, k) {
-            return (0, 0);
+        // Static rule (KERNEL.md section 5): when no one-unit transfer
+        // across the link lowers the potential and the face's kinetic
+        // energy is under the cheaper transfer's band, the face is at rest.
+        if dp.abs() <= i128::from(2 * k_max(self.slot_k, self.link_a[l], self.link_b[l])) + 1 {
+            let (a, b) = (self.link_a[l] as usize, self.link_b[l] as usize);
+            let (va, vb) = (self.amount[a], self.amount[b]);
+            let (ca, cb) = (self.cap[a], self.cap[b]);
+            let (ka, kb) = (self.slot_k[a], self.slot_k[b]);
+            let up = |v: i64, cap: i64, kk: i64| if cap != OPEN && v >= cap { kk } else { 1 };
+            let down = |v: i64, cap: i64, kk: i64| if cap != OPEN && v > cap { kk } else { 1 };
+            let band_ab = i128::from(down(va, ca, ka) + up(vb, cb, kb));
+            let band_ba = i128::from(down(vb, cb, kb) + up(va, ca, ka));
+            // dp = Pb - Pa.
+            if -2 * dp <= band_ab && 2 * dp <= band_ba && below_band_energy(c1, h2, band_ab.min(band_ba) as u64, k) {
+                return (0, 0);
+            }
         }
         (c1, self.r[l])
     }
 }
 
-/// `h_bar c^2 < 2 G`, i.e. `h2 c^2 < 4 G`: the face's kinetic energy is
-/// under one unit lifted one unit. With `G = g_mul / 2^(s + 60)` and `c` in
-/// Q60: `h2 c_q^2 2^s < 4 g_mul 2^60`.
+/// The larger slot stiffness of a link's two segments (0 for open ones):
+/// a cheap bound that skips the static test for any `|dP|` past every band.
 #[inline]
-fn below_energy_quantum(c: i64, h2: i64, k: &LevelConsts) -> bool {
+fn k_max(slot_k: &[i64], a: u32, b: u32) -> i64 {
+    slot_k[a as usize].max(slot_k[b as usize]).max(1)
+}
+
+/// `h_bar c^2 < G band`, i.e. `h2 c^2 < 2 G band`: the face's kinetic
+/// energy (`h_bar c^2 / 2G` in g unit^2) is under `band / 2`. With
+/// `G = g_mul / 2^(s + 60)` and `c` in Q60: `h2 c_q^2 2^s < band g_mul 2^61`.
+/// Compared on 32-bit mantissas (relative precision 2^-31).
+#[inline]
+fn below_band_energy(c: i64, h2: i64, band: u64, k: &LevelConsts) -> bool {
     if c == 0 || h2 <= 0 {
         return true;
     }
-    let c2 = u128::from(c.unsigned_abs()) * u128::from(c.unsigned_abs());
-    let rhs = (k.g_mul as u128) << 62; // 4 g_mul 2^60 < 2^124
-    let lb = bits_u64(h2 as u64) + bits_u128(c2) + k.g_shift;
-    if lb > 126 {
-        // h2 c^2 2^s >= 2^(lb - 3) >= 2^124 > rhs.
+    let (m1, e1) = norm32(u128::from(h2 as u64));
+    let (m2, e2) = norm32(u128::from(c.unsigned_abs()) * u128::from(c.unsigned_abs()));
+    let (m3, e3) = norm32(u128::from(band));
+    let (m4, e4) = norm32(k.g_mul as u128);
+    less_scaled(
+        u128::from(m1) * u128::from(m2),
+        e1 + e2 + k.g_shift as i32,
+        u128::from(m3) * u128::from(m4),
+        e3 + e4 + 61,
+    )
+}
+
+/// `x` as `m 2^e` with `m` under 2^32.
+#[inline]
+fn norm32(x: u128) -> (u64, i32) {
+    let b = bits_u128(x);
+    if b <= 32 { (x as u64, 0) } else { ((x >> (b - 32)) as u64, (b - 32) as i32) }
+}
+
+/// `m1 2^e1 < m2 2^e2` for `m` under 2^64.
+#[inline]
+fn less_scaled(m1: u128, e1: i32, m2: u128, e2: i32) -> bool {
+    if m1 == 0 {
+        return m2 > 0;
+    }
+    if m2 == 0 {
         return false;
     }
-    ((h2 as u128) * c2) << k.g_shift < rhs
+    let (b1, b2) = (bits_u128(m1) as i32 + e1, bits_u128(m2) as i32 + e2);
+    if b1 != b2 {
+        return b1 < b2;
+    }
+    // Same magnitude: align to 64 significant bits.
+    let a1 = m1 << (64 - bits_u128(m1));
+    let a2 = m2 << (64 - bits_u128(m2));
+    a1 < a2
 }
 
 /// Phase C inputs.
@@ -148,13 +223,16 @@ struct Flux<'a> {
     zf: &'a [i64],
     zc: &'a [i64],
     head: &'a [i64],
+    transit: &'a [(i128, i128)],
     /// Phase B's (velocity, remainder).
     mom: &'a [(i64, i64)],
 }
 
 impl Flux<'_> {
     /// Raw flux (positive from `a` to `b`) and remainder:
-    /// `X = h_up c + r`, `F = trunc(X / 2^60)`, `r' = X - F 2^60`.
+    /// `X = h_up c + r`, `F = trunc(X / 2^60)`, `r' = X - F 2^60`, with the
+    /// upwind depth including its amount in transit while its surface is
+    /// inside the opening.
     #[inline]
     fn link(&self, l: usize) -> (i64, i64) {
         let (c, r) = self.mom[l];
@@ -164,11 +242,13 @@ impl Flux<'_> {
         }
         let up = if c > 0 { self.link_a[l] } else { self.link_b[l] } as usize;
         let (zf, zc) = (self.zf[l], self.zc[l]);
-        let h_up = self.head[up].max(zf).min(zc) - zf;
+        let p = self.head[up];
+        let h_up = p.max(zf).min(zc) - zf;
         if h_up == 0 {
             return (0, 0);
         }
-        let x = i128::from(h_up) * i128::from(c) + i128::from(r);
+        let frac = if p < zc { self.transit[up].0 } else { 0 };
+        let x = i128::from(h_up) * i128::from(c) + shr_trunc(frac * i128::from(c), C_SHIFT) + i128::from(r);
         let f = shr_trunc(x, C_SHIFT);
         let rem = x - (f << C_SHIFT);
         (f as i64, rem as i64)
@@ -268,6 +348,10 @@ impl Columns {
         {
             let (floor, ceil, cap, slot_k, amount) = (&self.floor, &self.ceil, &self.cap, &self.slot_k, &self.amount);
             run(&mut sc.head[..ns], so, th, |s| head(floor[s], ceil[s], cap[s], slot_k[s], amount[s]));
+            let (start, links, r) = (&self.seg_link_start, &self.seg_link, &self.r);
+            run(&mut sc.transit[..ns], so, th, |s| {
+                in_transit(&links[start[s] as usize..start[s + 1] as usize], r, amount[s], cap[s], slot_k[s])
+            });
         }
         // B: momentum.
         {
@@ -279,6 +363,10 @@ impl Columns {
                 zc: &self.zc,
                 nb: &self.nb,
                 head: &sc.head,
+                transit: &sc.transit,
+                amount: &self.amount,
+                cap: &self.cap,
+                slot_k: &self.slot_k,
                 c: &self.c,
                 r: &self.r,
                 flux: &self.flux,
@@ -293,6 +381,7 @@ impl Columns {
                 zf: &self.zf,
                 zc: &self.zc,
                 head: &sc.head,
+                transit: &sc.transit,
                 mom: &sc.mom,
             };
             run(&mut sc.raw[..nl], lo, th, |l| fx.link(l));

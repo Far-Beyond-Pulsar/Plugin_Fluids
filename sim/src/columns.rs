@@ -101,6 +101,8 @@ pub struct Columns {
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Scratch {
     pub head: Vec<i64>,
+    /// Phase A: (amount in transit, head in transit), Q60.
+    pub transit: Vec<(i128, i128)>,
     /// Phase B: (velocity, remainder) per link.
     pub mom: Vec<(i64, i64)>,
     /// Phase C: (raw flux, remainder).
@@ -238,6 +240,7 @@ impl Columns {
         let initial = amount.iter().map(|&v| i128::from(v)).sum();
         let scratch = Scratch {
             head: vec![0; n_segs],
+            transit: vec![(0, 0); n_segs],
             mom: vec![(0, 0); n_links],
             raw: vec![(0, 0); n_links],
             out: vec![0; n_segs],

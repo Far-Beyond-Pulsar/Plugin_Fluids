@@ -190,6 +190,38 @@ level 0 (16 units): it needs `c >= 1/16`, which is 3.75 m/s with
 With the remainder the delivered flux is the time integral of `h c` to
 within one unit, at any velocity.
 
+**Amounts in transit.** The remainder bounds the *cumulative* flux error,
+but that alone is not enough. Suppose the heads the momentum sees were the
+integer amounts. Each step, every face's delivered flux would differ from
+`h c` by up to one unit. Each segment's surface would then carry a
+bounded, broadband error that changes every step, forcing every mode of a
+scheme that is neutrally stable (forward–backward, section 3).
+
+Bounded random forcing of an undamped oscillator grows its amplitude as
+the square root of time. The grid-scale modes, which nothing damps at low
+velocity, random-walk. This was measured: in the sloshing basin of gate 4
+(2 m deep, 1 cm seiche, 0.25 m cells), grid noise reached about 50 units
+(3 mm) in 2000 steps, and the basin's energy grew by 60 %. Turning the
+static rule off did not change it. Its cause is the quantised heads, not
+the rule.
+
+The remainder is exactly the fraction of a unit the exact flux has
+already moved past the integer delivered. So a segment's effective amount is
+
+```
+V_eff = V + (sum of r on links into it - sum of r on links out of it) / 2^60
+```
+
+Phase A computes it. Gravity uses the effective heads, with the fraction
+at 2^-20 of a unit (`K` times it above a crown). The flux uses the effective
+upwind depth while the surface is inside the opening. Then
+`V_eff' = V_eff - sum h_eff c` exactly, so the effective state follows the
+real-valued scheme to the velocity's Q60 rounding. The integer amounts
+stay the authoritative, exactly conserved state. Each differs from its
+effective value by less than one unit per link, and the in-transit
+fractions sum to zero over the domain. With every remainder zero (a lake at
+rest), `V_eff = V` and section 3's fixed point is unchanged.
+
 **Rest and the residual slope.** Amounts are integers, so two cells of a
 lake cannot hold equal levels unless their total divides evenly. An exact
 gravity force would then never stop: an odd unit rocks between two cells
@@ -200,9 +232,20 @@ discrete potential energy settles it. Moving the top unit of a column at
 transfer lowers the energy only if `dP > 1`, and at `|dP| <= 1` no single
 transfer can.
 
-The rule (phase B, "static"): if `|dP| <= 1` and the face's kinetic energy
-after the step is below one unit lifted one unit, `c' = 0` and `r' = 0`.
-In Courant units that energy condition is `h_bar c'^2 < 2 G`.
+The general form covers full segments. Let `s+` be the head rise from
+adding one unit to a segment: 1 for a free surface, `K` for a full one.
+Let `s-` be the head fall from removing one: `K` above the crown, 1 at or
+below it. Moving one unit from `a` to `b` changes the potential by
+`(Pb - Pa) + (sa- + sb+) / 2`. That transfer is downhill only if
+`2 (Pa - Pb) > sa- + sb+`. The reverse is downhill only if
+`2 (Pb - Pa) > sb- + sa+`. For two free surfaces both bands are 2, which is
+`|dP| <= 1`.
+
+The rule (phase B, "static"): if neither transfer is downhill, and the
+face's kinetic energy after the step is below the smaller band's energy
+`band_min / 2` (one unit across the cheaper half-band), then `c' = 0` and
+`r' = 0`. In Courant units that energy condition is
+`h_bar c'^2 < G band_min`; for two free surfaces, `h_bar c'^2 < 2 G`.
 
 - A face at rest with `|dP| <= 1` stays at rest. It would gain `c' = G`,
   and `h_bar G^2 < 2 G` holds whenever `nu^2 = G h_bar < 2`, which the step
@@ -224,6 +267,17 @@ level 0.
 
 The tests do not assume a tilt never forms. Gate 6 measures the residual
 spread of two equalised basins and reports it against this bound.
+
+**Full segments at rest.** A full segment's head moves in steps of `K`, so
+a link touching one rests within `(K + 1) / 2`, and a link between two full
+segments within `K`. Two basins joined by a full passage of `M` links can
+therefore rest with levels differing by up to
+`(K + 1) / 2 + (M - 1) K + (K + 1) / 2`. With `K = 11` (a 0.5 m passage at
+level 0, `n = 1`) that is 0.7 mm a link. The slot's head resolution is
+`K`: a wider slot (smaller `K`) resolves heads more finely but stores more
+water above the crown and carries slower pressure waves. The derived `K` is
+the stiffest slot the step can carry. Gate 6 reports the measured
+difference against this bound.
 
 ## 6. Segments: a full segment's pressure head
 
