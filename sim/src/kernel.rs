@@ -14,7 +14,10 @@ use crate::units::{C_MAX, C_SHIFT, HEIGHT_LIMIT, LevelConsts, OPEN};
 pub enum Schedule<'a> {
     Sequential,
     /// Links and segments in the given orders (each a permutation).
-    Order { links: &'a [u32], segments: &'a [u32] },
+    Order {
+        links: &'a [u32],
+        segments: &'a [u32],
+    },
     /// Items split into this many contiguous ranges, one thread each.
     Threads(usize),
 }
@@ -194,7 +197,11 @@ fn below_band_energy(c: i64, h2: i64, band: u64, k: &LevelConsts) -> bool {
 #[inline]
 fn norm32(x: u128) -> (u64, i32) {
     let b = bits_u128(x);
-    if b <= 32 { (x as u64, 0) } else { ((x >> (b - 32)) as u64, (b - 32) as i32) }
+    if b <= 32 {
+        (x as u64, 0)
+    } else {
+        ((x >> (b - 32)) as u64, (b - 32) as i32)
+    }
 }
 
 /// `m1 2^e1 < m2 2^e2` for `m` under 2^64.
@@ -347,10 +354,18 @@ impl Columns {
         // A: heads.
         {
             let (floor, ceil, cap, slot_k, amount) = (&self.floor, &self.ceil, &self.cap, &self.slot_k, &self.amount);
-            run(&mut sc.head[..ns], so, th, |s| head(floor[s], ceil[s], cap[s], slot_k[s], amount[s]));
+            run(&mut sc.head[..ns], so, th, |s| {
+                head(floor[s], ceil[s], cap[s], slot_k[s], amount[s])
+            });
             let (start, links, r) = (&self.seg_link_start, &self.seg_link, &self.r);
             run(&mut sc.transit[..ns], so, th, |s| {
-                in_transit(&links[start[s] as usize..start[s + 1] as usize], r, amount[s], cap[s], slot_k[s])
+                in_transit(
+                    &links[start[s] as usize..start[s + 1] as usize],
+                    r,
+                    amount[s],
+                    cap[s],
+                    slot_k[s],
+                )
             });
         }
         // B: momentum.
@@ -393,6 +408,11 @@ impl Columns {
                 outflow(&links[start[s] as usize..start[s + 1] as usize], raw)
             });
         }
+        self.limited_segments += sc.out[..ns]
+            .iter()
+            .zip(&self.amount)
+            .filter(|&(o, &v)| *o > i128::from(v))
+            .count() as u64;
         // D2: limited flux per link.
         {
             let (a, b, raw, out, amount) = (&self.link_a, &self.link_b, &sc.raw, &sc.out, &self.amount);

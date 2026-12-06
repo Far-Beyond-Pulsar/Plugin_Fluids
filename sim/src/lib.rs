@@ -9,6 +9,8 @@
 //! denies `clippy::float_arithmetic`, and `tests/no_floats.rs` rejects any
 //! `f32`/`f64` token in `src/`.
 
+#![deny(clippy::float_arithmetic, clippy::float_cmp, clippy::cast_precision_loss)]
+
 pub mod columns;
 pub mod fixed;
 pub mod kernel;

@@ -20,7 +20,12 @@ pub struct SegmentSpec {
 
 impl SegmentSpec {
     pub fn open(floor: i32, amount: i64) -> Self {
-        Self { floor, ceiling: None, amount, fixed: false }
+        Self {
+            floor,
+            ceiling: None,
+            amount,
+            fixed: false,
+        }
     }
 }
 
@@ -95,6 +100,8 @@ pub struct Columns {
     pub flux: Vec<i64>,
     pub ledger: Ledger,
     pub steps: u64,
+    /// Segment-steps on which the outflow limiter scaled a segment's fluxes.
+    pub limited_segments: u64,
     pub(crate) scratch: Scratch,
 }
 
@@ -212,13 +219,17 @@ impl Columns {
             let ka = seg_col[a] as usize;
             let (ia, ja) = (ka % nx, ka / nx);
             for (slot, step) in [(DOWN, -1i64), (UP, 1)] {
-                let (ni, nj) = if axis == 0 { (ia as i64, ja as i64 + step) } else { (ia as i64 + step, ja as i64) };
+                let (ni, nj) = if axis == 0 {
+                    (ia as i64, ja as i64 + step)
+                } else {
+                    (ia as i64 + step, ja as i64)
+                };
                 if ni < 0 || nj < 0 || ni >= nx as i64 || nj >= ny as i64 {
                     continue;
                 }
                 let kn = nj as usize * nx + ni as usize;
-                let mut cands = (col_start[kn]..col_start[kn + 1])
-                    .flat_map(|s| faces[s as usize][2 * axis + 1].iter().copied());
+                let mut cands =
+                    (col_start[kn]..col_start[kn + 1]).flat_map(|s| faces[s as usize][2 * axis + 1].iter().copied());
                 n[slot] = best(&mut cands, lo, hi);
             }
             nb.push(n);
@@ -273,6 +284,7 @@ impl Columns {
             flux: vec![0; n_links + 1],
             ledger: Ledger { initial, boundary: 0 },
             steps: 0,
+            limited_segments: 0,
             scratch,
         }
     }

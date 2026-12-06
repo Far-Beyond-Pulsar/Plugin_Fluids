@@ -53,7 +53,10 @@ fn slosh(basin: f64, depth: f64, amp: f64, substeps: u32, periods: f64) -> Slosh
     let step_s = dt(&k);
     let t_cont = 2.0 * basin / (G * depth).sqrt();
     let nu = (G * depth).sqrt() * step_s / h;
-    assert!((G * depth).sqrt() * step_s / h + amp * (G / depth).sqrt() * step_s / h <= 0.5, "step policy");
+    assert!(
+        (G * depth).sqrt() * step_s / h + amp * (G / depth).sqrt() * step_s / h <= 0.5,
+        "step policy"
+    );
     let omega_d = 2.0 / step_s * (nu * (PI / basin * h / 2.0).sin()).asin();
     let t_disc = 2.0 * PI / omega_d;
     let steps = (periods * t_cont / step_s) as u64;
@@ -102,7 +105,10 @@ fn check(name: &str, basin: f64, depth: f64, amp: f64, substeps: u32, with_stati
         // threshold `delta sqrt(2 g / h)` (the first face's speed is
         // `(a / H) sqrt(g H) sin(pi / N)`).
         let u_first = amp / depth * (G * depth).sqrt() * (PI / n).sin();
-        assert!(u_first > DELTA * (2.0 * G / depth).sqrt(), "{name}: first face {u_first} m/s");
+        assert!(
+            u_first > DELTA * (2.0 * G / depth).sqrt(),
+            "{name}: first face {u_first} m/s"
+        );
         0.0
     };
     let budget = quant + nonlin + stiction;

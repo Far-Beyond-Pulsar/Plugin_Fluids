@@ -32,7 +32,12 @@ fn rough_lake(level: u32, nx: usize, ny: usize) -> (Columns, usize, usize) {
             // Reservoir column on the left edge, at the lake level.
             if i == 0 {
                 let floor = bed.min(eta - delta(0.5));
-                columns.push(vec![SegmentSpec { floor, ceiling: None, amount: wet(floor), fixed: true }]);
+                columns.push(vec![SegmentSpec {
+                    floor,
+                    ceiling: None,
+                    amount: wet(floor),
+                    fixed: true,
+                }]);
                 continue;
             }
             if bed > eta {
@@ -48,7 +53,12 @@ fn rough_lake(level: u32, nx: usize, ny: usize) -> (Columns, usize, usize) {
                 let over = (i64::from(eta - ceiling) * upd + kk / 2) / kk;
                 let slab = ceiling + delta(0.2);
                 columns.push(vec![
-                    SegmentSpec { floor: bed, ceiling: Some(ceiling), amount: cap + over, fixed: false },
+                    SegmentSpec {
+                        floor: bed,
+                        ceiling: Some(ceiling),
+                        amount: cap + over,
+                        fixed: false,
+                    },
                     SegmentSpec::open(slab, wet(slab)),
                 ]);
                 continue;
@@ -68,8 +78,16 @@ fn check_rest(level: u32, nx: usize, ny: usize) {
     let before = snapshot(&c);
     for _ in 0..10_000 {
         step(&mut c);
-        assert!(c.flux.iter().all(|&f| f == 0), "level {level}: a flux moved at step {}", c.steps);
-        assert!(c.c.iter().all(|&v| v == 0), "level {level}: a velocity at step {}", c.steps);
+        assert!(
+            c.flux.iter().all(|&f| f == 0),
+            "level {level}: a flux moved at step {}",
+            c.steps
+        );
+        assert!(
+            c.c.iter().all(|&v| v == 0),
+            "level {level}: a velocity at step {}",
+            c.steps
+        );
     }
     assert_eq!(snapshot(&c), before, "level {level}: state changed");
     assert_eq!(c.ledger.boundary, 0);

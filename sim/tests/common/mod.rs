@@ -59,7 +59,10 @@ pub fn channel(k: LevelConsts, n: usize, bed: impl Fn(f64) -> f64, depth: impl F
     let columns = (0..n)
         .map(|i| {
             let x = (i as f64 + 0.5) * h;
-            vec![SegmentSpec::open(delta(bed(x)), amount_for_depth(depth(x).max(0.0), &k))]
+            vec![SegmentSpec::open(
+                delta(bed(x)),
+                amount_for_depth(depth(x).max(0.0), &k),
+            )]
         })
         .collect();
     Columns::new(&GridSpec { nx: n, ny: 1, columns }, k)

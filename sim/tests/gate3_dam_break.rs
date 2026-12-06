@@ -84,7 +84,10 @@ fn run(level: u32, substeps: u32, hr: f64, front_level: f64) -> Run {
     // L1 against the exact cell average (32 samples a cell).
     let mut l1 = 0.0;
     for i in 0..n {
-        let avg: f64 = (0..32).map(|q| exact((i as f64 + (q as f64 + 0.5) / 32.0) * h, t, hr)).sum::<f64>() / 32.0;
+        let avg: f64 = (0..32)
+            .map(|q| exact((i as f64 + (q as f64 + 0.5) / 32.0) * h, t, hr))
+            .sum::<f64>()
+            / 32.0;
         l1 += (depth_m(&c, i) - avg).abs() * h;
     }
     // Front: the last crossing of front_level from the right, interpolated
@@ -103,20 +106,36 @@ fn run(level: u32, substeps: u32, hr: f64, front_level: f64) -> Run {
     } else {
         DAM + t * stoker_middle(H0, hr).2
     };
-    Run { dx: h, l1, front, front_exact }
+    Run {
+        dx: h,
+        l1,
+        front,
+        front_exact,
+    }
 }
 
 fn check(name: &str, hr: f64, front_level: f64, h_level: f64) {
-    let runs: Vec<Run> = [(2, 1), (1, 2), (0, 4)].iter().map(|&(l, n)| run(l, n, hr, front_level)).collect();
+    let runs: Vec<Run> = [(2, 1), (1, 2), (0, 4)]
+        .iter()
+        .map(|&(l, n)| run(l, n, hr, front_level))
+        .collect();
     for (i, r) in runs.iter().enumerate() {
-        let order = if i > 0 { (runs[i - 1].l1 / r.l1).log2() } else { f64::NAN };
+        let order = if i > 0 {
+            (runs[i - 1].l1 / r.l1).log2()
+        } else {
+            f64::NAN
+        };
         let speed_err = (r.front - r.front_exact) / T_END;
         let allowed = (r.l1 / h_level + r.dx / 2.0) / T_END;
         eprintln!(
             "gate 3 {name}: dx {:.2} m  L1 {:.5} m^2  order {:.3}  front {:.3} m (exact {:.3})  speed error {:+.4} m/s (allowed {:.4})",
             r.dx, r.l1, order, r.front, r.front_exact, speed_err, allowed
         );
-        assert!(speed_err.abs() <= allowed, "{name} dx {}: front speed error {speed_err} > {allowed}", r.dx);
+        assert!(
+            speed_err.abs() <= allowed,
+            "{name} dx {}: front speed error {speed_err} > {allowed}",
+            r.dx
+        );
         if i > 0 {
             assert!(r.l1 < runs[i - 1].l1, "{name}: refinement did not reduce the L1 error");
         }

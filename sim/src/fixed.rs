@@ -5,11 +5,7 @@
 #[inline]
 pub fn shr_round(x: i128, s: u32) -> i128 {
     let half = 1i128 << (s - 1);
-    if x >= 0 {
-        (x + half) >> s
-    } else {
-        -((half - x) >> s)
-    }
+    if x >= 0 { (x + half) >> s } else { -((half - x) >> s) }
 }
 
 /// `x / 2^s` truncated toward zero.

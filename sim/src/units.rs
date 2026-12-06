@@ -69,7 +69,13 @@ impl LevelConsts {
             assert!((1..=126).contains(&s), "friction shift {s}");
             (m, s as u32)
         });
-        Self { level, substeps, g_mul, g_shift: g_shift as u32, friction }
+        Self {
+            level,
+            substeps,
+            g_mul,
+            g_shift: g_shift as u32,
+            friction,
+        }
     }
 
     /// Amount units in one delta of depth at this level: 4^L.
@@ -81,7 +87,11 @@ impl LevelConsts {
     /// the level's range (UNITS.md, "Surface height").
     pub fn height(&self, z: i32) -> i64 {
         let h = i64::from(z) << (2 * self.level);
-        assert!(h.abs() < HEIGHT_LIMIT, "height {z} delta is outside level {}'s range", self.level);
+        assert!(
+            h.abs() < HEIGHT_LIMIT,
+            "height {z} delta is outside level {}'s range",
+            self.level
+        );
         h
     }
 
