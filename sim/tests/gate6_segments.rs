@@ -8,8 +8,8 @@
 //!    (slot) as A drains into B.
 //!
 //!    Expected:
-//!    - rest is reached (every velocity and flux zero), and the state is
-//!      then bit-identical for 10,000 more steps;
+//!    - rest is reached (every velocity and flux zero) by the bound below,
+//!      and the state is then bit-identical for 10,000 more steps;
 //!    - at rest every link is within its static band (KERNEL.md section
 //!      5), so two cells' heads differ by at most the half-bands along the
 //!      path between them: 1 unit a link between open segments,
@@ -22,13 +22,61 @@
 //!      band.
 //! 2. A sealed chamber: full segments under a ceiling, no opening, with
 //!    unequal overpressures and air pockets, plus a second chamber stacked
-//!    above it, slosh for 20,000 steps. The total is the same integer after
-//!    every step, no amount goes negative, and the heads come to rest
-//!    within their bands.
+//!    above it, slosh until rest. The total is the same integer after every
+//!    step, no amount goes negative, every link is at rest by the bound
+//!    below, and the state is then bit-identical for 10,000 more steps.
+//!
+//! The rest bound. In Courant units a step, Chezy friction takes
+//! `dc = -kappa c|c|` with `kappa = Kf / h_bar` (`Kf` per delta of depth,
+//! `LevelConsts::friction`), and the kernel's decrement is the ceiling of
+//! that, never less. The static rule (KERNEL.md section 5) zeroes a face
+//! whose heads are within its band and whose energy `h_bar c^2 / 2G` is
+//! under half the band, that is `|c| < c_th = sqrt(G band / h_bar)`.
+//! Both get worse as `h_bar` grows and the band shrinks, so over every link
+//! `kappa >= Kf / h_max` and `c_th >= sqrt(2 G / h_max)` with `h_max` the
+//! deepest opening and 2 the smallest band (two open sides).
+//!
+//! Friction alone takes a link's velocity amplitude `A` (the peak of an
+//! oscillation, or a steady speed) down by `dA/dn = -beta kappa A^2`, with
+//! `beta = 1` for a steady flow and `beta = <|sin|^3> = 4 / (3 pi)` for a
+//! sinusoidal one. So `1 / A_n >= 1 / A_0 + beta kappa n > beta kappa n`
+//! whatever the start: after `N = 3 pi / (4 kappa c_th)` steps every
+//! amplitude is under `c_th`. The total energy (potential plus kinetic) is
+//! then under half the smallest band on every face, so no one-unit transfer
+//! lowers the potential and every face meets the static rule: the state is
+//! at rest by step `N`. Advection, the outflow limiter and the truncation of
+//! the transport velocity only take energy out, so they shorten the time
+//! and never lengthen it. The assertions use `N` from the run's constants.
+//!
+//! What the measured times show. Both scenes rest three to four orders of
+//! magnitude under `N` (chamber 19,056 of 3.97e7, basins 198,665 of 9.4e8),
+//! for two reasons the bound leaves out. It takes the worst link
+//! everywhere, while a link between full segments has a band of `2K` (`K`
+//! 9 and 45 here), so its `c_th` is `sqrt(K)` larger, and its opening is a
+//! segment's height, not the deepest head. And friction is not the main
+//! loss: the chamber's last motion is a circulation around a ring of full
+//! segments whose neighbours already rest, and the momentum-conservative
+//! advection (KERNEL.md section 3) relaxes such a face toward its resting
+//! neighbours by `h_up / (2 h_bar)`, a half, of the difference a step, a
+//! linear decay. An estimate of the ring's tail from that rate is 28,600
+//! steps against the 9,500 measured after the last larger motion.
 
 mod common;
 use common::*;
 use fluids_sim::{GridSpec, LevelConsts, SegmentSpec, TileSet};
+
+/// The step by which every link is at rest (the header's bound):
+/// `N = 3 pi / (4 kappa c_th)`, `kappa = Kf / h_max`,
+/// `c_th = sqrt(2 G / h_max)`, `h_max` the deepest opening in delta.
+fn rest_bound(k: &LevelConsts, h_max: i64) -> u64 {
+    let (m, e) = k.friction.expect("the bound needs friction");
+    let kf = m as f64 / 2f64.powi(e);
+    let g = k.g62 as f64 / 2f64.powi(62);
+    let h = h_max as f64;
+    let kappa = kf / h;
+    let c_th = (2.0 * g / h).sqrt();
+    (3.0 * std::f64::consts::PI / (4.0 * kappa * c_th)).ceil() as u64
+}
 
 #[test]
 fn basins_equalise_under_a_wall() {
@@ -40,16 +88,16 @@ fn basins_equalise_under_a_wall() {
     let mut columns = Vec::new();
     for i in 0..na + nw + nb {
         columns.push(vec![if i < na {
-            SegmentSpec::open(0, amount_for_depth(2.0, &k))
+            SegmentSpec::open(0, amount_for_depth(2.0))
         } else if i < na + nw {
             SegmentSpec {
                 floor: 0,
                 ceiling: Some(roof),
-                amount: amount_for_depth(0.2, &k),
+                amount: amount_for_depth(0.2),
                 fixed: false,
             }
         } else {
-            SegmentSpec::open(0, amount_for_depth(0.2, &k))
+            SegmentSpec::open(0, amount_for_depth(0.2))
         }]);
     }
     let mut c = TileSet::new(
@@ -64,20 +112,26 @@ fn basins_equalise_under_a_wall() {
     let kk = c.slot_k(na, 0, 0);
     let cap = c.cap(na, 0, 0);
 
+    // Every floor is 0, so no opening is deeper than the highest head
+    // reached over the run (a passage head counts its slot pressure, which
+    // only makes the bound larger).
+    let deepest = |c: &TileSet| (0..na + nw + nb).map(|i| c.head(i, 0, 0)).max().unwrap();
+    let mut h_max = deepest(&c);
     let mut steps_to_rest = None;
-    let limit = 2_000_000u64;
-    while c.steps < limit {
+    while c.steps < rest_bound(&k, h_max) {
         step(&mut c);
+        h_max = h_max.max(deepest(&c));
         if at_rest(&c) {
             steps_to_rest = Some(c.steps);
             break;
         }
     }
+    let bound = rest_bound(&k, h_max);
     let rest = steps_to_rest.unwrap_or_else(|| {
         let links = c.links();
         let moving = links.iter().filter(|l| l.flux != 0).count();
         let max_c = links.iter().map(|l| l.c.unsigned_abs()).max().unwrap();
-        panic!("no rest within {limit} steps: {moving} links moving, max |c| {max_c}");
+        panic!("no rest by the bound {bound}: {moving} links moving, max |c| {max_c}");
     });
     let before = snapshot(&c);
     for _ in 0..10_000 {
@@ -112,9 +166,10 @@ fn basins_equalise_under_a_wall() {
         .sum::<f64>()
         / n;
     eprintln!(
-        "gate 6 basins: rest after {rest} steps ({:.1} s); basin heads A {a_lo}..{a_hi}, B {b_lo}..{b_hi} units, spread {spread} units ({:.3} mm), band {band} units; \
+        "gate 6 basins: rest after {rest} steps ({:.1} s), bound {bound} (h_max {h_max} delta, ratio {:.2e}); basin heads A {a_lo}..{a_hi}, B {b_lo}..{b_hi} units, spread {spread} units ({:.3} mm), band {band} units; \
          mean level {:.5} m vs {:.5} m from the total; slot K {kk}; total {total} unchanged",
         rest as f64 * dt(&k),
+        rest as f64 / bound as f64,
         spread as f64 * DELTA * 1e3,
         mean * DELTA,
         eta * DELTA
@@ -128,10 +183,9 @@ fn basins_equalise_under_a_wall() {
 fn sealed_chamber_keeps_its_amount() {
     let k = LevelConsts::new(0, 1, Some(40));
     let (nx, ny) = (16usize, 12usize);
-    let upd = k.units_per_delta();
     let (h1, gap, h2) = (delta(0.6), delta(0.1), delta(0.4));
-    let cap1 = i64::from(h1) * upd;
-    let cap2 = i64::from(h2) * upd;
+    let cap1 = i64::from(h1);
+    let cap2 = i64::from(h2);
     let mut columns = Vec::new();
     for j in 0..ny {
         for i in 0..nx {
@@ -162,23 +216,34 @@ fn sealed_chamber_keeps_its_amount() {
     }
     let mut c = TileSet::new(&GridSpec { nx, ny, columns }, k);
     let total = c.total();
+    // No head reaches past a ceiling's depth into an opening: the deepest
+    // opening is the lower chamber's height.
+    let bound = rest_bound(&k, i64::from(h1.max(h2)));
     let mut rest_at = None;
-    for _ in 0..20_000 {
+    while c.steps < bound {
         step(&mut c);
         assert_eq!(c.total(), total, "the chamber's total changed at step {}", c.steps);
         assert!(c.snapshot().0.iter().all(|&v| v >= 0));
-        if rest_at.is_none() && at_rest(&c) {
+        if at_rest(&c) {
             rest_at = Some(c.steps);
+            break;
         }
     }
-    let rest = rest_at.expect("the chambers must come to rest");
+    let rest = rest_at.unwrap_or_else(|| panic!("the chambers must come to rest by the bound {bound}"));
+    let before = snapshot(&c);
+    for _ in 0..10_000 {
+        step(&mut c);
+        assert!(at_rest(&c), "a flux after rest at step {}", c.steps);
+    }
+    assert_eq!(snapshot(&c), before, "state changed after rest");
+    assert_eq!(c.total(), total);
     let k1 = c.slot_k(0, 0, 0);
     let lower: Vec<i64> = (0..nx * ny).map(|q| c.head(q % nx, q / nx, 0)).collect();
     let spread = lower.iter().max().unwrap() - lower.iter().min().unwrap();
     eprintln!(
-        "gate 6 chamber: {} segments, total {total} unchanged for 20000 steps, rest after {rest} steps, lower chamber heads spread {spread} units (K {k1}), {} links",
+        "gate 6 chamber: {} segments, {} links, total {total} unchanged, rest after {rest} steps, bound {bound} (ratio {:.2e}), lower chamber heads spread {spread} units (K {k1})",
         c.n_segments(),
-        c.n_links()
+        c.n_links(),
+        rest as f64 / bound as f64
     );
-    assert!(at_rest(&c));
 }

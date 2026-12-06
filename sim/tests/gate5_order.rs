@@ -32,16 +32,15 @@ const NY: usize = 32;
 fn spec() -> (GridSpec, LevelConsts) {
     let (nx, ny) = (NX, NY);
     let k = LevelConsts::new(0, 2, Some(40));
-    let upd = k.units_per_delta();
     let mut columns = Vec::new();
     for j in 0..ny {
         for i in 0..nx {
             let bed = delta(0.2 * hash01(i as u64, j as u64, 3) + if (i / 5 + j / 4) % 6 == 0 { 0.9 } else { 0.0 });
             let level = if i < nx / 3 { delta(1.2) } else { delta(0.3) };
-            let wet = |floor: i32| (i64::from(level - floor) * upd).max(0);
+            let wet = |floor: i32| (i64::from(level - floor)).max(0);
             if i % 9 == 4 && j % 9 == 4 && i > nx / 2 {
                 // Water on a 2 m ledge above dry ground, falling over four edges.
-                columns.push(vec![SegmentSpec::open(delta(2.0), amount_for_depth(0.3, &k))]);
+                columns.push(vec![SegmentSpec::open(delta(2.0), amount_for_depth(0.3))]);
             } else if i == nx - 1 {
                 columns.push(vec![SegmentSpec {
                     floor: bed,
@@ -55,7 +54,7 @@ fn spec() -> (GridSpec, LevelConsts) {
                     SegmentSpec {
                         floor: bed,
                         ceiling: Some(ceiling),
-                        amount: wet(bed).min(i64::from(ceiling - bed) * upd),
+                        amount: wet(bed).min(i64::from(ceiling - bed)),
                         fixed: false,
                     },
                     SegmentSpec::open(ceiling + delta(0.1), wet(ceiling + delta(0.1))),
@@ -82,7 +81,7 @@ fn scene(t: usize) -> TileSet {
     let links = c.links();
     for &s in c.segment_ids().iter().step_by(13) {
         let (i, j, kk) = s;
-        if c.amount(i, j, kk) == 0 || c.cap(i, j, kk) != fluids_sim::units::OPEN {
+        if c.amount(i, j, kk) == 0 || c.cap(i, j, kk) != i64::from(fluids_sim::units::OPEN) {
             continue;
         }
         for l in &links {

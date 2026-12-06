@@ -18,20 +18,21 @@ pub fn dx(level: u32) -> f64 {
     0.25 * f64::from(1u32 << level)
 }
 
-/// Seconds a step.
+/// Seconds a step: `2^L / (60 n)`.
 pub fn dt(k: &LevelConsts) -> f64 {
-    1.0 / (60.0 * f64::from(k.substeps))
+    f64::from(1u32 << k.level) / (60.0 * f64::from(k.substeps))
 }
 
-/// Amount (units) of `depth_m` metres in one column of a level, nearest.
-pub fn amount_for_depth(depth_m: f64, k: &LevelConsts) -> i64 {
-    (depth_m / DELTA * k.units_per_delta() as f64).round() as i64
+/// Amount (level units: delta of depth over the level's cell) of `depth_m`
+/// metres, nearest.
+pub fn amount_for_depth(depth_m: f64) -> i64 {
+    (depth_m / DELTA).round() as i64
 }
 
-/// Depth in metres of the one segment of column `i` of a channel (amount
-/// over its column area).
+/// Depth in metres of the one segment of column `i` of a channel (its
+/// amount in base units over its column area).
 pub fn depth_m(c: &TileSet, i: usize) -> f64 {
-    c.amount(i, 0, 0) as f64 / c.consts.units_per_delta() as f64 * DELTA
+    c.amount_base(i, 0, 0) as f64 / c.consts.base_per_unit() as f64 * DELTA
 }
 
 /// One step, asserting the ledger identity (gate 2: the total is the same
@@ -55,10 +56,7 @@ pub fn channel(k: LevelConsts, n: usize, bed: impl Fn(f64) -> f64, depth: impl F
     let columns = (0..n)
         .map(|i| {
             let x = (i as f64 + 0.5) * h;
-            vec![SegmentSpec::open(
-                delta(bed(x)),
-                amount_for_depth(depth(x).max(0.0), &k),
-            )]
+            vec![SegmentSpec::open(delta(bed(x)), amount_for_depth(depth(x).max(0.0)))]
         })
         .collect();
     TileSet::new(&GridSpec { nx: n, ny: 1, columns }, k)

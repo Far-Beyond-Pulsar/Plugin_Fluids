@@ -1,7 +1,8 @@
 //! Exact integer fluid state and its kernels (`fluids.md`, section 3).
 //!
 //! This crate holds the liquid column kernel (phase f1 step 2) and the tiles
-//! it steps (`tiles.rs`): integer
+//! it steps (`tiles.rs`), and the hand-over of amounts between levels
+//! (`levels.rs`): integer
 //! amounts moved as integer fluxes, so a domain's total never drifts and
 //! the state is the same bits on every machine and for any thread count.
 //! `UNITS.md` derives the units; `KERNEL.md` derives the scheme.
@@ -14,6 +15,7 @@
 
 pub mod fixed;
 pub mod kernel;
+pub mod levels;
 pub mod tiles;
 pub mod units;
 

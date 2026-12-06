@@ -22,22 +22,21 @@ use fluids_sim::{GridSpec, LevelConsts, SegmentSpec, TileSet};
 fn scene(shift: i32) -> TileSet {
     let (nx, ny) = (24usize, 20usize);
     let k = LevelConsts::new(0, 2, Some(40));
-    let upd = k.units_per_delta();
     let mut columns = Vec::new();
     for j in 0..ny {
         for i in 0..nx {
             let bed = delta(0.2 * hash01(i as u64, j as u64, 9) + if (i / 4 + j / 3) % 5 == 0 { 0.9 } else { 0.0 });
             let level = if i < nx / 3 { delta(1.2) } else { delta(0.3) };
-            let wet = |floor: i32| (i64::from(level - floor) * upd).max(0);
+            let wet = |floor: i32| (i64::from(level - floor)).max(0);
             if i == 17 && j == 10 {
-                columns.push(vec![SegmentSpec::open(delta(2.0) + shift, amount_for_depth(0.3, &k))]);
+                columns.push(vec![SegmentSpec::open(delta(2.0) + shift, amount_for_depth(0.3))]);
             } else if (i * 5 + j * 3) % 7 == 0 {
                 let ceiling = bed + delta(0.4);
                 columns.push(vec![
                     SegmentSpec {
                         floor: bed + shift,
                         ceiling: Some(ceiling + shift),
-                        amount: wet(bed).min(i64::from(ceiling - bed) * upd),
+                        amount: wet(bed).min(i64::from(ceiling - bed)),
                         fixed: false,
                     },
                     SegmentSpec::open(ceiling + delta(0.1) + shift, wet(ceiling + delta(0.1))),

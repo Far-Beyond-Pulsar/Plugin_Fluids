@@ -19,7 +19,6 @@ use fluids_sim::{GridSpec, LevelConsts, SegmentSpec, TileSet};
 fn rough_lake(level: u32, nx: usize, ny: usize) -> (TileSet, usize, usize) {
     let k = LevelConsts::new(level, 1, Some(40));
     let eta = delta(1.0);
-    let upd = k.units_per_delta();
     let mut columns = Vec::new();
     let (mut islands, mut caves) = (0, 0);
     for j in 0..ny {
@@ -28,7 +27,7 @@ fn rough_lake(level: u32, nx: usize, ny: usize) -> (TileSet, usize, usize) {
             // Smooth hills reaching 1.5 m plus +-0.15 m of per-cell roughness.
             let hills = 0.75 + 0.75 * ((x * 9.0).sin() * (y * 7.0).cos());
             let bed = delta(hills.min(1.55) * 0.9 + 0.3 * (hash01(i as u64, j as u64, 7) - 0.5));
-            let wet = |floor: i32| (i64::from(eta - floor) * upd).max(0);
+            let wet = |floor: i32| (i64::from(eta - floor)).max(0);
             // Reservoir column on the left edge, at the lake level.
             if i == 0 {
                 let floor = bed.min(eta - delta(0.5));
@@ -48,9 +47,9 @@ fn rough_lake(level: u32, nx: usize, ny: usize) -> (TileSet, usize, usize) {
             if (i * 31 + j * 17) % 7 == 0 && bed + delta(0.5) < eta {
                 caves += 1;
                 let ceiling = bed + delta(0.3);
-                let cap = i64::from(ceiling - bed) * upd;
-                let kk = k.slot_k(cap);
-                let over = (i64::from(eta - ceiling) * upd + kk / 2) / kk;
+                let cap = i64::from(ceiling - bed);
+                let kk = i64::from(k.slot_k(cap as i32));
+                let over = (i64::from(eta - ceiling) + kk / 2) / kk;
                 let slab = ceiling + delta(0.2);
                 columns.push(vec![
                     SegmentSpec {

@@ -17,21 +17,31 @@
 //! phase over the window, and writes its own columns' new state into a
 //! spare buffer. Tiles never write what another tile reads, so any tile
 //! order and any thread count give the same bits.
+//!
+//! In the window, segments and links each live in one flat index space:
+//! dense columns at their position `q`, then general segments, then a sink
+//! slot a scatter outside its region writes to; dense `x` links at `q`,
+//! dense `y` links at `W^2 + q`, then general links, then a slot that reads
+//! as no link. No phase checks a tag.
 
 use std::collections::{HashMap, HashSet};
 
 use crate::kernel::{
     self, LinkIn, NC_BACK, NC_DOWN, NC_FWD, NC_UP, NF_A_HI, NF_A_LO, NF_B_HI, NF_B_LO, NF_BACK, NF_FWD, Side,
 };
-use crate::units::{C_SHIFT, HEIGHT_LIMIT, LevelConsts, OPEN};
+use crate::levels;
+use crate::units::{C_SHIFT, CT_SHIFT, HEIGHT_LIMIT, LevelConsts, OPEN};
 
 /// Columns on a tile's side (KERNEL.md section 8, "Tile size").
 pub const TILE: usize = 32;
 /// The step's dependency radius in columns (KERNEL.md section 8, "Halo"):
 /// a tile's new state reads the old state at most this far outside it.
 pub const HALO: usize = 3;
+/// The floor of a column that is not dense, in the dense arrays: a wall.
+const WALL: i32 = HEIGHT_LIMIT;
 
-/// One segment of a column as authored: heights in delta, amount in units.
+/// One segment of a column as authored: heights in delta, amount in level
+/// units (one delta of depth over the level's cell).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SegmentSpec {
     pub floor: i32,
@@ -64,12 +74,13 @@ pub struct GridSpec {
     pub columns: Vec<Vec<SegmentSpec>>,
 }
 
-/// Exact amount ledger: the total changes only by what boundaries book.
+/// Exact amount ledger in base units (2^-18 m^3): the total changes only
+/// by what boundaries book.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Ledger {
     /// Total at construction.
     pub initial: i128,
-    /// Net amount reservoirs added (negative: removed).
+    /// Net amount reservoirs and hand-overs added (negative: removed).
     pub boundary: i128,
 }
 
@@ -79,11 +90,12 @@ pub struct Ledger {
 pub struct TileSummary {
     /// A link the tile owns moved a nonzero flux.
     pub moved: bool,
-    /// The largest `|c|` (Q60) on a link the tile owns.
+    /// The largest `|c|` (Q62) on a link the tile owns.
     pub max_speed: u64,
-    /// `sum 2 h_bar (c^2 >> 60)` over the tile's links, saturating: twice
-    /// the kinetic energy in `G` times amount units (the rest rule compares
-    /// one link's `h_bar c^2` with `G band`).
+    /// `sum 2 h_bar c_t^2` over the tile's links (`c_t` the transport
+    /// velocity, so Q60), saturating: twice the kinetic energy in `G` times
+    /// level units (the rest rule compares one link's `h_bar c^2` with
+    /// `G band`).
     pub kinetic: u128,
 }
 
@@ -116,39 +128,24 @@ pub struct LinkView {
     pub a: (usize, usize, usize),
     pub b: (usize, usize, usize),
     pub axis: u8,
+    /// Velocity (Q62 Courant), remainder (Q30 level units), last flux.
     pub c: i64,
     pub r: i64,
     pub flux: i64,
 }
 
 const NONE: u32 = u32::MAX;
-/// Tag of a general segment in a segment reference (else a dense slot).
+/// Tag of a general segment in a tile's segment reference (else a dense
+/// slot). Used only when building and for reservoirs, never in a phase.
 const GEN: u32 = 1 << 31;
-/// A segment reference a scatter skips (outside the region it feeds).
-const SINK: u32 = u32::MAX;
-/// Link references in a window: a tag in the top two bits.
-const LX: u32 = 0;
-const LY: u32 = 1;
-const LG: u32 = 2;
-const LNONE: u32 = u32::MAX;
 
-#[inline(always)]
-fn lref(tag: u32, i: usize) -> u32 {
-    tag << 30 | i as u32
-}
-
-/// A general segment's shape (level units).
+/// A segment's shape: heights in delta, the slot stiffness.
 #[derive(Clone, Copy, Debug)]
 struct Shape {
-    floor: i64,
-    ceil: i64,
-    cap: i64,
-    k: i64,
-}
-
-#[derive(Clone, Copy, Debug)]
-struct GSeg {
-    shape: Shape,
+    floor: i32,
+    ceil: i32,
+    cap: i32,
+    k: i32,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -165,52 +162,55 @@ struct GLink {
 #[derive(Clone, Debug, Default)]
 struct TileState {
     /// Dense amounts (0 where the column is not dense).
-    v: Vec<i64>,
-    /// Dense links on each column's `+x` and `+y` faces: velocity (Q60),
-    /// remainder (Q60), last flux.
+    v: Vec<i32>,
+    /// Dense links on each column's `+x` and `+y` faces: velocity (Q62),
+    /// remainder (Q30), last flux.
     cx: Vec<i64>,
-    rx: Vec<i64>,
-    fx: Vec<i64>,
+    rx: Vec<i32>,
+    fx: Vec<i32>,
     cy: Vec<i64>,
-    ry: Vec<i64>,
-    fy: Vec<i64>,
+    ry: Vec<i32>,
+    fy: Vec<i32>,
     /// General segments' amounts and general links' state.
-    gv: Vec<i64>,
+    gv: Vec<i32>,
     gc: Vec<i64>,
-    gr: Vec<i64>,
-    gf: Vec<i64>,
+    gr: Vec<i32>,
+    gf: Vec<i32>,
 }
 
 /// The general part of a tile's window: general segments and links within
 /// the halo, the dense links whose neighbours are general, and which items
-/// each phase visits. Static until the structure changes.
+/// each phase visits. Static until the structure changes. Every reference
+/// is an index in the window's flat segment or link space.
 #[derive(Clone, Debug, Default)]
 struct WinGraph {
-    /// Window general segment `i`: (tile, index) of its state, its shape.
+    /// Window general segment `i` (index `W^2 + i`): (tile, index) of its
+    /// state, its shape.
     seg_src: Vec<(u32, u32)>,
     seg: Vec<Shape>,
-    /// Window general link `i`: (tile, index) of its state, endpoints
-    /// (segment references), opening.
+    /// Window general link `i` (index `2 W^2 + i`): (tile, index) of its
+    /// state, endpoints, opening.
     link_src: Vec<(u32, u32)>,
     link_ab: Vec<(u32, u32)>,
-    link_z: Vec<(i64, i64)>,
+    link_z: Vec<(i32, i32)>,
     /// Phase A: every window general link, with its endpoints restricted to
-    /// the transit region.
+    /// the transit region (else the sink).
     transit: Vec<(u32, u32, u32)>,
     /// Phases B and C: general links touching the outflow region, with
     /// their neighbours (`BACK, FWD, DOWN, UP, A_LO, A_HI, B_LO, B_HI`) and
     /// their endpoints restricted to the outflow region.
     raw: Vec<(u32, [u32; 8], (u32, u32))>,
-    /// Wall slots (dense link references with no dense link) that phase B
-    /// reads as a general link: (slot, window general link).
+    /// Wall slots (dense link indices with no dense link) that phase B
+    /// reads as a general link: (slot, general link index).
     proxies: Vec<(u32, u32)>,
-    /// Dense links (link references) that read a slot holding something
-    /// other than their neighbour, with their neighbours.
+    /// Dense links that read a slot holding something other than their
+    /// neighbour, with their neighbours.
     patches: Vec<(u32, [u32; 8])>,
     /// Phases D2 and E: general links touching the tile, with endpoints
     /// restricted to the tile.
     lim: Vec<(u32, (u32, u32))>,
-    /// General links and segments the tile owns: (window index, tile index).
+    /// General links and segments the tile owns: (window general index,
+    /// tile index).
     own_links: Vec<(u32, u32)>,
     own_segs: Vec<(u32, u32)>,
 }
@@ -224,17 +224,21 @@ pub struct Tile {
     /// Neighbour tiles at offsets `(dx, dy)` in `-1..=1`, index
     /// `(dx + 1) + 3 (dy + 1)` (4 is the tile itself); `NONE` if absent.
     nb: [u32; 9],
-    /// Dense floors in level units; `HEIGHT_LIMIT` where the column is not
-    /// dense (a wall to the dense links).
-    floor: Vec<i64>,
+    /// Dense floors in delta; `WALL` where the column is not dense.
+    floor: Vec<i32>,
     /// General segments of column `q`: `gseg[gcol[q]..gcol[q + 1]]`.
     gcol: Vec<u32>,
-    gseg: Vec<GSeg>,
+    gseg: Vec<Shape>,
     /// General links whose `a` is column `q`: `glink[lcol[q]..lcol[q + 1]]`.
     lcol: Vec<u32>,
     glink: Vec<GLink>,
     /// Reservoirs: (segment reference, prescribed amount).
-    fixed: Vec<(u32, i64)>,
+    fixed: Vec<(u32, i32)>,
+    /// Remainders in base units, under one level unit (UNITS.md,
+    /// "Remainders"): dense columns and general segments. Empty at level 0.
+    /// The step does not read or write them.
+    rem: Vec<u64>,
+    grem: Vec<u64>,
     win: WinGraph,
     state: TileState,
     spare: TileState,
@@ -263,37 +267,27 @@ pub struct TileSet {
 #[derive(Clone, Debug)]
 struct Window {
     w: usize,
-    fl: Vec<i64>,
-    v: Vec<i64>,
-    /// Phase A: amounts in transit, Q20.
-    t: Vec<i64>,
-    /// Phase D1: outflow.
-    out: Vec<i128>,
-    cx: Vec<i64>,
-    rx: Vec<i64>,
-    fx: Vec<i64>,
-    cy: Vec<i64>,
-    ry: Vec<i64>,
-    fy: Vec<i64>,
-    /// Phase B: new velocities.
-    ncx: Vec<i64>,
-    ncy: Vec<i64>,
-    /// Phase C: raw flux and remainder; phase D2 limits them in place.
-    ffx: Vec<i64>,
-    frx: Vec<i64>,
-    ffy: Vec<i64>,
-    fry: Vec<i64>,
-    gv: Vec<i64>,
-    gp: Vec<i64>,
-    gt: Vec<i64>,
-    gout: Vec<i128>,
-    gnet: Vec<i64>,
-    gc: Vec<i64>,
-    gr: Vec<i64>,
-    gf: Vec<i64>,
-    gnc: Vec<i64>,
-    gff: Vec<i64>,
-    gfr: Vec<i64>,
+    /// Dense floors (`W^2`).
+    fl: Vec<i32>,
+    /// Segments (`W^2` dense, then general, then the sink): head, amount,
+    /// amount in transit (Q16), capacity and slot stiffness, outflow, and
+    /// the net of general links (phase E).
+    hd: Vec<i32>,
+    v: Vec<i32>,
+    t: Vec<i32>,
+    cap: Vec<i32>,
+    kk: Vec<i32>,
+    out: Vec<i64>,
+    net: Vec<i64>,
+    /// Links (`W^2` x, `W^2` y, then general, then the empty slot): old
+    /// velocity, remainder and flux; new velocity (phase B), raw then
+    /// limited flux and remainder (phases C and D2).
+    c: Vec<i64>,
+    r: Vec<i32>,
+    f: Vec<i32>,
+    nc: Vec<i64>,
+    ff: Vec<i32>,
+    fr: Vec<i32>,
 }
 
 impl Window {
@@ -303,107 +297,101 @@ impl Window {
         Self {
             w,
             fl: vec![0; n],
+            hd: vec![0; n],
             v: vec![0; n],
             t: vec![0; n],
+            cap: vec![OPEN; n],
+            kk: vec![0; n],
             out: vec![0; n],
-            cx: vec![0; n],
-            rx: vec![0; n],
-            fx: vec![0; n],
-            cy: vec![0; n],
-            ry: vec![0; n],
-            fy: vec![0; n],
-            ncx: vec![0; n],
-            ncy: vec![0; n],
-            ffx: vec![0; n],
-            frx: vec![0; n],
-            ffy: vec![0; n],
-            fry: vec![0; n],
-            gv: vec![],
-            gp: vec![],
-            gt: vec![],
-            gout: vec![],
-            gnet: vec![],
-            gc: vec![],
-            gr: vec![],
-            gf: vec![],
-            gnc: vec![],
-            gff: vec![],
-            gfr: vec![],
+            net: vec![0; n],
+            c: vec![0; 2 * n],
+            r: vec![0; 2 * n],
+            f: vec![0; 2 * n],
+            nc: vec![0; 2 * n],
+            ff: vec![0; 2 * n],
+            fr: vec![0; 2 * n],
         }
+    }
+
+    /// Sizes the general parts for `ns` segments and `nl` links (plus the
+    /// sink and the empty slot), keeping the dense parts.
+    fn size(&mut self, ns: usize, nl: usize) {
+        let n = self.w * self.w;
+        for a in [&mut self.hd, &mut self.v, &mut self.t, &mut self.cap, &mut self.kk] {
+            a.resize(n + ns + 1, 0);
+        }
+        for a in [&mut self.out, &mut self.net] {
+            a.resize(n + ns + 1, 0);
+        }
+        for a in [&mut self.r, &mut self.f, &mut self.ff, &mut self.fr] {
+            a.resize(2 * n + nl + 1, 0);
+        }
+        for a in [&mut self.c, &mut self.nc] {
+            a.resize(2 * n + nl + 1, 0);
+        }
+        // The empty link slot reads as no link; the sink starts empty.
+        self.c[2 * n + nl] = 0;
+        self.f[2 * n + nl] = 0;
+        let sink = n + ns;
+        (self.t[sink], self.out[sink], self.net[sink]) = (0, 0, 0);
     }
 
     /// A segment as the phases read it.
     #[inline(always)]
-    fn side(&self, g: &WinGraph, s: u32) -> Side {
-        if s & GEN == 0 {
-            let q = s as usize;
-            Side::open(self.fl[q], self.v[q], self.t[q])
-        } else {
-            let i = (s & !GEN) as usize;
-            let sh = &g.seg[i];
-            Side {
-                head: self.gp[i],
-                amount: self.gv[i],
-                cap: sh.cap,
-                k: sh.k,
-                transit: self.gt[i],
-            }
-        }
-    }
-
-    /// A link's old (velocity, flux); zero for no link.
-    #[inline(always)]
-    fn old(&self, l: u32) -> (i64, i64) {
-        if l == LNONE {
-            return (0, 0);
-        }
-        let i = (l & ((1 << 30) - 1)) as usize;
-        match l >> 30 {
-            LX => (self.cx[i], self.fx[i]),
-            LY => (self.cy[i], self.fy[i]),
-            _ => (self.gc[i], self.gf[i]),
+    fn side(&self, s: u32) -> Side {
+        let s = s as usize;
+        Side {
+            head: self.hd[s],
+            amount: self.v[s],
+            cap: self.cap[s],
+            k: self.kk[s],
+            transit: self.t[s],
         }
     }
 
     /// Phase B and C inputs of a link with explicit neighbours.
     #[inline(always)]
-    fn link_in(&self, g: &WinGraph, ab: (u32, u32), z: (i64, i64), own: (i64, i64, i64), nb: &[u32; 8]) -> LinkIn {
-        let o = nb.map(|l| self.old(l));
+    fn link_in(&self, ab: (u32, u32), z: (i32, i32), own: usize, nb: &[u32; 8]) -> LinkIn {
         // nb: BACK, FWD, DOWN, UP, A_LO, A_HI, B_LO, B_HI.
+        let f = |i: usize| self.f[nb[i] as usize];
+        let c = |i: usize| self.c[nb[i] as usize];
         let mut nf = [0; 6];
-        nf[NF_BACK] = o[0].1;
-        nf[NF_FWD] = o[1].1;
-        nf[NF_A_LO] = o[4].1;
-        nf[NF_A_HI] = o[5].1;
-        nf[NF_B_LO] = o[6].1;
-        nf[NF_B_HI] = o[7].1;
+        nf[NF_BACK] = f(0);
+        nf[NF_FWD] = f(1);
+        nf[NF_A_LO] = f(4);
+        nf[NF_A_HI] = f(5);
+        nf[NF_B_LO] = f(6);
+        nf[NF_B_HI] = f(7);
         let mut nc = [0; 4];
-        nc[NC_BACK] = o[0].0;
-        nc[NC_FWD] = o[1].0;
-        nc[NC_DOWN] = o[2].0;
-        nc[NC_UP] = o[3].0;
+        nc[NC_BACK] = c(0);
+        nc[NC_FWD] = c(1);
+        nc[NC_DOWN] = c(2);
+        nc[NC_UP] = c(3);
         LinkIn {
             zf: z.0,
             zc: z.1,
-            a: self.side(g, ab.0),
-            b: self.side(g, ab.1),
-            c: own.0,
-            r: own.1,
-            flux: own.2,
+            a: self.side(ab.0),
+            b: self.side(ab.1),
+            c: self.c[own],
+            r: self.r[own],
+            flux: self.f[own],
             nf,
             nc,
         }
     }
 }
 
+/// `len` items of `s` from `start`: the phases read the window a row at a
+/// time through slices of one length, so the loop over a row indexes every
+/// slice with the same bound and carries no bounds check.
 #[inline(always)]
-fn add_seg<T: std::ops::AddAssign>(dense: &mut [T], general: &mut [T], s: u32, x: T) {
-    if s == SINK {
-    } else if s & GEN != 0 {
-        general[(s & !GEN) as usize] += x;
-    } else {
-        dense[s as usize] += x;
-    }
+fn run<T>(s: &[T], start: usize, len: usize) -> &[T] {
+    &s[start..start + len]
+}
+
+#[inline(always)]
+fn run_mut<T>(s: &mut [T], start: usize, len: usize) -> &mut [T] {
+    &mut s[start..start + len]
 }
 
 /// The dense links of one axis over `[x0, x1) x [y0, y1)` of the window:
@@ -413,84 +401,104 @@ fn add_seg<T: std::ops::AddAssign>(dense: &mut [T], general: &mut [T], s: u32, x
 #[inline(always)]
 fn dense_links<const Y: bool>(win: &mut Window, k: &LevelConsts, (x0, x1): (usize, usize), (y0, y1): (usize, usize)) {
     let w = win.w;
+    let n = w * w;
     let (along, cross) = if Y { (w, 1) } else { (1, w) };
     let Window {
         fl,
-        v,
+        hd,
         t,
-        cx,
-        rx,
-        fx,
-        cy,
-        ry,
-        fy,
-        ncx,
-        ncy,
-        ffx,
-        frx,
-        ffy,
-        fry,
+        c,
+        r,
+        f,
+        nc,
+        ff,
+        fr,
         ..
     } = win;
-    let (c_al, r_al, f_al, f_cr) = if Y {
-        (&*cy, &*ry, &*fy, &*fx)
-    } else {
-        (&*cx, &*rx, &*fx, &*fy)
-    };
-    let (nc, ff, fr) = if Y { (ncy, ffy, fry) } else { (ncx, ffx, frx) };
+    let (own, other) = if Y { (n, 0) } else { (0, n) };
+    let (c_al, r_al, f_al) = (&c[own..own + n], &r[own..own + n], &f[own..own + n]);
+    let f_cr = &f[other..other + n];
+    let (nc, ff, fr) = (&mut nc[own..own + n], &mut ff[own..own + n], &mut fr[own..own + n]);
+    let len = x1 - x0;
     for y in y0..y1 {
-        for q in y * w + x0..y * w + x1 {
-            let b = q + along;
-            let zf = fl[q].max(fl[b]);
-            let sa = Side::open(fl[q], v[q], t[q]);
-            let sb = Side::open(fl[b], v[b], t[b]);
+        // Link q joins a = q and b = q + along.
+        let q0 = y * w + x0;
+        let b0 = q0 + along;
+        let (fla, flb, hda, hdb, ta, tb) = (
+            run(fl, q0, len),
+            run(fl, b0, len),
+            run(hd, q0, len),
+            run(hd, b0, len),
+            run(t, q0, len),
+            run(t, b0, len),
+        );
+        let (f_back, f_own, f_fwd) = (run(f_al, q0 - along, len), run(f_al, q0, len), run(f_al, b0, len));
+        let (f_alo, f_blo, f_ahi, f_bhi) = (
+            run(f_cr, q0 - cross, len),
+            run(f_cr, b0 - cross, len),
+            run(f_cr, q0, len),
+            run(f_cr, b0, len),
+        );
+        let (c_back, c_own, c_fwd, c_down, c_up) = (
+            run(c_al, q0 - along, len),
+            run(c_al, q0, len),
+            run(c_al, b0, len),
+            run(c_al, q0 - cross, len),
+            run(c_al, q0 + cross, len),
+        );
+        let r_own = run(r_al, q0, len);
+        let (nc, ff, fr) = (run_mut(nc, q0, len), run_mut(ff, q0, len), run_mut(fr, q0, len));
+        for i in 0..len {
+            let zf = fla[i].max(flb[i]);
+            let sa = Side::open(hda[i], ta[i]);
+            let sb = Side::open(hdb[i], tb[i]);
             let mut nf = [0; 6];
-            nf[NF_BACK] = f_al[q - along];
-            nf[NF_FWD] = f_al[b];
-            nf[NF_A_LO] = f_cr[q - cross];
-            nf[NF_B_LO] = f_cr[b - cross];
-            nf[NF_A_HI] = f_cr[q];
-            nf[NF_B_HI] = f_cr[b];
+            nf[NF_BACK] = f_back[i];
+            nf[NF_FWD] = f_fwd[i];
+            nf[NF_A_LO] = f_alo[i];
+            nf[NF_B_LO] = f_blo[i];
+            nf[NF_A_HI] = f_ahi[i];
+            nf[NF_B_HI] = f_bhi[i];
             let mut ncv = [0; 4];
-            ncv[NC_BACK] = c_al[q - along];
-            ncv[NC_FWD] = c_al[b];
-            ncv[NC_DOWN] = c_al[q - cross];
-            ncv[NC_UP] = c_al[q + cross];
+            ncv[NC_BACK] = c_back[i];
+            ncv[NC_FWD] = c_fwd[i];
+            ncv[NC_DOWN] = c_down[i];
+            ncv[NC_UP] = c_up[i];
             let inp = LinkIn {
                 zf,
                 zc: OPEN,
                 a: sa,
                 b: sb,
-                c: c_al[q],
-                r: r_al[q],
-                flux: f_al[q],
+                c: c_own[i],
+                r: r_own[i],
+                flux: f_own[i],
                 nf,
                 nc: ncv,
             };
-            let (c, r) = kernel::momentum(&inp, k);
-            let (f, r) = kernel::flux(zf, OPEN, &sa, &sb, c, r);
-            nc[q] = c;
-            ff[q] = f;
-            fr[q] = r;
+            let (cn, rn) = kernel::momentum(&inp, k);
+            let (fnew, rn) = kernel::flux(zf, OPEN, &sa, &sb, cn, rn);
+            nc[i] = cn;
+            ff[i] = fnew;
+            fr[i] = rn;
         }
     }
 }
 
 /// `2 h_bar` of a link (the reconstructed depths in its opening).
 #[inline(always)]
-fn h2(zf: i64, zc: i64, pa: i64, pb: i64) -> i64 {
-    (pa.max(zf).min(zc) - zf) + (pb.max(zf).min(zc) - zf)
+fn h2(zf: i32, zc: i32, pa: i32, pb: i32) -> i64 {
+    (i64::from(pa.max(zf).min(zc)) - i64::from(zf)) + (i64::from(pb.max(zf).min(zc)) - i64::from(zf))
 }
 
 /// Adds one owned link's new state to a tile's summary.
 #[inline(always)]
-fn summarise(s: &mut TileSummary, c: i64, f: i64, h2: i64) {
+fn summarise(s: &mut TileSummary, c: i64, f: i32, h2: i64) {
     s.moved |= f != 0;
     let m = c.unsigned_abs();
     s.max_speed = s.max_speed.max(m);
-    if m != 0 {
-        let sq = (u128::from(m) * u128::from(m)) >> C_SHIFT;
-        s.kinetic = s.kinetic.saturating_add(sq.saturating_mul(h2.max(0) as u128));
+    let ct = m >> (C_SHIFT - CT_SHIFT);
+    if ct != 0 {
+        s.kinetic = s.kinetic.saturating_add(u128::from(ct * ct) * h2.max(0) as u128);
     }
 }
 
@@ -501,8 +509,8 @@ struct TileResult {
     boundary: i128,
 }
 
-/// Copies a tile and its halo of the old state into the window. Columns
-/// outside every tile read as walls.
+/// Copies a tile and its halo of the old state into the window's dense
+/// parts. Columns outside every tile read as walls.
 fn gather(tiles: &[Tile], tile: &Tile, t: usize, win: &mut Window) {
     let w = win.w;
     let h = HALO as isize;
@@ -516,40 +524,40 @@ fn gather(tiles: &[Tile], tile: &Tile, t: usize, win: &mut Window) {
         } else {
             (1, gy)
         };
-        for (dx, wx0, lx0, n) in [
-            (0usize, 0usize, t - HALO, HALO),
-            (1, HALO, 0, t),
-            (2, HALO + t, 0, HALO),
-        ] {
-            let nb = tile.nb[dx + 3 * dy];
-            let d = wy * w + wx0;
-            if nb == NONE {
-                win.fl[d..d + n].fill(HEIGHT_LIMIT);
-                for a in [
-                    &mut win.v,
-                    &mut win.cx,
-                    &mut win.rx,
-                    &mut win.fx,
-                    &mut win.cy,
-                    &mut win.ry,
-                    &mut win.fy,
-                ] {
-                    a[d..d + n].fill(0);
-                }
-            } else {
-                let src = &tiles[nb as usize];
-                let s = ly as usize * t + lx0;
-                let st = &src.state;
-                win.fl[d..d + n].copy_from_slice(&src.floor[s..s + n]);
-                win.v[d..d + n].copy_from_slice(&st.v[s..s + n]);
-                win.cx[d..d + n].copy_from_slice(&st.cx[s..s + n]);
-                win.rx[d..d + n].copy_from_slice(&st.rx[s..s + n]);
-                win.fx[d..d + n].copy_from_slice(&st.fx[s..s + n]);
-                win.cy[d..d + n].copy_from_slice(&st.cy[s..s + n]);
-                win.ry[d..d + n].copy_from_slice(&st.ry[s..s + n]);
-                win.fy[d..d + n].copy_from_slice(&st.fy[s..s + n]);
-            }
+        let ly = ly as usize;
+        // The halo runs have the constant length HALO, so their copies are
+        // a few moves rather than calls.
+        gather_run(tiles, tile.nb[3 * dy], win, wy * w, ly * t + t - HALO, HALO);
+        gather_run(tiles, tile.nb[1 + 3 * dy], win, wy * w + HALO, ly * t, t);
+        gather_run(tiles, tile.nb[2 + 3 * dy], win, wy * w + HALO + t, ly * t, HALO);
+    }
+}
+
+/// One run of `len` window columns from `d`, from tile `nb` at `s`.
+#[inline(always)]
+fn gather_run(tiles: &[Tile], nb: u32, win: &mut Window, d: usize, s: usize, len: usize) {
+    let n = win.w * win.w;
+    let (x, y) = (d..d + len, n + d..n + d + len);
+    if nb == NONE {
+        win.fl[x.clone()].fill(WALL);
+        win.v[x.clone()].fill(0);
+        win.c[x.clone()].fill(0);
+        win.c[y.clone()].fill(0);
+        for a in [&mut win.r, &mut win.f] {
+            a[x.clone()].fill(0);
+            a[y.clone()].fill(0);
         }
+    } else {
+        let src = &tiles[nb as usize];
+        let st = &src.state;
+        win.fl[x.clone()].copy_from_slice(&src.floor[s..s + len]);
+        win.v[x.clone()].copy_from_slice(&st.v[s..s + len]);
+        win.c[x.clone()].copy_from_slice(&st.cx[s..s + len]);
+        win.r[x.clone()].copy_from_slice(&st.rx[s..s + len]);
+        win.f[x].copy_from_slice(&st.fx[s..s + len]);
+        win.c[y.clone()].copy_from_slice(&st.cy[s..s + len]);
+        win.r[y.clone()].copy_from_slice(&st.ry[s..s + len]);
+        win.f[y].copy_from_slice(&st.fy[s..s + len]);
     }
 }
 
@@ -568,61 +576,55 @@ fn step_tile(
     let tile = &tiles[ti];
     let g = &tile.win;
     let w = win.w;
+    let n = w * w;
     let h = HALO;
-    gather(tiles, tile, t, win);
     let (ns, nl) = (g.seg.len(), g.link_src.len());
-    for a in [&mut win.gv, &mut win.gp, &mut win.gnet, &mut win.gt] {
-        a.clear();
-        a.resize(ns, 0);
-    }
-    win.gout.clear();
-    win.gout.resize(ns, 0);
-    for a in [
-        &mut win.gc,
-        &mut win.gr,
-        &mut win.gf,
-        &mut win.gnc,
-        &mut win.gff,
-        &mut win.gfr,
-    ] {
-        a.clear();
-        a.resize(nl, 0);
-    }
-    for (i, &(st, si)) in g.seg_src.iter().enumerate() {
+    win.size(ns, nl);
+    gather(tiles, tile, t, win);
+    for (i, (&(st, si), sh)) in g.seg_src.iter().zip(&g.seg).enumerate() {
         let v = tiles[st as usize].state.gv[si as usize];
-        let sh = &g.seg[i];
-        win.gv[i] = v;
-        win.gp[i] = kernel::head(sh.floor, sh.ceil, sh.cap, sh.k, v);
+        let s = n + i;
+        win.v[s] = v;
+        win.hd[s] = kernel::head(sh.floor, sh.ceil, sh.cap, sh.k, v);
+        win.cap[s] = sh.cap;
+        win.kk[s] = sh.k;
+        win.t[s] = 0;
+        win.out[s] = 0;
+        win.net[s] = 0;
     }
     for (i, &(st, si)) in g.link_src.iter().enumerate() {
         let s = &tiles[st as usize].state;
-        let si = si as usize;
-        (win.gc[i], win.gr[i], win.gf[i]) = (s.gc[si], s.gr[si], s.gf[si]);
+        let (si, l) = (si as usize, 2 * n + i);
+        (win.c[l], win.r[l], win.f[l]) = (s.gc[si], s.gr[si], s.gf[si]);
     }
     // Proxies: a wall slot's old velocity and flux are read only as a
     // neighbour's (its own link is dry, and no phase reads its remainder).
     for &(slot, l) in &g.proxies {
-        let q = (slot & ((1 << 30) - 1)) as usize;
-        let (c, f) = (win.gc[l as usize], win.gf[l as usize]);
-        if slot >> 30 == LY {
-            (win.cy[q], win.fy[q]) = (c, f);
-        } else {
-            (win.cx[q], win.fx[q]) = (c, f);
-        }
+        (win.c[slot as usize], win.f[slot as usize]) = (win.c[l as usize], win.f[l as usize]);
     }
 
-    // A: amounts in transit, over the columns within 2 of the tile.
+    // A: heads and amounts in transit, over the columns within 2 of the tile.
+    let len = t + 4;
     for y in h - 2..h + t + 2 {
-        for q in y * w + h - 2..y * w + h + t + 2 {
-            win.t[q] = kernel::transit_part(win.rx[q - 1]) - kernel::transit_part(win.rx[q])
-                + kernel::transit_part(win.ry[q - w])
-                - kernel::transit_part(win.ry[q]);
+        let q0 = y * w + h - 2;
+        let (fl, v) = (run(&win.fl, q0, len), run(&win.v, q0, len));
+        let (r_w, r_e, r_s, r_n) = (
+            run(&win.r, q0 - 1, len),
+            run(&win.r, q0, len),
+            run(&win.r, n + q0 - w, len),
+            run(&win.r, n + q0, len),
+        );
+        let (hd, tr) = (run_mut(&mut win.hd, q0, len), run_mut(&mut win.t, q0, len));
+        for i in 0..len {
+            hd[i] = kernel::open_head(fl[i], v[i]);
+            tr[i] = kernel::transit_part(r_w[i]) - kernel::transit_part(r_e[i]) + kernel::transit_part(r_s[i])
+                - kernel::transit_part(r_n[i]);
         }
     }
     for &(l, a, b) in &g.transit {
-        let r = kernel::transit_part(win.gr[l as usize]);
-        add_seg(&mut win.t, &mut win.gt, a, -r);
-        add_seg(&mut win.t, &mut win.gt, b, r);
+        let r = kernel::transit_part(win.r[2 * n + l as usize]);
+        win.t[a as usize] -= r;
+        win.t[b as usize] += r;
     }
 
     // B and C: momentum and raw flux of every link touching a column within
@@ -630,152 +632,170 @@ fn step_tile(
     dense_links::<false>(win, k, (h - 2, h + t + 1), (h - 1, h + t + 1));
     dense_links::<true>(win, k, (h - 1, h + t + 1), (h - 2, h + t + 1));
     for (l, nb) in &g.patches {
-        let q = (l & ((1 << 30) - 1)) as usize;
-        let (b, own) = if l >> 30 == LY {
-            (q + w, (win.cy[q], win.ry[q], win.fy[q]))
-        } else {
-            (q + 1, (win.cx[q], win.rx[q], win.fx[q]))
-        };
+        let l = *l as usize;
+        let (q, b) = if l >= n { (l - n, l - n + w) } else { (l, l + 1) };
         let zf = win.fl[q].max(win.fl[b]);
-        let inp = win.link_in(g, (q as u32, b as u32), (zf, OPEN), own, nb);
+        let inp = win.link_in((q as u32, b as u32), (zf, OPEN), l, nb);
         let (c, r) = kernel::momentum(&inp, k);
         let (f, r) = kernel::flux(zf, OPEN, &inp.a, &inp.b, c, r);
-        if l >> 30 == LY {
-            (win.ncy[q], win.ffy[q], win.fry[q]) = (c, f, r);
-        } else {
-            (win.ncx[q], win.ffx[q], win.frx[q]) = (c, f, r);
-        }
+        (win.nc[l], win.ff[l], win.fr[l]) = (c, f, r);
     }
-    for (l, nb, _) in &g.raw {
-        let l = *l as usize;
-        let (z, ab) = (g.link_z[l], g.link_ab[l]);
-        let inp = win.link_in(g, ab, z, (win.gc[l], win.gr[l], win.gf[l]), nb);
+    for (i, nb, _) in &g.raw {
+        let i = *i as usize;
+        let (z, ab, l) = (g.link_z[i], g.link_ab[i], 2 * n + i);
+        let inp = win.link_in(ab, z, l, nb);
         let (c, r) = kernel::momentum(&inp, k);
         let (f, r) = kernel::flux(z.0, z.1, &inp.a, &inp.b, c, r);
-        (win.gnc[l], win.gff[l], win.gfr[l]) = (c, f, r);
+        (win.nc[l], win.ff[l], win.fr[l]) = (c, f, r);
     }
 
     // D1: outflow of every segment within 1 of the tile.
+    let len = t + 2;
     for y in h - 1..h + t + 1 {
-        for q in y * w + h - 1..y * w + h + t + 1 {
-            let o = kernel::outflow(win.ffx[q]).0
-                + kernel::outflow(win.ffx[q - 1]).1
-                + kernel::outflow(win.ffy[q]).0
-                + kernel::outflow(win.ffy[q - w]).1;
-            win.out[q] = o;
+        let q0 = y * w + h - 1;
+        let (f_e, f_w, f_n, f_s) = (
+            run(&win.ff, q0, len),
+            run(&win.ff, q0 - 1, len),
+            run(&win.ff, n + q0, len),
+            run(&win.ff, n + q0 - w, len),
+        );
+        let out = run_mut(&mut win.out, q0, len);
+        for i in 0..len {
+            out[i] = kernel::outflow(f_e[i]).0
+                + kernel::outflow(f_w[i]).1
+                + kernel::outflow(f_n[i]).0
+                + kernel::outflow(f_s[i]).1;
         }
     }
-    for (l, _, (a, b)) in &g.raw {
-        let (oa, ob) = kernel::outflow(win.gff[*l as usize]);
-        add_seg(&mut win.out, &mut win.gout, *a, oa);
-        add_seg(&mut win.out, &mut win.gout, *b, ob);
+    for (i, _, (a, b)) in &g.raw {
+        let (oa, ob) = kernel::outflow(win.ff[2 * n + *i as usize]);
+        win.out[*a as usize] += oa;
+        win.out[*b as usize] += ob;
     }
 
     // D2: limited flux of every link touching the tile, in place.
-    for y in h..h + t {
-        for q in y * w + h - 1..y * w + h + t {
-            let lim = kernel::limit(
-                (win.ffx[q], win.frx[q]),
-                (win.out[q], win.v[q]),
-                (win.out[q + 1], win.v[q + 1]),
+    for (y_rows, x_first, len, l_off, along) in [(h..h + t, h - 1, t + 1, 0, 1), (h - 1..h + t, h, t, n, w)] {
+        for y in y_rows {
+            let q0 = y * w + x_first;
+            let (oa, va, ob, vb) = (
+                run(&win.out, q0, len),
+                run(&win.v, q0, len),
+                run(&win.out, q0 + along, len),
+                run(&win.v, q0 + along, len),
             );
-            (win.ffx[q], win.frx[q]) = lim;
+            let (ff, fr) = (
+                run_mut(&mut win.ff, l_off + q0, len),
+                run_mut(&mut win.fr, l_off + q0, len),
+            );
+            for i in 0..len {
+                (ff[i], fr[i]) = kernel::limit((ff[i], fr[i]), (oa[i], va[i]), (ob[i], vb[i]));
+            }
         }
     }
-    for y in h - 1..h + t {
-        for q in y * w + h..y * w + h + t {
-            let lim = kernel::limit(
-                (win.ffy[q], win.fry[q]),
-                (win.out[q], win.v[q]),
-                (win.out[q + w], win.v[q + w]),
-            );
-            (win.ffy[q], win.fry[q]) = lim;
-        }
-    }
-    let gseg_out = |win: &Window, s: u32| -> (i128, i64) {
-        if s & GEN != 0 {
-            let i = (s & !GEN) as usize;
-            (win.gout[i], win.gv[i])
-        } else {
-            (win.out[s as usize], win.v[s as usize])
-        }
-    };
-    for (l, _) in &g.lim {
-        let l = *l as usize;
-        let (a, b) = g.link_ab[l];
-        let lim = kernel::limit((win.gff[l], win.gfr[l]), gseg_out(win, a), gseg_out(win, b));
-        (win.gff[l], win.gfr[l]) = lim;
+    for (i, _) in &g.lim {
+        let (i, l) = (*i as usize, 2 * n + *i as usize);
+        let (a, b) = g.link_ab[i];
+        let (a, b) = (a as usize, b as usize);
+        let lim = kernel::limit((win.ff[l], win.fr[l]), (win.out[a], win.v[a]), (win.out[b], win.v[b]));
+        (win.ff[l], win.fr[l]) = lim;
     }
 
     // E: apply, and write the tile's new state.
     let mut res = TileResult::default();
     *summary = TileSummary::default();
-    for ly in 0..t {
-        let y = ly + h;
-        for lx in 0..t {
-            let q = y * w + lx + h;
-            let i = ly * t + lx;
-            out.v[i] = win.v[q] - win.ffx[q] + win.ffx[q - 1] - win.ffy[q] + win.ffy[q - w];
-            if win.out[q] > i128::from(win.v[q]) {
-                res.limited += 1;
-            }
-            (out.cx[i], out.fx[i], out.rx[i]) = (win.ncx[q], win.ffx[q], win.frx[q]);
-            (out.cy[i], out.fy[i], out.ry[i]) = (win.ncy[q], win.ffy[q], win.fry[q]);
-            if win.ncx[q] != 0 || win.ncy[q] != 0 || win.ffx[q] != 0 || win.ffy[q] != 0 {
-                let pa = win.fl[q] + win.v[q];
-                for (b, c, f) in [(q + 1, win.ncx[q], win.ffx[q]), (q + w, win.ncy[q], win.ffy[q])] {
-                    let zf = win.fl[q].max(win.fl[b]);
-                    summarise(summary, c, f, h2(zf, OPEN, pa, win.fl[b] + win.v[b]));
-                }
-            }
+    let general = !g.lim.is_empty();
+    if general {
+        for y in h..h + t {
+            win.net[y * w + h..y * w + h + t].fill(0);
+        }
+        for (i, (a, b)) in &g.lim {
+            let f = i64::from(win.ff[2 * n + *i as usize]);
+            win.net[*a as usize] -= f;
+            win.net[*b as usize] += f;
         }
     }
-    for (l, (a, b)) in &g.lim {
-        let f = win.gff[*l as usize];
-        for (s, d) in [(*a, -f), (*b, f)] {
-            if s == SINK {
-            } else if s & GEN != 0 {
-                win.gnet[(s & !GEN) as usize] += d;
-            } else {
-                let q = s as usize;
-                out.v[(q / w - h) * t + q % w - h] += d;
+    for ly in 0..t {
+        let q0 = (ly + h) * w + h;
+        let (v, o, nt) = (run(&win.v, q0, t), run(&win.out, q0, t), run(&win.net, q0, t));
+        let (f_e, f_w, f_n, f_s) = (
+            run(&win.ff, q0, t),
+            run(&win.ff, q0 - 1, t),
+            run(&win.ff, n + q0, t),
+            run(&win.ff, n + q0 - w, t),
+        );
+        let (cx, cy, rx, ry) = (
+            run(&win.nc, q0, t),
+            run(&win.nc, n + q0, t),
+            run(&win.fr, q0, t),
+            run(&win.fr, n + q0, t),
+        );
+        let (fl, fl_e, fl_n) = (run(&win.fl, q0, t), run(&win.fl, q0 + 1, t), run(&win.fl, q0 + w, t));
+        let (hd, hd_e, hd_n) = (run(&win.hd, q0, t), run(&win.hd, q0 + 1, t), run(&win.hd, q0 + w, t));
+        let i0 = ly * t;
+        let (ov, ocx, ofx, orx) = (
+            run_mut(&mut out.v, i0, t),
+            run_mut(&mut out.cx, i0, t),
+            run_mut(&mut out.fx, i0, t),
+            run_mut(&mut out.rx, i0, t),
+        );
+        ocx.copy_from_slice(cx);
+        ofx.copy_from_slice(f_e);
+        orx.copy_from_slice(rx);
+        run_mut(&mut out.cy, i0, t).copy_from_slice(cy);
+        run_mut(&mut out.fy, i0, t).copy_from_slice(f_n);
+        run_mut(&mut out.ry, i0, t).copy_from_slice(ry);
+        for i in 0..t {
+            let mut d = i64::from(f_w[i]) - i64::from(f_e[i]) + i64::from(f_s[i]) - i64::from(f_n[i]);
+            if general {
+                d += nt[i];
+            }
+            ov[i] = kernel::apply(v[i], d);
+            res.limited += u64::from(o[i] > i64::from(v[i]));
+            if cx[i] != 0 || cy[i] != 0 || f_e[i] != 0 || f_n[i] != 0 {
+                summarise(summary, cx[i], f_e[i], h2(fl[i].max(fl_e[i]), OPEN, hd[i], hd_e[i]));
+                summarise(summary, cy[i], f_n[i], h2(fl[i].max(fl_n[i]), OPEN, hd[i], hd_n[i]));
             }
         }
     }
     for &(wi, li) in &g.own_segs {
-        let (wi, li) = (wi as usize, li as usize);
-        out.gv[li] = win.gv[wi] + win.gnet[wi];
-        if win.gout[wi] > i128::from(win.gv[wi]) {
+        let (s, li) = (n + wi as usize, li as usize);
+        out.gv[li] = kernel::apply(win.v[s], win.net[s]);
+        if win.out[s] > i64::from(win.v[s]) {
             res.limited += 1;
         }
     }
     for &(wi, li) in &g.own_links {
         let (wi, li) = (wi as usize, li as usize);
-        (out.gc[li], out.gf[li], out.gr[li]) = (win.gnc[wi], win.gff[wi], win.gfr[wi]);
+        let l = 2 * n + wi;
+        (out.gc[li], out.gf[li], out.gr[li]) = (win.nc[l], win.ff[l], win.fr[l]);
         let (a, b) = g.link_ab[wi];
         let z = g.link_z[wi];
-        let (pa, pb) = (win.side(g, a).head, win.side(g, b).head);
-        summarise(summary, win.gnc[wi], win.gff[wi], h2(z.0, z.1, pa, pb));
+        summarise(
+            summary,
+            win.nc[l],
+            win.ff[l],
+            h2(z.0, z.1, win.hd[a as usize], win.hd[b as usize]),
+        );
     }
 
-    // Reservoirs: restore and book.
+    // Reservoirs: restore and book, in base units.
     for &(s, v) in &tile.fixed {
         let cur = if s & GEN != 0 {
             &mut out.gv[(s & !GEN) as usize]
         } else {
             &mut out.v[s as usize]
         };
-        res.boundary += i128::from(v) - i128::from(*cur);
+        res.boundary += (i128::from(v) - i128::from(*cur)) << (2 * k.level);
         *cur = v;
     }
     res
 }
 
-/// A segment while building: level units.
+/// A segment while building: delta and level units.
 #[derive(Clone, Copy, Debug)]
 struct SegB {
     shape: Shape,
-    amount: i64,
+    amount: i32,
     fixed: bool,
 }
 
@@ -789,8 +809,8 @@ struct LinkB {
     axis: u8,
     ka: u16,
     kb: u16,
-    zf: i64,
-    zc: i64,
+    zf: i32,
+    zc: i32,
     dense: bool,
 }
 
@@ -802,32 +822,42 @@ impl TileSet {
 
     /// The columns of `spec` in tiles of `t` columns a side. The state after
     /// any number of steps does not depend on `t` (gate 5).
+    ///
+    /// Refuses heights outside `+-HEIGHT_LIMIT` (a dense floor of exactly
+    /// `HEIGHT_LIMIT` is the wall marker and is refused too), amounts past
+    /// `i32`, and an initial head past `HEIGHT_LIMIT` (UNITS.md, "Heights").
     pub fn with_tile(spec: &GridSpec, consts: LevelConsts, t: usize) -> Self {
         assert!(t >= HALO, "a tile must be at least the halo ({HALO}) wide");
         assert_eq!(spec.columns.len(), spec.nx * spec.ny);
         let (nx, ny) = (spec.nx, spec.ny);
         let (ntx, nty) = (nx.div_ceil(t), ny.div_ceil(t));
 
-        // Segments in level units.
         let mut segs: Vec<SegB> = vec![];
         let mut col_start = vec![0u32];
         for (c, col) in spec.columns.iter().enumerate() {
-            let mut top = i64::MIN;
+            let mut top = i32::MIN;
             for s in col {
                 let f = consts.height(s.floor);
+                assert!(f < HEIGHT_LIMIT, "column {c}: a floor at the height limit");
                 let ce = s.ceiling.map_or(OPEN, |z| consts.height(z));
                 assert!(f >= top && ce > f, "column {c}: segments must be ordered and non-empty");
-                assert!(s.amount >= 0);
+                let amount = i32::try_from(s.amount).expect("an amount past 2^31 level units");
+                assert!(amount >= 0);
                 top = ce;
                 let cap = if ce == OPEN { OPEN } else { ce - f };
+                let k = if ce == OPEN { 0 } else { consts.slot_k(cap) };
+                assert!(
+                    i64::from(kernel::head(f, ce, cap, k, amount)) < i64::from(HEIGHT_LIMIT),
+                    "column {c}: a head at the height limit"
+                );
                 segs.push(SegB {
                     shape: Shape {
                         floor: f,
                         ceil: ce,
                         cap,
-                        k: if ce == OPEN { 0 } else { consts.slot_k(cap) },
+                        k,
                     },
-                    amount: s.amount,
+                    amount,
                     fixed: s.fixed,
                 });
             }
@@ -880,7 +910,7 @@ impl TileSet {
         let nb = neighbours(&links, &faces, &col_start, nx, ny);
 
         // Tiles.
-        let blank = |n: usize| vec![0i64; n];
+        let with_rem = consts.level > 0;
         let mut tiles: Vec<Tile> = (0..ntx * nty)
             .map(|ti| {
                 let (tx, ty) = ((ti % ntx) as i64, (ti / ntx) as i64);
@@ -894,25 +924,27 @@ impl TileSet {
                     }
                 }
                 let st = TileState {
-                    v: blank(t * t),
-                    cx: blank(t * t),
-                    rx: blank(t * t),
-                    fx: blank(t * t),
-                    cy: blank(t * t),
-                    ry: blank(t * t),
-                    fy: blank(t * t),
+                    v: vec![0; t * t],
+                    cx: vec![0; t * t],
+                    rx: vec![0; t * t],
+                    fx: vec![0; t * t],
+                    cy: vec![0; t * t],
+                    ry: vec![0; t * t],
+                    fy: vec![0; t * t],
                     ..Default::default()
                 };
                 Tile {
                     tx,
                     ty,
                     nb: nbs,
-                    floor: vec![HEIGHT_LIMIT; t * t],
+                    floor: vec![WALL; t * t],
                     gcol: vec![0; t * t + 1],
                     gseg: vec![],
                     lcol: vec![0; t * t + 1],
                     glink: vec![],
                     fixed: vec![],
+                    rem: if with_rem { vec![0; t * t] } else { vec![] },
+                    grem: vec![],
                     win: WinGraph::default(),
                     spare: st.clone(),
                     state: st,
@@ -937,8 +969,11 @@ impl TileSet {
                     q as u32
                 } else {
                     let gi = tile.gseg.len() as u32;
-                    tile.gseg.push(GSeg { shape: sb.shape });
+                    tile.gseg.push(sb.shape);
                     tile.state.gv.push(sb.amount);
+                    if with_rem {
+                        tile.grem.push(0);
+                    }
                     tile.gcol[q + 1] += 1;
                     GEN | gi
                 };
@@ -948,12 +983,12 @@ impl TileSet {
                 seg_ref[s as usize] = (ti as u32, r);
             }
         }
-        // Link references: dense links are found by position.
+        // Link references: (tile, dense slot or general index, dense).
         let mut link_ref = vec![(0u32, 0u32); links.len()];
         for (id, l) in links.iter().enumerate() {
             let (ti, q) = locate(l.col);
             link_ref[id] = if l.dense {
-                (ti as u32, lref(if l.axis == 0 { LX } else { LY }, q))
+                (ti as u32, q as u32)
             } else {
                 let tile = &mut tiles[ti];
                 let gi = tile.glink.len();
@@ -964,7 +999,7 @@ impl TileSet {
                     kb: l.kb,
                 });
                 tile.lcol[q + 1] += 1;
-                (ti as u32, lref(LG, gi))
+                (ti as u32, gi as u32)
             };
         }
         for tile in &mut tiles {
@@ -973,9 +1008,10 @@ impl TileSet {
                 tile.lcol[q + 1] += tile.lcol[q];
             }
             let ng = tile.glink.len();
-            for a in [&mut tile.state.gc, &mut tile.state.gr, &mut tile.state.gf] {
+            for a in [&mut tile.state.gr, &mut tile.state.gf] {
                 *a = vec![0; ng];
             }
+            tile.state.gc = vec![0; ng];
             tile.spare.gv = tile.state.gv.clone();
             tile.spare.gc = vec![0; ng];
             tile.spare.gr = vec![0; ng];
@@ -1109,52 +1145,102 @@ impl TileSet {
     pub fn segments(&self, i: usize, j: usize) -> usize {
         let (ti, q) = self.locate(i, j);
         let tile = &self.tiles[ti];
-        if tile.floor[q] != HEIGHT_LIMIT {
+        if tile.floor[q] != WALL {
             1
         } else {
             (tile.gcol[q + 1] - tile.gcol[q]) as usize
         }
     }
 
-    /// (amount, shape) of segment `k` of column `(i, j)`.
-    fn seg(&self, i: usize, j: usize, k: usize) -> (i64, Shape) {
+    /// (tile, dense slot or general index with `GEN`) of segment `k` of
+    /// column `(i, j)`.
+    fn seg_ref(&self, i: usize, j: usize, k: usize) -> (usize, u32) {
         let (ti, q) = self.locate(i, j);
         let tile = &self.tiles[ti];
-        if tile.floor[q] != HEIGHT_LIMIT {
+        if tile.floor[q] != WALL {
             assert_eq!(k, 0);
+            (ti, q as u32)
+        } else {
+            let g = tile.gcol[q] as usize + k;
+            assert!(g < tile.gcol[q + 1] as usize, "no segment {k} in column ({i}, {j})");
+            (ti, GEN | g as u32)
+        }
+    }
+
+    /// (amount, remainder, shape) of segment `k` of column `(i, j)`.
+    fn seg(&self, i: usize, j: usize, k: usize) -> (i32, u64, Shape) {
+        let (ti, s) = self.seg_ref(i, j, k);
+        let tile = &self.tiles[ti];
+        let rem = |r: &Vec<u64>, x: usize| r.get(x).copied().unwrap_or(0);
+        if s & GEN == 0 {
+            let q = s as usize;
             let shape = Shape {
                 floor: tile.floor[q],
                 ceil: OPEN,
                 cap: OPEN,
                 k: 0,
             };
-            (tile.state.v[q], shape)
+            (tile.state.v[q], rem(&tile.rem, q), shape)
         } else {
-            let g = tile.gcol[q] as usize + k;
-            assert!(g < tile.gcol[q + 1] as usize, "no segment {k} in column ({i}, {j})");
-            (tile.state.gv[g], tile.gseg[g].shape)
+            let g = (s & !GEN) as usize;
+            (tile.state.gv[g], rem(&tile.grem, g), tile.gseg[g])
         }
     }
 
-    /// Amount of segment `k` of column `(i, j)`.
+    /// Amount of segment `k` of column `(i, j)` in level units.
     pub fn amount(&self, i: usize, j: usize, k: usize) -> i64 {
-        self.seg(i, j, k).0
+        i64::from(self.seg(i, j, k).0)
     }
 
-    /// Pressure head of segment `k` of column `(i, j)` in level units.
+    /// Remainder of segment `k` of column `(i, j)` in base units, under
+    /// one level unit.
+    pub fn remainder(&self, i: usize, j: usize, k: usize) -> u64 {
+        self.seg(i, j, k).1
+    }
+
+    /// Amount of segment `k` of column `(i, j)` in base units: level units
+    /// times `4^L` plus the remainder.
+    pub fn amount_base(&self, i: usize, j: usize, k: usize) -> i128 {
+        let (v, rem, _) = self.seg(i, j, k);
+        levels::join(v, rem, self.consts.level)
+    }
+
+    /// A hand-over: adds `d` base units (negative: removes) to segment `k`
+    /// of column `(i, j)`, carrying whole level units into its amount, and
+    /// books it in the ledger. Between steps only.
+    pub fn add_base(&mut self, i: usize, j: usize, k: usize, d: i128) {
+        let level = self.consts.level;
+        let (ti, s) = self.seg_ref(i, j, k);
+        let (v, rem) = levels::add((self.seg(i, j, k).0, self.seg(i, j, k).1), level, d);
+        let tile = &mut self.tiles[ti];
+        let (vs, rs) = if s & GEN == 0 {
+            (&mut tile.state.v[s as usize], tile.rem.get_mut(s as usize))
+        } else {
+            let g = (s & !GEN) as usize;
+            (&mut tile.state.gv[g], tile.grem.get_mut(g))
+        };
+        *vs = v;
+        match rs {
+            Some(r) => *r = rem,
+            None => assert_eq!(rem, 0),
+        }
+        self.ledger.boundary += d;
+    }
+
+    /// Pressure head of segment `k` of column `(i, j)` in delta.
     pub fn head(&self, i: usize, j: usize, k: usize) -> i64 {
-        let (v, s) = self.seg(i, j, k);
-        kernel::head(s.floor, s.ceil, s.cap, s.k, v)
+        let (v, _, s) = self.seg(i, j, k);
+        i64::from(kernel::head(s.floor, s.ceil, s.cap, s.k, v))
     }
 
     /// `ceiling - floor` of a segment, or `OPEN`.
     pub fn cap(&self, i: usize, j: usize, k: usize) -> i64 {
-        self.seg(i, j, k).1.cap
+        i64::from(self.seg(i, j, k).2.cap)
     }
 
     /// Slot stiffness of a segment (0 if open).
     pub fn slot_k(&self, i: usize, j: usize, k: usize) -> i64 {
-        self.seg(i, j, k).1.k
+        i64::from(self.seg(i, j, k).2.k)
     }
 
     /// Every segment as `(i, j, k)`, columns row-major, bottom to top.
@@ -1190,7 +1276,7 @@ impl TileSet {
                         continue;
                     }
                     let (tb, qb) = self.locate(ii, jj);
-                    if tile.floor[q] != HEIGHT_LIMIT && self.tiles[tb].floor[qb] != HEIGHT_LIMIT {
+                    if tile.floor[q] != WALL && self.tiles[tb].floor[qb] != WALL {
                         let st = &tile.state;
                         let (c, r, flux) = if axis == 0 {
                             (st.cx[q], st.rx[q], st.fx[q])
@@ -1207,8 +1293,8 @@ impl TileSet {
                             b: (ii, jj, 0),
                             axis,
                             c,
-                            r,
-                            flux,
+                            r: r.into(),
+                            flux: flux.into(),
                         });
                     }
                     for g in tile.lcol[q] as usize..tile.lcol[q + 1] as usize {
@@ -1226,8 +1312,8 @@ impl TileSet {
                             b: (ii, jj, l.kb as usize),
                             axis,
                             c: tile.state.gc[g],
-                            r: tile.state.gr[g],
-                            flux: tile.state.gf[g],
+                            r: tile.state.gr[g].into(),
+                            flux: tile.state.gf[g].into(),
                         });
                     }
                 }
@@ -1240,7 +1326,7 @@ impl TileSet {
         self.links().len()
     }
 
-    /// Sets a link's velocity (Q60), for tests that start a flow.
+    /// Sets a link's velocity (Q62), for tests that start a flow.
     pub fn set_velocity(&mut self, id: LinkId, c: i64) {
         match id {
             LinkId::Dense { tile, q, axis } => {
@@ -1255,17 +1341,16 @@ impl TileSet {
         }
     }
 
-    /// Exact total amount.
+    /// Exact total amount in base units: level units times `4^L` plus the
+    /// remainders.
     pub fn total(&self) -> i128 {
+        let l = 2 * self.consts.level;
         self.tiles
             .iter()
             .map(|t| {
-                t.state
-                    .v
-                    .iter()
-                    .chain(&t.state.gv)
-                    .map(|&v| i128::from(v))
-                    .sum::<i128>()
+                let units: i128 = t.state.v.iter().chain(&t.state.gv).map(|&v| i128::from(v)).sum();
+                let rems: i128 = t.rem.iter().chain(&t.grem).map(|&r| i128::from(r)).sum();
+                (units << l) + rems
             })
             .sum()
     }
@@ -1292,9 +1377,6 @@ impl TileSet {
             links.iter().map(|l| l.flux).collect(),
         )
     }
-
-    /// Courant number 1 in Q60, for readers converting `c`.
-    pub const C_ONE: i64 = 1 << C_SHIFT;
 }
 
 /// Each link's neighbour links (KERNEL.md section 2, phase B), in the order
@@ -1306,15 +1388,15 @@ impl TileSet {
 /// most (ties to the first in the canonical order); `NONE` without a
 /// positive overlap.
 fn neighbours(links: &[LinkB], faces: &[[Vec<u32>; 4]], col_start: &[u32], nx: usize, ny: usize) -> Vec<[u32; 8]> {
-    // Overlaps in i128: an open opening reaches OPEN = i64::MAX, and floors
+    // Overlaps in i64: an open opening reaches OPEN = i32::MAX, and floors
     // may be negative.
-    let overlap = |l: u32, lo: i64, hi: i64| -> i128 {
+    let overlap = |l: u32, lo: i32, hi: i32| -> i64 {
         let l = &links[l as usize];
-        i128::from(l.zc.min(hi)) - i128::from(l.zf.max(lo))
+        i64::from(l.zc.min(hi)) - i64::from(l.zf.max(lo))
     };
-    let best = |cands: &mut dyn Iterator<Item = u32>, lo: i64, hi: i64| -> u32 {
+    let best = |cands: &mut dyn Iterator<Item = u32>, lo: i32, hi: i32| -> u32 {
         let mut pick = NONE;
-        let mut most = 0i128;
+        let mut most = 0i64;
         for l in cands {
             let o = overlap(l, lo, hi);
             if o > most {
@@ -1389,6 +1471,7 @@ impl Build<'_> {
         let mut g = WinGraph::default();
         let (t, h) = (self.t as i64, HALO as i64);
         let w = (t + 2 * h) as usize;
+        let n = w * w;
         // Columns of the window inside the grid.
         let mut cols = vec![];
         for wy in 0..w as i64 {
@@ -1403,7 +1486,7 @@ impl Build<'_> {
         if !cols.iter().any(|&c| general(c)) {
             return g;
         }
-        // Segment references in the window.
+        // Segment indices in the window.
         let mut wseg: HashMap<u32, u32> = HashMap::new();
         for &c in &cols {
             let (q, _) = self.place(c, tx, ty).unwrap();
@@ -1411,15 +1494,16 @@ impl Build<'_> {
                 let r = if self.dense[c] {
                     q as u32
                 } else {
-                    let i = g.seg.len() as u32;
+                    let i = g.seg.len();
                     let (st, si) = self.seg_ref[s as usize];
                     g.seg_src.push((st, si & !GEN));
                     g.seg.push(self.segs[s as usize].shape);
-                    GEN | i
+                    (n + i) as u32
                 };
                 wseg.insert(s, r);
             }
         }
+        let sink = (n + g.seg.len()) as u32;
         // Links with both ends in the window.
         let mut wlink: HashMap<u32, u32> = HashMap::new();
         let mut glinks = vec![];
@@ -1433,36 +1517,36 @@ impl Build<'_> {
                         }
                         let (q, _) = self.place(c, tx, ty).unwrap();
                         let r = if l.dense {
-                            lref(if l.axis == 0 { LX } else { LY }, q)
+                            (if l.axis == 0 { q } else { n + q }) as u32
                         } else {
                             let i = g.link_src.len();
-                            let (st, sr) = self.link_ref[id as usize];
-                            g.link_src.push((st, sr & ((1 << 30) - 1)));
+                            g.link_src.push(self.link_ref[id as usize]);
                             g.link_ab.push((wseg[&l.a], wseg[&l.b]));
                             g.link_z.push((l.zf, l.zc));
                             glinks.push(id);
-                            lref(LG, i)
+                            (2 * n + i) as u32
                         };
                         wlink.insert(id, r);
                     }
                 }
             }
         }
-        let resolve = |n: &[u32; 8]| -> [u32; 8] {
-            n.map(|id| {
+        let empty = (2 * n + g.link_src.len()) as u32;
+        let resolve = |nb: &[u32; 8]| -> [u32; 8] {
+            nb.map(|id| {
                 if id == NONE {
-                    LNONE
+                    empty
                 } else {
                     *wlink.get(&id).expect("a neighbour outside the window")
                 }
             })
         };
-        // A segment reference restricted to the columns within `r` of the tile.
+        // A segment index restricted to the columns within `r` of the tile.
         let within = |s: u32, r: usize| -> u32 {
             let c = self.seg_col[s as usize];
             match self.place(c, tx, ty) {
                 Some((_, d)) if d <= r => wseg[&s],
-                _ => SINK,
+                _ => sink,
             }
         };
         let dist = |s: u32| self.place(self.seg_col[s as usize], tx, ty).map_or(usize::MAX, |p| p.1);
@@ -1481,13 +1565,12 @@ impl Build<'_> {
                 g.lim.push((i as u32, (within(l.a, 0), within(l.b, 0))));
             }
             if da == 0 {
-                g.own_links
-                    .push((i as u32, self.link_ref[id as usize].1 & ((1 << 30) - 1)));
+                g.own_links.push((i as u32, self.link_ref[id as usize].1));
             }
         }
         for (&s, &r) in &wseg {
-            if r & GEN != 0 && dist(s) == 0 {
-                g.own_segs.push((r & !GEN, self.seg_ref[s as usize].1 & !GEN));
+            if r as usize >= n && dist(s) == 0 {
+                g.own_segs.push((r - n as u32, self.seg_ref[s as usize].1 & !GEN));
             }
         }
         g.own_segs.sort_unstable();
@@ -1498,7 +1581,7 @@ impl Build<'_> {
         // chose that same general link; a dense link that reads any slot
         // holding something other than its choice is a patch.
         let (lo, hi) = (h as usize, (h + t) as usize);
-        let dense_refs: HashSet<u32> = wlink.values().copied().filter(|r| r >> 30 != LG).collect();
+        let dense_refs: HashSet<u32> = wlink.values().copied().filter(|&r| (r as usize) < 2 * n).collect();
         let mut readers: Vec<(u32, [u32; 8], [u32; 8])> = vec![];
         let mut wants: HashMap<u32, Vec<u32>> = HashMap::new();
         for &c in &cols {
@@ -1522,34 +1605,34 @@ impl Build<'_> {
                     if !inside {
                         continue;
                     }
-                    let n = resolve(&self.nb[id as usize]);
+                    let nbs = resolve(&self.nb[id as usize]);
                     let slots = slots_read(q, l.axis, w);
-                    for (&slot, &want) in slots.iter().zip(&n) {
+                    for (&slot, &want) in slots.iter().zip(&nbs) {
                         if dense_refs.contains(&slot) {
                             debug_assert_eq!(want, slot, "a dense neighbour off its position");
                         } else {
                             wants.entry(slot).or_default().push(want);
                         }
                     }
-                    readers.push((wlink[&id], slots, n));
+                    readers.push((wlink[&id], slots, nbs));
                 }
             }
         }
         let mut content: HashMap<u32, u32> = HashMap::new();
         for (&slot, ws) in &wants {
-            if ws[0] != LNONE && ws.iter().all(|&x| x == ws[0]) {
+            if ws[0] != empty && ws.iter().all(|&x| x == ws[0]) {
                 content.insert(slot, ws[0]);
-                g.proxies.push((slot, ws[0] & ((1 << 30) - 1)));
+                g.proxies.push((slot, ws[0]));
             }
         }
         g.proxies.sort_unstable();
-        for (r, slots, n) in readers {
+        for (r, slots, nbs) in readers {
             let reads_wrong = slots
                 .iter()
-                .zip(&n)
-                .any(|(slot, &want)| !dense_refs.contains(slot) && content.get(slot).copied().unwrap_or(LNONE) != want);
+                .zip(&nbs)
+                .any(|(slot, &want)| !dense_refs.contains(slot) && content.get(slot).copied().unwrap_or(empty) != want);
             if reads_wrong {
-                g.patches.push((r, n));
+                g.patches.push((r, nbs));
             }
         }
         g.patches.sort_unstable();
@@ -1561,16 +1644,18 @@ impl Build<'_> {
 /// phase B by position, in neighbour order (`BACK, FWD, DOWN, UP, A_LO,
 /// A_HI, B_LO, B_HI`, as in [`dense_links`]).
 fn slots_read(q: usize, axis: u8, w: usize) -> [u32; 8] {
-    let (along, cross, own, other) = if axis == 0 { (1, w, LX, LY) } else { (w, 1, LY, LX) };
+    let n = w * w;
+    let (along, cross, own, other) = if axis == 0 { (1, w, 0, n) } else { (w, 1, n, 0) };
     let b = q + along;
     [
-        lref(own, q - along),
-        lref(own, b),
-        lref(own, q - cross),
-        lref(own, q + cross),
-        lref(other, q - cross),
-        lref(other, q),
-        lref(other, b - cross),
-        lref(other, b),
+        own + q - along,
+        own + b,
+        own + q - cross,
+        own + q + cross,
+        other + q - cross,
+        other + q,
+        other + b - cross,
+        other + b,
     ]
+    .map(|x| x as u32)
 }
