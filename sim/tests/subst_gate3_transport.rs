@@ -75,7 +75,7 @@ fn every_share_is_within_one_unit_of_proportional() {
         }
         f[nl - 1] = left;
         let o: i64 = f.iter().sum();
-        split_outflow(&mut c, &t, Phase::Liquid, &f, &mut out, &mut sc);
+        split_outflow(c.view_faces(nl), &t, Phase::Liquid, &f, &mut out, &mut sc);
         let hc = before.heat_capacity(&t);
         for (l, p) in out[..nl].iter().enumerate() {
             assert_eq!(
@@ -103,7 +103,7 @@ fn every_share_is_within_one_unit_of_proportional() {
         assert_eq!(c.units_of_phase(&t, Phase::Liquid), v - o);
         let mut back = c.clone();
         for p in &out[..nl] {
-            receive(&mut back, p);
+            receive(back.view(), &t, p);
         }
         assert_eq!(back.mass(&t), before.mass(&t));
         assert_eq!(back.energy, before.energy);
@@ -148,7 +148,8 @@ fn any_flux_pattern_keeps_a_mixture_uniform_within_the_bound() {
         }
     }
     eprintln!(
-        "gate 3: uniform mixture under random fluxes, 3000 steps: deviation {worst:.3e} against the bound {bound:.3e}"
+        "gate 3: uniform mixture under random fluxes, 3000 steps: deviation {worst:.3e} against the bound {bound:.3e}; {} roundings relaxed",
+        ring.scratch.relaxed
     );
 }
 
@@ -215,7 +216,7 @@ fn a_tracer_front_moves_with_the_flux() {
 fn split_range(t: &Compiled, cells: &mut [Cell], packets: &mut [[Packet; 2]], flux: &[[i64; 2]]) {
     let mut sc = SplitScratch::default();
     for ((c, p), f) in cells.iter_mut().zip(packets.iter_mut()).zip(flux) {
-        split_outflow(c, t, Phase::Liquid, f, p, &mut sc);
+        split_outflow(c.view_faces(2), t, Phase::Liquid, f, p, &mut sc);
     }
 }
 
@@ -269,7 +270,7 @@ fn visiting_order_and_threads_do_not_change_a_bit() {
             });
         }
         for r in runs.iter_mut() {
-            r.gather();
+            r.gather(&t);
         }
         for r in &runs[1..] {
             assert_eq!(r.cells, runs[0].cells);

@@ -75,8 +75,8 @@ fn ledgers_hold_after_every_operation() {
                 let mut f = vec![[0i64; 2]; n];
                 for i in 0..n {
                     let j = (i + 1) % n;
-                    let d = (cell_diffusivity(&ring.cells[i], &t, Phase::Liquid)
-                        + cell_diffusivity(&ring.cells[j], &t, Phase::Liquid))
+                    let d = (cell_diffusivity(ring.cells[i].peek(), &t, Phase::Liquid)
+                        + cell_diffusivity(ring.cells[j].peek(), &t, Phase::Liquid))
                         / 2;
                     let beta = diffusion_beta(d * 1000, 0, 1, 2);
                     let q = exchange_volume(beta, ring.volume(&t, i), ring.volume(&t, j));
@@ -90,7 +90,7 @@ fn ledgers_hold_after_every_operation() {
                 // Processes everywhere (heat some cells first so the
                 // reaction, boiling and condensation all run).
                 for c in ring.cells.iter_mut() {
-                    let fx = react(c, &t, 60, Phase::Liquid);
+                    let fx = react(c.view(), &t, 60, Phase::Liquid);
                     add(&mut expect, fx.booked);
                     booked_mass += fx.booked.mass;
                 }
@@ -137,8 +137,17 @@ fn ledgers_hold_after_every_operation() {
         check(&t, &ring, expect, &format!("operation {step}"));
     }
     eprintln!(
-        "gates 1-2: 6000 operations ({} transport, {} diffusion, {} process, {} source, {} heat, {} boundary temperature); mass {} quanta, energy {} quanta, both exact after every operation; {booked_mass} quanta booked",
-        counts[0], counts[1], counts[2], counts[3], counts[4], counts[5], expect.0, expect.1
+        "gates 1-2: 6000 operations ({} transport, {} diffusion, {} process, {} source, {} heat, {} boundary temperature); mass {} quanta, energy {} quanta, both exact after every operation; {booked_mass} quanta booked; {} roundings relaxed, {} remainder rows evicted",
+        counts[0],
+        counts[1],
+        counts[2],
+        counts[3],
+        counts[4],
+        counts[5],
+        expect.0,
+        expect.1,
+        ring.scratch.relaxed,
+        ring.scratch.evicted + ring.evicted
     );
 }
 
@@ -163,7 +172,7 @@ fn every_process_runs_and_the_ledgers_hold() {
             let b = c.set_temperature(&t, 300_000);
             eb += b.energy;
         }
-        let fx = react(&mut c, &t, 60, Phase::Liquid);
+        let fx = react(c.view(), &t, 60, Phase::Liquid);
         mb += fx.booked.mass;
         eb += fx.booked.energy;
         ran += fx.ran;

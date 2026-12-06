@@ -50,7 +50,7 @@ fn reaction_follows_its_rate_law_and_releases_its_energy_exactly() {
     let mut worst = 0.0f64;
     let mut at4s = 0u128;
     for s in 1..=3000u32 {
-        react(&mut c, &t, 60, Phase::Liquid);
+        react(c.view(), &t, 60, Phase::Liquid);
         let mf = c.mass_of(&t, fuel);
         let extents = f0 - mf;
         assert_eq!(o0 - c.mass_of(&t, oxy), 4 * extents);
@@ -90,12 +90,12 @@ fn reaction_stops_at_the_limiting_reactant() {
     c.add_mass(&t, fuel, f0, 700_000);
     c.add_mass(&t, oxy, o0, 700_000);
     for _ in 0..20_000 {
-        react(&mut c, &t, 60, Phase::Liquid);
+        react(c.view(), &t, 60, Phase::Liquid);
     }
     assert_eq!(c.mass_of(&t, oxy), 3, "oxygen left: under one extent's 4 quanta");
     assert_eq!(c.mass_of(&t, fuel), f0 - o0 / 4);
     let before = c.clone();
-    react(&mut c, &t, 60, Phase::Liquid);
+    react(c.view(), &t, 60, Phase::Liquid);
     assert_eq!(c, before, "nothing more reacts");
 }
 
@@ -107,7 +107,7 @@ fn a_cold_cell_does_not_react() {
     c.add_mass(&t, t.id("oxygen").unwrap(), 4_000_000, 500_000);
     let before = c.clone();
     for _ in 0..100 {
-        react(&mut c, &t, 60, Phase::Liquid);
+        react(c.view(), &t, 60, Phase::Liquid);
     }
     assert_eq!(c, before);
 }

@@ -95,6 +95,8 @@ pub struct Ring {
     pub packets: Vec<[Packet; 2]>,
     pub scratch: SplitScratch,
     pub carrier: Phase,
+    /// Ghost rows evicted while receiving.
+    pub evicted: u64,
 }
 
 impl Ring {
@@ -105,6 +107,7 @@ impl Ring {
             packets: (0..n).map(|_| Default::default()).collect(),
             scratch: SplitScratch::default(),
             carrier,
+            evicted: 0,
         }
     }
 
@@ -115,7 +118,7 @@ impl Ring {
     /// Phase 1 for one cell with its (left, right) outflows.
     pub fn split(&mut self, t: &Compiled, i: usize, out: [i64; 2]) {
         split_outflow(
-            &mut self.cells[i],
+            self.cells[i].view_faces(2),
             t,
             self.carrier,
             &out,
@@ -125,13 +128,13 @@ impl Ring {
     }
 
     /// Phase 2 for every cell.
-    pub fn gather(&mut self) {
+    pub fn gather(&mut self, t: &Compiled) {
         let n = self.cells.len();
         for i in 0..n {
             let from_left = &self.packets[(i + n - 1) % n][1];
             let from_right = &self.packets[(i + 1) % n][0];
-            receive(&mut self.cells[i], from_left);
-            receive(&mut self.cells[i], from_right);
+            self.evicted += u64::from(receive(self.cells[i].view(), t, from_left));
+            self.evicted += u64::from(receive(self.cells[i].view(), t, from_right));
         }
     }
 
@@ -140,7 +143,7 @@ impl Ring {
         for (i, o) in f.iter().enumerate() {
             self.split(t, i, *o);
         }
-        self.gather();
+        self.gather(t);
     }
 }
 

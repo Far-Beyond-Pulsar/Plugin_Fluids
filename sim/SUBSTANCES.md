@@ -8,8 +8,10 @@ the fluid is. This layer says what that volume is made of and how hot it is.
 
 Modules: `src/substance.rs` (the table, validation, compile), `src/cell.rs`
 (a cell's contents, views, sources, heat), `src/transport.rs` (moving
-contents with the kernel's fluxes, diffusion), `src/process.rs`
-(transitions, decay, reactions), `src/wide.rs` (256-bit intermediates). Gates:
+contents with the kernel's fluxes, diffusion), `src/tile.rs` (the storage
+classes of a tile and the heat class's arithmetic), `src/round.rs` (rounding
+with carried remainders), `src/process.rs` (transitions, decay, reactions),
+`src/wide.rs` (256-bit intermediates, division by a reciprocal). Gates:
 `tests/subst_gate*.rs`. Cost: `examples/substances_cost.rs`.
 
 No code names a substance. The tests and the example build their own tables.
@@ -142,15 +144,24 @@ remainder (section 6.3).
 | A slot's heat capacity | `u128` | `< 2^62 x 2^60 = 2^122`; a cell's sum fits for 64 slots | 7 |
 | Cell energy `E` | `u128` | coarsest column at 8389 K: 2^106.4 | 7 |
 | `10^6 E` against `HC x T` | `U256` | exact comparison, any operands | |
-| Energy split `E x hc_l / HC` | `U256` when past 128 bits | quotient `<= E` | 3 |
+| Energy split `E x hc_l / HC` | `U256` product; a word-by-word reciprocal division when `HC < 2^64` (or, with one heat a unit in the cell, the units), else Knuth's algorithm D | quotient `<= E` | 3 |
+| Carried remainder, mixed class | `i64`, Q48 | `|lambda| < 2` units, so `< 2^50` | 3 |
+| Carried remainder, heat class | `i32`, Q30 | `|lambda| < 2` quanta, so `< 2^31` | 8 |
+| Heat class `eps` (energy a unit) | `u64` | `unit_heat x T / 10^6 < 2^60 x 2^23 / 10^6 < 2^64` | 8 |
+| Heat class `rho` (energy over `V eps`) | `u32` or `u64` | `rho < V` base units (see 4.5) | 8 |
 | Rate progress `mass x k_q + rem` | `u128` | `< 2^95 x 2^30 + 2^62 < 2^127` | 7 |
 | Reaction energy `extent x release` | `i128` | `<= mass x |h| < 2^123` | 7 |
 | Mass ledger | `i128` | ocean 2^99 | 7 |
 | Energy ledger | `i128` | ocean sensible 2^119, content `< 2^127` | 7 |
 
-Every 256-bit path is taken only when the operands do not fit 128 bits, so
-the result does not depend on which path ran (`wide.rs`, unit-tested
-against `u128` where both apply).
+Every wide path computes the same exact quotient as the narrow one, so the
+result does not depend on which path ran (`wide.rs`, unit-tested against
+`u128` where both apply and against `q d + r = n, r < d` where they do not).
+Division by a value that is fixed for a segment's step (its units `V`, its
+heat capacity) uses a reciprocal (Moller and Granlund 2011, `wide::Recip`):
+a table lookup and three Newton steps to build (about 9 ns), two
+multiplications and at most two corrections a quotient (about 3 ns), no
+division instruction, exact.
 
 ## 4. A cell's state
 
@@ -169,29 +180,50 @@ a substance. When it reaches a unit, the unit joins `amount`, and the
 process step reports the change in volume (`Effect::carrier_delta`) for the
 kernel's amount.
 
-### 4.2 The cell
+### 4.2 A segment's mixed state
 
 ```
-Cell { inline: [Slot; 4], n: u8, ext: Option<Box<Ext>>, energy: u128 }   96 bytes
-Ext  { slots: Vec<Slot>, rems: Vec<(u16, u64)> }                         heap, when used
+SlotBlock { amount: [i64; 4], frac: [u32; 4], id: [u16; 4], n: u8 }   64 bytes, align 64
+energy: u128                                                          16 bytes
+lambda: [i64; 5 x links]   carried remainders, Q48 (6.1)              8 x 5 x links bytes
+ext: Option<Box<Ext>>      a fifth slot onward, and process rems       8 bytes
+Ext { slots: Vec<Slot>, lambda: Vec<i64>, rems: Vec<(u16, u64)> }      heap, when used
 ```
 
-Slots are kept ascending by substance id, the first four inline, so a
-cell's layout is a function of its contents alone (two schedules that reach
-the same contents reach the same bytes; gate 3 compares cells with `==`).
+The four inline slots are one 64-byte line, laid out by field. The
+remainder rows are one a slot (four inline) and one for the energy. A slot
+in `ext` keeps its row in `ext.lambda`.
 
-**Slot count: four inline.** Four 16-byte slots are one 64-byte cache line.
-They cover the mixes the design names: air, vapour, cloud water and rain in
-an atmosphere layer; air, fuel, smoke and steam in a burning room; water and
-two tracers in a river.
+Slots are kept ascending by substance id, so the slots' layout is a function
+of the cell's contents and the remainders it carries.
+
+**Slot count: four inline.** They cover the mixes the design names: air,
+vapour, cloud water and rain in an atmosphere layer; air, fuel, smoke and
+steam in a burning room; water and two tracers in a river.
 
 **A fifth substance** spills into `ext.slots`: widening, exact, paid only
-by the cell that needs it (8 bytes a cell for the pointer, a heap block when
-used). No rule merges or drops a substance, so no mass is lost or invented
-when one more arrives.
+by the cell that needs it. No rule merges or drops a substance, so no mass
+is lost or invented when one more arrives.
 
-**Bytes.** 96 a mixed cell; a 32 x 32 tile of mixed cells is 96 KiB. A tile
-in the uniform state (4.4) is 0 bytes a cell.
+**Ghost rows.** A slot emptied by transport whose remainder row is not zero
+stays as a slot with no mass (a ghost), so the debt or credit of its
+rounding survives until the substance comes back (6.1). Ghosts are not
+contents: `tags`, `composition`, the ledgers and the class tests ignore
+them. A ghost gives way when a slot is needed (`View::place`) or before a
+class change (`View::drop_ghosts`): its row is added to the row of the
+largest slot of the same phase, so the cell's total remainder is kept, and
+the eviction is counted (`View::evicted`, `SplitScratch::evicted`, the
+return of `receive`, `Effect::evicted`). Gate 1 (seven substances through
+four inline slots) evicts 239 rows in 6000 operations; the dilute gate
+evicts none.
+
+**The arithmetic sees one form.** `View` is a segment's slots, energy,
+remainders and extension, borrowed from wherever they are stored. Every
+operation (`split_outflow`, `receive`, `react`, the sources) takes a
+`View`. `Cell` owns the same fields and is the exchange form: class
+changes, tests, a cell built by gameplay. `Cell::view()` is the only way it
+computes, so there is no second arithmetic path. `Peek` is the read-only
+form (temperature, composition, tags).
 
 ### 4.3 Global ids instead of a tile palette
 
@@ -210,22 +242,90 @@ payload by 4x. Here a slot's payload is 14 bytes; a palette would save one or
 tile edge. The palette's other use, per-tile constants, is served by the
 compiled table (`Compiled::get`, an indexed array). So slots hold global ids.
 
-### 4.4 The uniform state: one substance at rest thermally
+### 4.4 Storage classes
 
-A tile holding one substance at one temperature is `Uniform { substance,
-specific }`: `specific` is the sensible energy per mass quantum (`E_q` per
-quantum, which is J/kg), `c T / 10^6` rounded once when the state is made.
-It stores nothing per cell. A segment's mass is the kernel's amount times
-`mass_per_unit`, and its energy is mass times `specific`, both exact. Moving
-amount between two segments of such a tile moves exactly the mass and energy
-that go with it, so transport costs nothing beyond the kernel's own step.
-The first change to a cell other than moving the same mixture (a source, a
-heat call, a different substance or energy arriving at the tile's edge)
-expands the tile: `Uniform::cell(amount)` gives each segment the explicit
-cell with the same mass and energy, exactly.
+A tile holds its segments in one of three classes, as arrays (`tile.rs`).
+The kernel calls the same functions for the dense layout's positional
+neighbours and for general links (8).
 
-This is the common case the cost target is about (section 9): it adds no
-bytes and no work to the column kernel.
+| Class | Per segment | Bytes a segment, four links | Transport arithmetic |
+|---|---|---|---|
+| Uniform: one substance, one energy a unit | nothing | 0 | none: the kernel's amount is the state |
+| Heat: one substance, energy varying | `eps: u64`, `rho: u32` or `u64`, `lambda: [i32; links]` | 28 (`rho: u32`), 32 (`rho: u64`) | `heat_split`, `heat_apply` (4.5) |
+| Mixed: several substances | `SlotBlock`, `energy: u128`, `lambda: [i64; 5 x links]`, ext pointer | 248, plus the extension when used | `split_outflow`, `receive`, `react` on a `View` (6.1) |
+
+**Uniform.** `Uniform { substance, eps }`: every segment holds `V` units of
+one substance with energy exactly `V x eps` (`eps` in energy quanta a
+unit, `Uniform::at` rounds `unit_heat x T / 10^6` to nearest once). Moving
+amount between two segments moves exactly the mass and energy that go with
+it. A face leaving the tile is `Uniform::face(units)`: a heat face at the
+tile's `eps`.
+
+### 4.5 The heat class
+
+A segment holding `V` base units has energy `V x eps + rho` with
+`0 <= rho < V`: an energy a unit and what is over. This is exact for any
+energy (a division at the class change, none on the step).
+
+**Phase 1, `heat_split(eps, rho, V, fluxes, lambda, out, sc)`.** Link `l`
+sends `F_l` units at the sender's `eps` and `extra_l` quanta of `rho`.
+`extra_l` is the carried rounding (6.1) of the exact share
+`rho F_l / V` plus `lambda_l` (Q30). The segment keeps `rho - sum extra`.
+A face carries `{units, eps, extra}`, so phase 2 reads no neighbour state.
+
+- `rho = 0` (a segment at one temperature with nothing over): every share
+  is zero, nothing is rounded, and the faces are written from the fluxes.
+- `V < 2^32` and at most eight links: one reciprocal of `V` (about 9 ns),
+  each share `rho P_l / V` (cumulative `P`) one reciprocal step in Q30
+  (`i64`), cumulative floors (6.1).
+- Otherwise the general row rounding in `Fine` values.
+
+**Phase 2, `heat_apply(eps, rho, V', sent, received)`.** The new energy
+is `V eps + rho - sum sent + sum received` and the new units `V'`:
+
+```
+num = rho - sum extra_sent + sum F_in (eps_in - eps) + sum extra_in
+energy = V' eps + num
+```
+
+If `0 <= num < V'` (every arrival at the segment's own `eps`, as in a tile
+at one temperature), `rho = num` and nothing is divided. Otherwise
+`eps += floor(num / V')`, `rho = num mod V'`: one 64-bit division (`i128`
+only when `num` does not fit `i64`). An emptied segment (`V' = 0`) keeps
+its energy in `rho`, as a mixed cell keeps energy with no mass.
+
+**Widths.** `rho < V` in base units. At level `L` the kernel counts a
+segment as `V_L` level units (`i32`, one level unit is `4^L` base units)
+plus a remainder under `4^L` base units, so `V < 2^31 x 4^L + 4^L`. `rho`
+fits `u32` at level 0 always, and at level `L >= 1` only while
+`V_L < 2^(32 - 2L)`; a tile whose deepest segment passes that uses
+`rho: u64`. The narrow split path is chosen per segment by value (`V <
+2^32`), so the results never depend on the width.
+
+**Level units do not help the heat class.** The kernel's fluxes at level
+`L` are multiples of `4^L` base units, but the segment's own units are
+`V_L 4^L + rem` and `rem` is part of the fully mixed segment: it holds
+energy at the same `eps`. The shares `rho F 4^L / (V_L 4^L + rem)` have no
+common factor unless `rem = 0`. Counting the heat state in level units
+would make `rem` a pocket that does not mix, a second state with its own
+energy, which no requirement asks for. What level units do give: a face's
+`units` is `F 4^L`, so a face could carry `F` (`i32`) instead of `u64`,
+4 bytes a face in the exchange buffer, not in the segment.
+
+### 4.6 Class changes
+
+All exact in mass and energy (gate 8, `class_changes_are_exact`):
+
+| Change | When | How |
+|---|---|---|
+| Uniform to heat | a face of another `eps` arrives, a heat call | `HeatTile::from_uniform`: `eps` each, `rho = 0` |
+| Heat to uniform | every `eps` equal, every `rho = 0` | `HeatTile::to_uniform` |
+| Heat to mixed | another substance arrives, or a process could run (`HeatTile::needs_mixed`: a decay, a single-substance reaction, a transition whose threshold is passed, compared exactly) | `HeatTile::cell(i, V)`: the cell holds `V` units and energy `V eps + rho`; the energy remainders move from Q30 to Q48 exactly |
+| Mixed to heat | the cell holds the tile's substance alone, whole units, no extension | `HeatTile::set_from_cell`: one division; the energy remainders keep their top 30 fraction bits (a carried remainder is bookkeeping of rounding, not energy; dropping its low bits moves no energy) |
+| A face across a class edge | | `HeatFace::packet` and `HeatFace::from_packet`, exact |
+
+`View::drop_ghosts` runs before a mixed segment is tested for the heat
+class, so a ghost row does not keep a segment mixed.
 
 ## 5. The table
 
@@ -296,76 +396,113 @@ visiting order and any thread count give the same bits.
 ### 6.1 Transport
 
 ```rust
-split_outflow(cell: &mut Cell, table, carrier: Phase, fluxes: &[i64], out: &mut [Packet], scratch)
-receive(cell: &mut Cell, packet: &Packet)
+split_outflow(v: View, table, carrier: Phase, fluxes: &[i64], out: &mut [Packet], scratch)
+receive(v: View, table, packet: &Packet) -> u32   // rows evicted
 ```
 
 Phase 1, per segment: `fluxes[l] >= 0` are the units of the carrier phase
 leaving over each of its links, in the segment's own link order (fixed by
 geometry, not by visiting order), with `sum <= V`, the carrier units held.
 The kernel's outflow limiter already guarantees that sum. It writes one
-packet a link and leaves the cell holding the rest. Phase 2, per segment:
-add every packet arriving. A link carries at most one packet a step (its
-flux has one sign), so packet storage is one a link.
+packet a link and leaves the segment holding the rest. Phase 2, per
+segment: add every packet arriving. A link carries at most one packet a
+step (its flux has one sign), so packet storage is one a link.
 
-**The split.** Take the matrix `x[s][l] = a_s F_l / V` over the carrier
-slots, with a last column `a_s (V - O) / V` for what stays. Its rows sum to
-`a_s` and its columns to `F_l` and `V - O`, all integers. A controlled
-rounding (Bacharach 1966; Cox 1987) rounds every entry to its floor or its
-ceiling and keeps every row and column sum. It always exists. It is found
-by flooring, placing the missing units on non-integer entries largest
-remainder first, and routing any that greedy placement cannot place along
-augmenting paths of the bipartite graph (rows to columns). The matrix is
-`slots x (links + 1)`, at most 4 x 9 inline. Then:
+**The requirement.** For every cell, link and substance, what has left over
+the link, summed over any span of steps, equals the sum of its exact
+proportional shares `a_s F_l / V` to within a bound of order one unit,
+however long the flow runs and however small the share. Mass stays exact,
+no slot gives more than it holds, and the bits do not depend on visiting
+order or thread count.
 
-- A packet carries exactly `F_l` carrier units: the kernel's volume is
-  matched exactly.
-- Each substance in a packet is within one unit of proportional.
-- The stay column is a sum of non-negative entries: no slot gives more than
-  it holds, for any link order.
-
-Slots of other phases (a gas or an aerosol carried by a liquid) ride along:
-each row is apportioned on its own over the same columns (floors, then
-largest remainders), so it sums to `a_s` exactly. With one carrier slot the
-matrix is the fluxes themselves and no rounding runs.
-
-Energy follows heat capacity: link `l` takes `E x hc_l / HC`, rounded the
-same way, and the cell keeps the rest. The cell is at one temperature, so
-this moves the sensible heat of what leaves, to within one quantum.
-
-| Option for the split | Exact rows and columns | Never over-draws | Per-entry error | Cost |
+| Option | Time integral per link | Exact columns (packet = flux) | Never over-draws | Cost |
 |---|---|---|---|---|
-| Floor per link, largest remainder per link | columns only | no: two links can each take the same slot's last unit | < 1 | lowest |
-| Cumulative floors (2D prefix differences of `floor(S_s P_l / V)`) | yes | no: entries can be negative (`V = 5`, slot interval 2 to 3, flux interval 2 to 3: `1 - 1 - 1 + 0 = -1`) | < 2 | low |
-| Sequential largest remainder over links | yes | yes | grows with the link's position | low |
-| **Controlled rounding** | **yes** | **yes** | **< 1** | **a small flow problem, `O(k m)` with rare augmenting paths** |
-| Carrying a remainder per link and substance (as the kernel carries `r`) | yes | yes | cumulative error < 1 per link | 8 bytes x slots a link, and slot-to-remainder bookkeeping across tiles |
+| Round each step, nothing carried (round 1) | error grows: a share under a unit can wait forever (a 1e-4 tracer in a few units a step never leaves until it is the larger share) | yes | yes | lowest |
+| Fixed-point amounts (a substance in Q`k` of a unit) | error `2^-k` a step, so it grows with time | yes | yes | `k` more bits a slot, the kernel's units stop being whole |
+| Exact rational remainders (`r / V`) | exact | yes | yes | the denominator `V` changes every step: not representable |
+| **A: a carried remainder per slot and link, rounded jointly** | **under one unit, any span** | **yes** | **yes** | **8 bytes a slot and link; one small flow problem a step** |
+| B: carried remainders, each row rounded alone, carriers fixed up after | under one unit for ride-along rows; the fix-up breaks it for carriers | after the fix-up | yes | as A |
 
-**What the split's rounding does to a mixture.** Write a cell's
-concentration of a substance as `p + d` around a uniform `p`. After a step
-`a' = p V' + d (V - O) + sum d_src F_in + e`, where `e` is the rounding of
-the stay entry (under 1) and of each arriving entry (under 1 each). So
-`|d'| <= max|d| + (1 + n_in) / V'`: the deviation grows by at most
-`(1 + n_in) / V'` a step (gate 3 checks this every step). It does not grow
-in practice, because what a cell gives is proportional to what it holds:
-at a steady flux `O`, a cell's excess `D` obeys `D' = D (1 - O/V) + e`, so
-`|D| <= |e| V / O`. The concentration error is under `(1 + n_in) / O`, the
-resolution of a packet of `O` units. Gate 3 measured 8.6e-6 over 3000
-random-flux steps, against the rigorous 2.3e-2. Identical cells under
-identical fluxes stay bit-identical.
+A is the kernel's own rule (KERNEL.md carries a flux remainder `r`) applied
+to every entry of the split.
 
-The rounding is not carried, unlike the kernel's flux remainder. A
-substance whose share of a slow flux is under a unit can wait in its cell
-until its concentration rises (a 10 % tracer in a flux of one unit a step
-does not leave until it is the larger share). The bound above holds. If a
-use needs the time integral of each substance's flux exact (a dye front in
-a creeping flow), the last row of the options table is the change: a
-remainder per link and substance.
+**Carried remainders.** Each slot keeps one remainder `lambda` a link, in
+Q48 (`i64`); the stay's is implicit, minus their sum, so a row's remainders
+sum to zero. The value of an entry is `X = share + lambda`. The integer it
+moves is `floor(X)` or `ceil(X)` and never negative, and its new remainder
+is `X - Y`. So over any span of steps what the entry moved is the sum of its
+shares plus the remainder at the start minus the remainder at the end.
+Shares are exact to Q48 (a truncation of under `2^-48` a step).
+
+**Rounding a row (`round::round_row`).** Link `j` takes
+`floor(C_j) - floor(C_{j-1})` of the running sum `C` of the link values,
+zero for a link with no flux; the stay takes the rest. Each link's new
+remainder is under one unit. If the stay would go negative (nearly all of a
+row leaving with large remainders), the row falls back to floors and the
+largest fractions with every entry, the stay included, non-negative. Ride
+rows (slots of another phase carried along) and the energy row use it.
+
+**Rounding the carrier block (`round::round_block`).** The carrier slots'
+rows must also sum, per column, to the link's flux, so a packet carries
+exactly `F_l` carrier units. The largest carrier slot is the absorbing row:
+its shares are the column totals minus the other rows' shares, so the
+column sums of the shares are exact, and its row stays non-negative. The
+block of values `X` is then rounded with both margins exact: floors, the
+missing units on the largest fractions first, and any that greedy placement
+cannot place routed along augmenting paths (rows to columns, a bipartite
+flow), every entry still a floor or a ceiling of its value. A lone carrier
+slot is the fluxes themselves, and its remainders are zero (each column of
+remainders sums to zero over the carrier rows), so no rounding runs.
+
+**Relaxing.** Floors and ceilings with exact sums can be infeasible when an
+entry's value is negative (a link given more than its share last step now
+has a share smaller than that excess). Then the row lowers the entries
+owed the least, and the block rounds its shares without the remainders
+(Bacharach 1966: always feasible). The remainders stay under two units, and
+`SplitScratch::relaxed` counts it. Every gate asserts zero relaxations; it
+is not proved impossible.
+
+**Bounds, per substance per cell:**
+
+| What | Bound |
+|---|---|
+| A link's moved amount of a substance against the sum of its exact shares, any span from when the remainder was zero | `< 1` unit, plus `2^-48` a step |
+| The same, any span | `< 2` units (two remainders) |
+| A cell's amount of a substance against what exact shares would have left in it | `< links` units (the stay's remainder is minus the links') |
+| A packet's carrier units | exactly the flux |
+| Energy a link, against `E hc_l / HC` summed | `< 1` quantum, plus `2^-48` a step |
+
+**Concentration.** Write a cell's concentration of a substance as `p + d`
+around a uniform `p`. What the cell gives is proportional to what it holds,
+plus the change of its remainders, so at a steady flux `O` its excess obeys
+`D' = D (1 - O/V) + (L_t - L_{t+1})`, where `L` is the sum of the
+remainders touching the cell, `|L| < links + n_in`. Summing by parts with
+the decreasing weights `(1 - O/V)^k`, `|D| < 2 (links + n_in)`: the
+concentration error stays under `2 (links + n_in) / V` and does not grow,
+however small `O` is (without remainders it was `(1 + n_in) / O`).
+Gate 3 checks the looser per-step bound `(1 + n_in) / V'` every step and
+measured 6.8e-6 over 3000 random-flux steps (8.6e-6 without remainders),
+against 2.3e-2.
+
+**Energy** follows heat capacity: link `l` takes `E x hc_l / HC` with its own
+carried remainder a link, rounded by `round_row`, and the cell keeps the
+rest. When every massive slot has one heat a unit (one substance, or
+several with equal `mass_per_unit x c`), it cancels exactly and the shares
+are `E u_l / U` in units, a one-word divisor: four or five reciprocal
+steps a link instead of a 256-by-128-bit division.
+
+**The dilute gate.** A dye at 1.2e-4 of the mixture (share 3.7e-4 units a
+step) in a ring of 96 cells with a flux of 3 units a step moved its
+centroid 11.225 cells in 60000 steps against `nu t` = 10.986 (largest gap
+0.347, bound 1.05 from the cells holding a dye row), and the dye past each
+link stayed within 1.316 units of exact upwind transport of the same
+fluxes (bound 5.956, from the kernel's iteration). Without ghost rows (4.2)
+an emptied slot forgave its remainder and the centroid ran 21 % ahead.
 
 ### 6.2 Transitions
 
 ```rust
-react(cell: &mut Cell, table, steps_per_second: u32, carrier: Phase) -> Effect
+react(v: View, table, steps_per_second: u32, carrier: Phase) -> Effect
 ```
 
 A transition `from -> to` runs while the cell is above (or below) its
@@ -493,6 +630,14 @@ release):
   energy it creates;
 - a sink and every source call return what they booked.
 
+**Per class.** A uniform tile's ledger is `sum V x mass_per_unit` and
+`sum V x eps` plus content energy (`Uniform::ledger`); a heat tile's is
+`sum V x mass_per_unit` and `sum (V eps + rho)` plus content energy
+(`HeatTile::ledger`); a mixed tile's is the sum over its views
+(`MixedTile::ledger`). Carried remainders are not energy or mass and are in
+no ledger: they record rounding already applied. Gate 8 checks the heat
+class's energy every step and the class changes in both directions.
+
 **What the energy ledger does not count.** The kinetic energy of the flow,
 its potential energy in gravity, and their dissipation by friction into
 heat. At 1 m/s the kinetic energy is 0.5 J/kg against water's 1.2e6 J/kg of
@@ -505,52 +650,89 @@ change, listed in section 10.
 
 ## 8. Wiring into the column kernel's tile step
 
-The tile step calls these per segment and per link; nothing else is needed:
+The tile step calls these per segment, with the fluxes leaving the segment
+in its fixed link order (the dense layout's four positional faces, or a
+general segment's link list: the same functions serve both). At level `L`
+the kernel hands fluxes as `F x 4^L` base units (`i64`, `u64` for the heat
+class).
 
-| Phase of the kernel's step | Substance call | The tile step hands it |
-|---|---|---|
-| after the outflow limit (phase D2), before apply | `split_outflow` per segment with a mixed cell | the cell; its outgoing limited fluxes in its fixed link order (positive out, 0 for a link it receives on); the carrier phase (liquid); one packet slot per link |
-| apply (phase E) | `receive` per segment, for each link it receives on | the cell and the link's packet |
-| after apply | `react` per segment with a mixed cell | the cell, `60 x substeps`, the carrier phase; it adds `Effect::carrier_delta` to the segment's amount and books `Effect::booked` |
-| a diffusion substep, if the level asks for one | `split_outflow` with `exchange_volume` on every link both ways, then `receive` | two packets a link |
-| between steps | source and heat calls | |
+| Phase of the kernel's step | Uniform | Heat | Mixed |
+|---|---|---|---|
+| after the outflow limit (phase D2), before apply | nothing; a face leaving the tile is `Uniform::face(units)` | `heat_split(eps, rho, V, fluxes, lambda, out, sc)` | `split_outflow(tile.view(i), table, carrier, fluxes, out, sc)` |
+| apply (phase E) | nothing | `heat_apply(eps, rho, V', sent, received)` | `receive(tile.view(i), table, packet)` for each link it receives on |
+| after apply | | `HeatTile::needs_mixed` (exact; usually false) | `react(tile.view(i), table, 60 x substeps, carrier)`: adds `Effect::carrier_delta` to the segment's amount, books `Effect::booked` |
+| a diffusion substep, if the level asks for one | nothing | | `split_outflow` with `exchange_volume` on every link both ways, then `receive` |
+| between steps | source and heat calls change the class (4.6) | | source and heat calls on the view |
 
-The invariant the tile step keeps: a segment's kernel `amount` equals its
-cell's liquid units. A uniform tile skips all of it, and expands (4.4) when
-a packet of another mixture or temperature crosses into it, or a call
-touches it.
+A heat face carries the sender's `eps`, so phase 2 reads no neighbour state
+and the kernel needs no second buffer for it.
+
+The invariant the tile step keeps: a segment's `V_L x 4^L + rem` (the
+kernel's level units and its remainder) equals its cell's liquid base
+units.
 
 ## 9. Cost (gate 9, measured)
 
-`cargo run --release --example substances_cost`, one core, a 128 x 128
-grid of cells with four outgoing links each, on a machine at 33 % load from
-other work:
+`cargo run --release --example substances_cost`, pinned to one core
+(affinity mask 0x10), three runs, machine load 29 %, 62 % and 57 % from
+other work. A grid of segments with four outgoing links each, on a torus;
+32 x 32 stays in the core's L2, 128 x 128 streams from L3. Median (lowest
+to highest) in ns a segment-step:
 
-| Case | ns a cell-step |
-|---|---|
-| Uniform tile (one substance at rest thermally) | 0: no per-cell state or work |
-| Process step, no process keyed on what the cell holds | 14 |
-| Transition (water boiling, held at its threshold) | 87 |
-| Reaction (fuel burning) | 219 |
-| Transport, 1 slot (split 260 + receive) | 389 |
-| Transport, 2 slots | 911 |
-| Transport, 4 slots | 1492 |
+| Class and case | 32 x 32 | 128 x 128 |
+|---|---|---|
+| Uniform | 0 | 0 |
+| Heat, one temperature (`rho = 0`): split + apply | 48.6 (47.8 to 55.6): 11.3 + 37.3 | 47.1 (45.0 to 54.7): 11.2 + 36.0 |
+| Heat, temperature varying | 97.3 (87.7 to 104.3): 54.3 + 42.9 | 91.2 (89.3 to 125.7): 49.7 + 43.0 |
+| Mixed, 1 slot: split + receive | 425 (413 to 640) | 642 (494 to 668): 478 + 163 |
+| Mixed, 2 slots | 1122 (988 to 1287) | 1135 (1119 to 1249): 965 + 180 |
+| Mixed, 4 slots | 2161 (1806 to 2290) | 2205 (2090 to 2257): 1862 + 308 |
+| Process step, none keyed | | 34 (25 to 42) |
+| Transition (water boiling at its threshold) | | 139 (122 to 149) |
+| Reaction (fuel burning) | | 244 (238 to 258) |
 
-Bytes: 96 a mixed cell, 0 a uniform one.
+The apply figures include the benchmark's gather of the four arriving faces
+and its sum of the new units, which the kernel's own apply already does.
 
-The kernel's target is 20 ns a column-step. For the common case, one
-substance at rest thermally, substances add nothing: the uniform state has
-no per-cell state and transport moves only the kernel's amount (4.4). A
-mixed cell costs 20 to 75 times a column-step today. That is acceptable
-only because mixed cells are where something is happening (a plume, a dye
-front, a fire), and it is the next thing to cut. Read from the code (not yet
-profiled): the split's energy path does five 128-bit divisions (one a
-column) and the rounding sorts its remainders. A uniform-temperature
-packet's energy is `specific x mass` with no division; a split of one
-carrier plus ride-along rows needs no flow; and a dense per-tile layout
-(slots of a tile in arrays, as the kernel's rewrite does for columns) removes
-the per-cell indirection. Each is a change inside `transport.rs` with the
-same results.
+**Bytes a segment** (four links): uniform 0; heat 28 (`rho: u32`) or 32
+(`rho: u64`); mixed 248 (64 slot block, 16 energy, 160 remainders, 8
+extension pointer) plus the extension when used. A 32 x 32 tile: 0, 28 KiB
+or 32 KiB, 248 KiB.
+
+**Before this round** (one `Cell` a segment, nothing carried; the same
+grid, pinned, five runs at 45 to 90 % load): transport 1 slot split 254 +
+receive 105, 2 slots 664 + 120, 4 slots 1543 + 224. The energy split was
+150 to 180 ns of it (five 128-bit divisions); the controlled rounding about
+390 ns a slot past the first. Every segment that was not uniform paid the
+mixed cost, so a heat-varying segment cost about 360 ns and now costs 91.
+
+**Where the time goes now.**
+
+- Heat, one temperature: the split writes four faces from the fluxes
+  (`rho = 0` skips every share). The apply sums `F_in (eps_in - eps)` and
+  the extras in `i128` and finds `0 <= num < V'`: no division. Measured
+  alone in a hot loop: apply 22 to 25 ns, split 9 to 16 ns, under 80 to
+  90 % load.
+- Heat, varying: one reciprocal of `V` a segment (about 9 ns), four
+  reciprocal steps (about 3 ns each), cumulative floors, and in apply one
+  64-bit division.
+- Mixed: the slope is about 520 ns a slot (128 x 128, 1 to 4 slots). A slot
+  costs two reciprocal steps a link for its share, the carried value, its
+  place in the carrier block (sorted by fraction, augmenting paths when
+  greedy fails) or its row rounding, and its emission into packets; the
+  energy row costs one reciprocal step a word a link. The step from one
+  slot to two is the carrier block starting (a lone carrier needs none).
+
+**Against the 20 ns target.** The heat class at one temperature is about
+47 ns, the varying case about 91 ns: missed. What remains: the reciprocal
+of `V` built per segment (9 ns), 24-byte faces, the `i128` sums in apply,
+and the gather. What is needed: the kernel's tile step computing `V`'s
+reciprocal once and handing it in (or reusing one it already has), faces of
+16 bytes (`units` is the kernel's flux, so the face need not carry it), and
+the heat apply fused into the kernel's apply loop so the gather is paid
+once. The mixed class is 10 to 100 times a column-step, paid only where a
+mixture is (a plume, a dye front, a fire); the exact carried rounding
+roughly doubled its cost against round 1.
 
 ## 10. What this does not do
 

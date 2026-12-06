@@ -52,7 +52,7 @@ fn boiling_holds_the_temperature_and_takes_m_l_over_p() {
     loop {
         s += 1;
         c.add_energy(p as i128);
-        let fx = react(&mut c, &t, 60, Phase::Liquid);
+        let fx = react(c.view(), &t, 60, Phase::Liquid);
         let converted = c.mass_of(&t, vap);
         // The exact prediction of what has converted by now.
         let ex = excess(s);
@@ -103,7 +103,7 @@ fn boiling_holds_the_temperature_and_takes_m_l_over_p() {
     let t1 = c.temperature_mk(&t).unwrap();
     for _ in 0..1000 {
         c.add_energy(p as i128);
-        react(&mut c, &t, 60, Phase::Liquid);
+        react(c.view(), &t, 60, Phase::Liquid);
     }
     let rise = (c.temperature_mk(&t).unwrap() - t1) as f64;
     let want = 1000.0 * p as f64 * 1e6 / (m * cv) as f64;

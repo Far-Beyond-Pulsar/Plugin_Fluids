@@ -1,21 +1,28 @@
-//! Substance gate 9: what substances cost, on one core, in release.
+//! Substance gate 9: what substances cost per storage class, on one core,
+//! in release.
 //!
-//! `cargo run --release --example substances_cost`. Measures, per cell:
-//! - transport (phase 1 split over four outgoing links plus phase 2
-//!   receiving four packets) with 1, 2 and 4 occupied slots;
-//! - a process step holding boiling water at its threshold (a transition)
-//!   and one burning fuel (a reaction);
-//! - a process step on a cell whose substances have no processes.
+//! `cargo run --release --example substances_cost`, pinned to one core
+//! (for example `start /affinity 10 /wait`). Measures, on a 128 x 128 grid
+//! with four links a segment (the dense layout's -x, +x, -y, +y), per
+//! segment and step:
+//! - the heat class (one substance, energy varying): phase 1
+//!   ([`heat_split`]) and phase 2 ([`heat_apply`]), at one temperature and
+//!   with a temperature in every segment;
+//! - the mixed class: phase 1 (`split_outflow`) and phase 2 (four
+//!   `receive`), with 1, 2 and 4 occupied slots;
+//! - a process step: a transition, a reaction, and none keyed.
 //!
-//! It also prints the bytes a cell costs.
-//!
-//! The common case, one substance at rest thermally, is a `Uniform` tile:
-//! no per-cell state and no per-cell work, so it adds nothing to the column
-//! kernel's step (SUBSTANCES.md section 4.4). Nothing to measure.
+//! The uniform class does no per-segment work (its faces are the kernel's
+//! fluxes at the tile's energy a unit), so there is nothing to measure.
+//! Fluxes are made outside the timed regions; the kernel computes them.
+
+// Rows, links and their remainders are indexed together by link.
+#![allow(clippy::needless_range_loop)]
 
 use fluids_sim::substance::{ReactionRow, SubstanceRow, TransitionRow, When};
+use fluids_sim::tile::{HeatFace, HeatScratch, HeatTile, MixedTile};
 use fluids_sim::transport::{Packet, SplitScratch, receive, split_outflow};
-use fluids_sim::{Cell, Phase, Rate, Table, react};
+use fluids_sim::{Cell, Phase, Rate, Table, Uniform, react};
 use std::time::Instant;
 
 fn row(name: &str, phase: Phase, density: u32, c: u32, energy: i64) -> SubstanceRow {
@@ -68,96 +75,184 @@ fn table() -> fluids_sim::Compiled {
     .unwrap()
 }
 
-const N: usize = 128;
+/// The four neighbours of segment `k` (-x, +x, -y, +y) on an `n x n`
+/// torus.
+fn neighbours(n: usize, k: usize) -> [usize; 4] {
+    let (j, i) = (k / n, k % n);
+    #[allow(non_snake_case)]
+    let N = n;
+    [
+        j * N + (i + N - 1) % N,
+        j * N + (i + 1) % N,
+        ((j + N - 1) % N) * N + i,
+        ((j + 1) % N) * N + i,
+    ]
+}
 
-fn transport(t: &fluids_sim::Compiled, slots: usize) {
-    let names = ["brine", "oil", "dye", "water"];
-    let mut cells: Vec<Cell> = (0..N * N)
-        .map(|i| {
-            let mut c = Cell::new();
-            for (k, n) in names.iter().take(slots).enumerate() {
-                let units = 4000 + ((i * 7919 + k * 104_729) % 2000) as u128;
-                c.add_mass(
-                    t,
-                    t.id(n).unwrap(),
-                    units * t.get(t.id(n).unwrap()).mass_per_unit as u128,
-                    290_000,
-                );
-            }
-            c
-        })
-        .collect();
-    let mut packets: Vec<[Packet; 4]> = (0..N * N).map(|_| Default::default()).collect();
-    let mut sc = SplitScratch::default();
-    let steps = 20;
-    let mut total = 0.0;
-    let mut split_time = 0.0;
-    for s in 0..steps + 2 {
-        let t0 = Instant::now();
-        for (i, c) in cells.iter_mut().enumerate() {
-            let v = c.units_of_phase(t, Phase::Liquid);
-            // Four outgoing fluxes, together under half the cell.
-            let f = [v / 9 + (i % 5) as i64, v / 11, v / 13 + (s % 3) as i64, v / 17];
-            split_outflow(c, t, Phase::Liquid, &f, &mut packets[i], &mut sc);
-        }
-        if s >= 2 {
-            split_time += t0.elapsed().as_secs_f64();
-        }
-        // Each cell receives its neighbours' packets (-x, +x, -y, +y).
-        for j in 0..N {
-            for i in 0..N {
-                let k = j * N + i;
-                let l = j * N + (i + N - 1) % N;
-                let r = j * N + (i + 1) % N;
-                let d = ((j + N - 1) % N) * N + i;
-                let u = ((j + 1) % N) * N + i;
-                receive(&mut cells[k], &packets[l][1]);
-                receive(&mut cells[k], &packets[r][0]);
-                receive(&mut cells[k], &packets[d][3]);
-                receive(&mut cells[k], &packets[u][2]);
-            }
-        }
-        if s >= 2 {
-            total += t0.elapsed().as_secs_f64();
+/// The face of a neighbour that points back at a segment: opposite links.
+const BACK: [usize; 4] = [1, 0, 3, 2];
+
+/// Four outgoing fluxes, together under half the segment.
+fn fluxes(v: i64, k: usize, s: usize) -> [i64; 4] {
+    [v / 9 + (k % 5) as i64, v / 11, v / 13 + (s % 3) as i64, v / 17]
+}
+
+fn heat(t: &fluids_sim::Compiled, n: usize, gradient: bool) {
+    #[allow(non_snake_case)]
+    let N = n;
+    let w = t.id("water").unwrap();
+    let u = Uniform::at(t, w, 290_000);
+    let mut tile = HeatTile::<u32>::from_uniform(&u, 4, N * N);
+    let mut v: Vec<u64> = (0..N * N).map(|k| 4000 + ((k * 7919) % 2000) as u64).collect();
+    if gradient {
+        for k in 0..N * N {
+            tile.eps[k] = Uniform::at(t, w, 280_000 + ((k * 104_729) % 40_000) as u32).eps;
+            tile.rho[k] = ((k * 31) as u64 % v[k]) as u32;
         }
     }
-    let ns = total * 1e9 / (steps * N * N) as f64;
-    let sp = split_time * 1e9 / (steps * N * N) as f64;
-    println!("transport, {slots} slot(s), 4 links: {ns:.0} ns a cell-step ({sp:.0} ns of it the split)");
+    let mut faces = vec![[HeatFace::default(); 4]; N * N];
+    let mut sc = HeatScratch::default();
+    let steps = 40 * (128 / N) * (128 / N) / 4;
+    let (mut ts, mut ta) = (0.0, 0.0);
+    let mut f = vec![[0u64; 4]; N * N];
+    let e0: u128 = (0..N * N).map(|k| tile.energy(k, v[k])).sum();
+    for s in 0..steps + 2 {
+        for k in 0..N * N {
+            f[k] = fluxes(v[k] as i64, k, s).map(|x| x as u64);
+        }
+        let t0 = Instant::now();
+        for k in 0..N * N {
+            tile.split(k, v[k], &f[k], &mut faces[k], &mut sc);
+        }
+        let t1 = Instant::now();
+        for k in 0..N * N {
+            let nb = neighbours(N, k);
+            let recv = [0, 1, 2, 3].map(|d| faces[nb[d]][BACK[d]]);
+            let out: u64 = f[k].iter().sum();
+            let v_new = v[k] - out + recv.iter().map(|r| r.units).sum::<u64>();
+            tile.apply(k, v_new, &faces[k], &recv);
+        }
+        let t2 = Instant::now();
+        for k in 0..N * N {
+            let nb = neighbours(N, k);
+            v[k] = v[k] - f[k].iter().sum::<u64>() + (0..4).map(|d| f[nb[d]][BACK[d]]).sum::<u64>();
+        }
+        if s >= 2 {
+            ts += (t1 - t0).as_secs_f64();
+            ta += (t2 - t1).as_secs_f64();
+        }
+    }
+    let e1: u128 = (0..N * N).map(|k| tile.energy(k, v[k])).sum();
+    assert_eq!(e0, e1);
+    let k = 1e9 / (steps * N * N) as f64;
+    println!(
+        "{N}x{N} heat class, {}: split {:.1} + apply {:.1} = {:.1} ns a segment-step",
+        if gradient {
+            "temperature varying"
+        } else {
+            "one temperature"
+        },
+        ts * k,
+        ta * k,
+        (ts + ta) * k
+    );
+}
+
+fn mixed(t: &fluids_sim::Compiled, n: usize, slots: usize) {
+    #[allow(non_snake_case)]
+    let N = n;
+    let names = ["brine", "oil", "dye", "water"];
+    let mut tile = MixedTile::new(4);
+    for k in 0..N * N {
+        let mut c = Cell::new();
+        for (j, n) in names.iter().take(slots).enumerate() {
+            let units = 4000 + ((k * 7919 + j * 104_729) % 2000) as u128;
+            let id = t.id(n).unwrap();
+            c.add_mass(t, id, units * u128::from(t.get(id).mass_per_unit), 290_000);
+        }
+        tile.push(c);
+    }
+    let mut packets: Vec<[Packet; 4]> = (0..N * N).map(|_| Default::default()).collect();
+    let mut sc = SplitScratch::default();
+    let mut f = vec![[0i64; 4]; N * N];
+    let steps = 16 * (128 / N) * (128 / N) / 4;
+    let (mut ts, mut tr) = (0.0, 0.0);
+    for s in 0..steps + 2 {
+        for k in 0..N * N {
+            f[k] = fluxes(tile.view(k).peek().units_of_phase(t, Phase::Liquid), k, s);
+        }
+        let t0 = Instant::now();
+        for k in 0..N * N {
+            split_outflow(tile.view(k), t, Phase::Liquid, &f[k], &mut packets[k], &mut sc);
+        }
+        let t1 = Instant::now();
+        for k in 0..N * N {
+            let nb = neighbours(N, k);
+            for d in 0..4 {
+                receive(tile.view(k), t, &packets[nb[d]][BACK[d]]);
+            }
+        }
+        if s >= 2 {
+            ts += (t1 - t0).as_secs_f64();
+            tr += t1.elapsed().as_secs_f64();
+        }
+    }
+    let k = 1e9 / (steps * N * N) as f64;
+    println!(
+        "{N}x{N} mixed class, {slots} slot(s): split {:.0} + receive {:.0} = {:.0} ns a segment-step ({} relaxed)",
+        ts * k,
+        tr * k,
+        (ts + tr) * k,
+        sc.relaxed
+    );
 }
 
 fn process(t: &fluids_sim::Compiled, name: &str, build: impl Fn() -> Cell, heat: i128) {
-    let mut cells: Vec<Cell> = (0..N * N).map(|_| build()).collect();
-    let steps = 50;
+    const N: usize = 128;
+    let mut tile = MixedTile::new(4);
+    for _ in 0..N * N {
+        tile.push(build());
+    }
+    let steps = 40;
     let mut total = 0.0;
     let mut ran = 0u64;
     for s in 0..steps + 2 {
         let t0 = Instant::now();
-        for c in cells.iter_mut() {
+        for k in 0..N * N {
+            let mut v = tile.view(k);
             if heat != 0 {
-                c.add_energy(heat);
+                v.add_energy(heat);
             }
-            ran += u64::from(react(c, t, 60, Phase::Liquid).ran);
+            ran += u64::from(react(v, t, 60, Phase::Liquid).ran);
         }
         if s >= 2 {
             total += t0.elapsed().as_secs_f64();
         }
     }
     let ns = total * 1e9 / (steps * N * N) as f64;
-    println!("{name}: {ns:.0} ns a cell-step ({} process runs)", ran);
+    println!("{name}: {ns:.0} ns a segment-step ({ran} process runs)");
 }
 
 fn main() {
     let t = table();
-    println!(
-        "bytes: Cell {} (four inline slots of {}, energy, extension pointer); Uniform tile 0 a cell",
-        std::mem::size_of::<Cell>(),
-        std::mem::size_of::<fluids_sim::Slot>()
-    );
-    for slots in [1, 2, 4] {
-        transport(&t, slots);
-    }
     let w = t.id("water").unwrap();
+    println!(
+        "bytes a segment: uniform 0; heat {} (levels 0-2) or {} (levels 3+), four links; mixed {} plus the extension when used",
+        HeatTile::<u32>::new(w, 4).bytes_per_segment(),
+        HeatTile::<u64>::new(w, 4).bytes_per_segment(),
+        MixedTile::new(4).bytes_per_segment()
+    );
+    // A 32 x 32 tile's working set stays in the core's L2 (512 KB here);
+    // 128 x 128 streams from L3 and memory.
+    for n in [32, 128] {
+        heat(&t, n, false);
+        heat(&t, n, true);
+    }
+    for n in [32, 128] {
+        for slots in [1, 2, 4] {
+            mixed(&t, n, slots);
+        }
+    }
     process(
         &t,
         "transition (water boiling, held at 373.15 K)",
