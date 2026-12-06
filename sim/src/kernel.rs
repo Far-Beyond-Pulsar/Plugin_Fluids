@@ -128,21 +128,20 @@ impl Momentum<'_> {
             c1 += shr_trunc(acc, 30);
         }
 
-        // Chezy friction: |c| shrinks by (c|c| Kf / h_bar), rounded up and
-        // never past zero.
+        // The velocity clamp, then Chezy friction: |c| shrinks by
+        // (c|c| Kf / h_bar), rounded up and never past zero.
+        let mut c1 = c1.clamp(-i128::from(C_MAX), i128::from(C_MAX)) as i64;
         if let Some((fm, fs)) = k.friction
             && c1 != 0
         {
-            let mag = c1.unsigned_abs();
+            let mag = u128::from(c1.unsigned_abs());
             let sq = (mag * mag) >> C_SHIFT; // Q60 of c^2, <= 2^58
             // sq Kf / h_bar = 2 sq Kf / h2, Kf = fm / 2^fs (fs >= 1).
             let num = (sq * fm as u128) >> (fs - 1);
             let h2u = h2.max(1) as u128;
-            let dec = num.div_ceil(h2u).max(1).min(mag);
-            c1 = if c1 > 0 { c1 - dec as i128 } else { c1 + dec as i128 };
+            let dec = num.div_ceil(h2u).max(1).min(mag) as i64;
+            c1 = if c1 > 0 { c1 - dec } else { c1 + dec };
         }
-
-        let c1 = c1.clamp(-i128::from(C_MAX), i128::from(C_MAX)) as i64;
 
         // Static rule (KERNEL.md section 5): when no one-unit transfer
         // across the link lowers the potential and the face's kinetic

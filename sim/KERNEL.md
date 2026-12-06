@@ -62,10 +62,11 @@ Then:
 ```
 c' = c - G dP                                       (gravity: G = g dt^2 / dx^2 per unit)
        + sum_k w_k (c_k - c)                        (momentum-conservative advection)
-       - friction
 ```
 
-then the static rule (section 5) and the clamp `|c'| <= 1/2`.
+then the clamp `|c'| <= 1/2`, Chezy friction (which only shrinks `|c'|`)
+and the static rule (section 5). Gravity's heads include the amounts in
+transit (section 5).
 
 Advection is Stelling and Duinmeijer's momentum-conservative form. Its
 continuous form is
@@ -166,7 +167,11 @@ continuous `T = 2 L / sqrt(g H)` to within the relation's offset
 - **Velocity**: `|c| <= 1/2`. Upwind transport needs `|cx| + |cy| <= 1`. The
   clamp is a guard; the step policy keeps a correctly stepped flow
   under it.
-- **Positivity**: unconditional, from the outflow limiter.
+- **Positivity**: unconditional, from the outflow limiter. A flow stepped
+  by the policy below gives at most `4 nu h < h` a step, so the limiter
+  never acts on it. It guards against steps the policy did not choose,
+  and against velocities set from outside (gate 5 reaches it with cells
+  kicked outward at the clamp on all four faces).
 
 **Step policy** (the caller's, per level): choose substeps `n` so that
 `(|u| + sqrt(g h)) dt / dx <= 1/2` over the awake columns. This covers both
@@ -267,6 +272,22 @@ level 0.
 
 The tests do not assume a tilt never forms. Gate 6 measures the residual
 spread of two equalised basins and reports it against this bound.
+
+**Stiction at turning points.** The rule is local, so it cannot tell a
+region that is flat to one unit at the turning point of a resolved wave
+from a region at rest. At each turning point of a seiche, the faces near
+an antinode whose slope is under one unit stop. They move again when the
+surface beside them has changed by two units. That lengthens the period
+by at most `2 f t_f / T`, where:
+
+- `f = 2 N / (a_units pi^2)` is the stopped fraction;
+- `t_f = sqrt(4 / (a_units omega^2))` is the longest stop.
+
+Gate 4 measured a period long by 3.8e-4 for a 1 cm (164-unit) seiche at
+0.25 m cells. With every slope at least two units (0.25 m on 20 m), it
+matched the scheme's dispersion relation to 5.7e-5. The effect is one unit
+of the state's resolution, and it shrinks as `1/4^L` with the level's
+unit.
 
 **Full segments at rest.** A full segment's head moves in steps of `K`, so
 a link touching one rests within `(K + 1) / 2`, and a link between two full
