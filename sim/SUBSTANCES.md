@@ -964,6 +964,44 @@ build's own rounds spread by up to 25 %.
 - Moving and Heat: their medians are near the expected ratio, but the
   ranges cross 1. The rounds do not resolve the saving there.
 
+### 9.4 What the settle drag costs
+
+The momentum round's second part (155e709) adds the settle drag (KERNEL.md
+section 7).
+
+Expected before measuring (`expected-cost-momentum-p2.txt`):
+- Off: one compare and one select a link, about 4 cycles a column-step,
+  so about 1.01 against part 1 (098fcf7).
+- On, at 30 mm/s and a quarter a second: `Lambda` stays under the series
+  limit at level 0, so no link changes form. It adds one add a link, and
+  a factor and decrement for each link whose old velocity is 0 and whose
+  new one is not. About 1.01 against off.
+
+The on build evolves a different state (its slow links slow down), so its
+ratio is a cost estimate, not an A/B of one state. The moving-link counts
+at the end show this: 521,685 in the waves against 521,807.
+
+Three builds ran in five interleaved pinned rounds, counting the stepping
+thread's cycles at one thread (`ab-momentum-p2-cycles.txt`). Each library
+was rebuilt from its own tree after `cargo clean -p fluids_sim`, and the
+three exes differ. Medians in cycles a column-step, with the paired
+ratio's median and range over rounds:
+
+| Scene | 098fcf7 | off | on | off / 098fcf7 | on / off |
+|---|---|---|---|---|---|
+| moving | 291 | 256 | 313 | 0.864 (0.804-1.427) | 1.000 (0.916-1.358) |
+| waves | 462 | 447 | 519 | 0.945 (0.809-1.158) | 1.043 (1.028-1.163) |
+| Heat | 1229 | 1238 | 1121 | 0.999 (0.887-1.135) | 1.021 (0.889-1.090) |
+
+The load beside the runs was 8 to 96 %, worse than in 9.3.
+- Off: every range crosses 1. The off build moves the same links as part
+  1 (the same counts), and its cost is not resolved from part 1's: under
+  the rounds' noise, as expected.
+- On, waves: above off in every round, by 1.028 to 1.163 (median 1.043,
+  about 20 cycles a column-step), more than the 1.01 expected. The
+  difference was not traced.
+- On, moving and Heat: not resolved.
+
 ## 10. What this does not do
 
 - **Diffusion** (5.8).

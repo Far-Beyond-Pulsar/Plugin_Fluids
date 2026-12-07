@@ -722,7 +722,10 @@ three dependent multiplies wherever `tau < T`. The reciprocal of `2 h_bar`
 is shared with advection. Measured (`SUBSTANCES.md` section 9.3, five
 interleaved rounds of cycle counts, one thread): the waves take 0.88 of
 the baseline's cycles (0.84 to 0.91 over the rounds), 54 cycles a
-column-step saved, about half of the 110 expected.
+column-step saved, about half of the 110 expected. The settle drag (`SUBSTANCES.md`
+section 9.4): off, its cost is not resolved from the rounds' noise against
+part 1; on, the waves take 1.04 of the off build's cycles (1.03 to 1.16),
+more than the 1.01 expected.
 
 ## 8. Tiles
 
