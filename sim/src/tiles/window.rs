@@ -74,6 +74,22 @@ pub(super) struct Window {
     /// C in the order it forms the fluxes: a nonzero old remainder whose
     /// upwind segment (by the remainder's sign) holds none of the lane.
     pub(super) give: Vec<(u32, u32)>,
+    /// Phase C's per-link values every lane of a grid row reads, a row at
+    /// a time: the share's `x0` (0 when still or dry), `phi` (0 when
+    /// still or dry), the upwind volume, whether the upwind end is `a`,
+    /// and whether the link keeps its remainders (not dry).
+    pub(super) rx0: Vec<i64>,
+    pub(super) rphi: Vec<u64>,
+    pub(super) rvup: Vec<i32>,
+    pub(super) rup: Vec<bool>,
+    pub(super) rkeep: Vec<bool>,
+    /// Per grid link: the energy with the volume flux, `eps_src F`
+    /// (phase D2, signed as the flux).
+    pub(super) fe: Vec<i64>,
+    /// Per tile segment: the new volume, the liquids' sum, and whether a
+    /// liquid lane was limited (phase E).
+    pub(super) vacc: Vec<i64>,
+    pub(super) lim: Vec<bool>,
     /// The process pass's segment and its copy before the step (used on
     /// the first window only).
     pub(super) lanes: Lanes,
@@ -147,6 +163,14 @@ impl Window {
             nbk: (0..2 * n).map(|l| grid_link(l, w).2).collect(),
             done: (0..2 * n).map(|l| grid_link(l, w).0).collect(),
             give: vec![],
+            rx0: vec![0; w],
+            rphi: vec![0; w],
+            rvup: vec![0; w],
+            rup: vec![false; w],
+            rkeep: vec![false; w],
+            fe: vec![0; 2 * n],
+            vacc: vec![0; t * t],
+            lim: vec![false; t * t],
             lanes: Lanes::default(),
             before: Lanes::default(),
         }
