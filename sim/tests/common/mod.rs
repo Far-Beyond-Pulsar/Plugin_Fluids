@@ -290,3 +290,128 @@ pub fn cell_of(parts: &[(SubstanceId, u128)], energy: u128) -> Cell {
     parts.sort_by_key(|p| p.id);
     Cell { parts, energy }
 }
+
+/// Gate 5's scene with components (SUBSTANCES.md section 5): the sample
+/// table's water filling it at 20 C; a dye block, a brine block and a warm
+/// patch on the flowing side; fuel and oxygen in water at 360 K (they burn,
+/// making exhaust and smoke, which decays into nothing); water at 99.9 C
+/// heated past boiling (vapour), condensing again as it mixes. Every class
+/// occurs and tiles change class while the run lasts.
+pub fn gate5_mixed(k: LevelConsts, t: usize) -> TileSet {
+    let tb = sample_table();
+    let f = fluid_of(&tb, "water", 293_150);
+    let id = |n: &str| f.table.id(n).unwrap();
+    let mut c = gate5_scene(k, &f, t);
+    for (i, j, s) in c.segment_ids() {
+        let x = c.cell(i, j, s);
+        if x.parts.is_empty() {
+            continue;
+        }
+        let m = x.parts[0].mass;
+        if (2..8).contains(&i) && (3..9).contains(&j) {
+            c.set_cell(i, j, s, &cell_of(&[(id("water"), m / 2), (id("dye"), m / 2)], x.energy));
+        } else if (5..11).contains(&i) && (18..26).contains(&j) {
+            c.set_cell(
+                i,
+                j,
+                s,
+                &cell_of(&[(id("water"), m / 3), (id("brine"), m)], x.energy * 2),
+            );
+        } else if (9..14).contains(&i) && (10..16).contains(&j) {
+            c.set_temperature(i, j, s, 330_000);
+        } else if (16..20).contains(&i) && (20..24).contains(&j) {
+            c.add_mass(i, j, s, id("fuel"), m / 5000, 360_000);
+            c.add_mass(i, j, s, id("oxygen"), m / 1000, 360_000);
+            c.set_temperature(i, j, s, 360_000);
+        } else if (24..27).contains(&i) && (2..6).contains(&j) {
+            c.set_temperature(i, j, s, 373_000);
+            c.add_energy(i, j, s, 1 << 40);
+        }
+    }
+    c
+}
+
+/// The throughput example's table: water (Chezy 40), dye (40), brine
+/// (Chezy 25, 1.2 t/m^3) and a gas, no processes, filling with water at
+/// 20 C.
+pub fn throughput_fluid() -> Fluid {
+    let r = |name: &str, phase: Phase, density: u32, chezy: u32| SubstanceRow {
+        name: name.into(),
+        phase,
+        density_g_m3: density,
+        aerosol_unit_quanta: 0,
+        chezy,
+        diffusion_mm2_s: 0,
+        heat_capacity_mj_kg_k: 4_181_300,
+        energy_j_kg: 0,
+        decay: None,
+        optics: vec![],
+        tags: vec![],
+    };
+    let table = Table {
+        substances: vec![
+            r("water", Phase::Liquid, 1_000_000, 40),
+            r("dye", Phase::Liquid, 1_000_000, 40),
+            r("brine", Phase::Liquid, 1_200_000, 25),
+            r("gas", Phase::Gas, 1977, 40),
+        ],
+        ..Default::default()
+    };
+    Fluid {
+        table: Arc::new(table.compile().unwrap()),
+        fill: 0,
+        temperature_mk: 293_150,
+    }
+}
+
+/// The throughput example's waves on an `n x n` grid at level 0 in tiles
+/// of `t`, with components as there: `lanes` 0 none (the dense step), 1 a
+/// temperature a segment (Heat), 2 water and dye, 4 water, dye, brine and
+/// a carried gas.
+pub fn throughput_waves(n: usize, t: usize, lanes: usize) -> TileSet {
+    let noise = |i: usize, j: usize, s: usize| ((i * 7919 + j * 104_729 + s * 15_485_863) % 1000) as u128;
+    let d = |m: f64| (m * 16384.0).round() as i32;
+    let mut columns = Vec::with_capacity(n * n);
+    for j in 0..n {
+        for i in 0..n {
+            let h = ((i * 7919 + j * 104_729) % 1000) as f64 / 1000.0;
+            let bed = d(0.1 * h);
+            let (x, y) = (i as f64 / 16.0, j as f64 / 16.0);
+            let level = d(1.0 + 0.2 * (x * std::f64::consts::PI).cos() * (y * std::f64::consts::PI).cos());
+            columns.push(vec![SegmentSpec::open(bed, i64::from((level - bed).max(0)))]);
+        }
+    }
+    let mut c = TileSet::with_tile(
+        &GridSpec { nx: n, ny: n, columns },
+        LevelConsts::new(0, 1),
+        &throughput_fluid(),
+        t,
+    );
+    if lanes == 0 {
+        return c;
+    }
+    for j in 0..n {
+        for i in 0..n {
+            let x = c.cell(i, j, 0);
+            if lanes == 1 {
+                c.set_temperature(i, j, 0, 283_150 + 20 * noise(i, j, 1) as u32);
+                continue;
+            }
+            let m = x.parts[0].mass;
+            let f = noise(i, j, 2);
+            let parts = if lanes == 2 {
+                vec![(0, m * (1000 - f) / 1000), (1, m * f / 1000)]
+            } else {
+                let g = noise(i, j, 3) * (1000 - f) / 1000;
+                vec![
+                    (0, m * (1000 - f - g) / 1000),
+                    (1, m * f / 1000),
+                    (2, m * g / 1000),
+                    (3, m / 1000),
+                ]
+            };
+            c.set_cell(i, j, 0, &cell_of(&parts, x.energy));
+        }
+    }
+    c
+}

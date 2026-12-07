@@ -2935,6 +2935,108 @@ impl TileSet {
             links.iter().map(|l| l.flux).collect(),
         )
     }
+
+    /// FNV-1a over the whole stored state, tile by tile: the class, the
+    /// kernel's arrays, the base remainders, and every component array a
+    /// class holds (lanes, lane remainders, `eps`, `rho`, `erem`, energy
+    /// remainders, process remainders), over the entries in use; then the
+    /// ledger. Two sets hash equal exactly when their tiles store the same
+    /// integers; the bit-identity gates compare it.
+    pub fn state_hash(&self) -> u64 {
+        let mut h = 0xcbf2_9ce4_8422_2325u64;
+        let mut put = |bytes: &[u8]| {
+            for &b in bytes {
+                h ^= u64::from(b);
+                h = h.wrapping_mul(0x100_0000_01b3);
+            }
+        };
+        let t = self.tile;
+        for tile in &self.tiles {
+            let st = &tile.state;
+            let (ns, nl) = counts(tile, t);
+            match st.class {
+                Class::Empty => put(&[0]),
+                Class::Uniform { s, eps } => {
+                    put(&[1]);
+                    put(&s.to_le_bytes());
+                    put(&eps.to_le_bytes());
+                }
+                Class::Heat { s } => {
+                    put(&[2]);
+                    put(&s.to_le_bytes());
+                }
+                Class::Mixed => put(&[3]),
+            }
+            for x in st.v.iter().chain(&st.rx).chain(&st.fx).chain(&st.ry).chain(&st.fy) {
+                put(&x.to_le_bytes());
+            }
+            for x in st.gv.iter().chain(&st.gr).chain(&st.gf) {
+                put(&x.to_le_bytes());
+            }
+            for x in st.cx.iter().chain(&st.cy).chain(&st.gc) {
+                put(&x.to_le_bytes());
+            }
+            for x in tile.rem.iter().chain(&tile.grem) {
+                put(&x.to_le_bytes());
+            }
+            let c = &st.comp;
+            let energy = |put: &mut dyn FnMut(&[u8])| {
+                for i in 0..ns {
+                    put(&c.eps[i].to_le_bytes());
+                    put(&c.rho[i].to_le_bytes());
+                    put(&c.erem[i].to_le_bytes());
+                }
+                for x in &c.er[..nl] {
+                    put(&x.to_le_bytes());
+                }
+            };
+            match st.class {
+                Class::Heat { .. } => energy(&mut put),
+                Class::Mixed => {
+                    let p = c.pal.len();
+                    for x in &c.pal {
+                        put(&x.to_le_bytes());
+                    }
+                    for x in &c.a[..p * ns] {
+                        put(&x.to_le_bytes());
+                    }
+                    for x in &c.frac[..p * ns] {
+                        put(&x.to_le_bytes());
+                    }
+                    if self.consts.level > 0 {
+                        for x in &c.rem[..p * ns] {
+                            put(&x.to_le_bytes());
+                        }
+                    }
+                    for x in &c.lr[..p * nl] {
+                        put(&x.to_le_bytes());
+                    }
+                    energy(&mut put);
+                    for &(s, pr, r) in &c.prem {
+                        put(&s.to_le_bytes());
+                        put(&pr.to_le_bytes());
+                        put(&r.to_le_bytes());
+                    }
+                }
+                _ => {}
+            }
+        }
+        let l = &self.ledger;
+        for x in [
+            l.initial,
+            l.boundary,
+            l.converted,
+            l.mass_initial,
+            l.mass_boundary,
+            l.energy_initial,
+            l.energy_boundary,
+        ] {
+            put(&x.to_le_bytes());
+        }
+        put(&self.limited_segments.to_le_bytes());
+        put(&self.steps.to_le_bytes());
+        h
+    }
 }
 
 /// Each link's neighbour links (KERNEL.md section 2, phase B), in the order

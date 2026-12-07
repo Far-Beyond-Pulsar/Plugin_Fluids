@@ -206,44 +206,8 @@ fn every_tile_size_order_and_thread_count_gives_the_same_bits() {
     }
 }
 
-/// Gate 5's scene with components (SUBSTANCES.md section 5): the sample
-/// table's water filling it at 20 C; a dye block, a brine block and a warm
-/// patch on the flowing side; fuel and oxygen in water at 360 K (they burn,
-/// making exhaust and smoke, which decays into nothing); water at 99.9 C
-/// heated past boiling (vapour), condensing again as it mixes. Every class
-/// occurs and tiles change class while the run lasts.
 fn mixed(t: usize) -> TileSet {
-    let tb = sample_table();
-    let f = fluid_of(&tb, "water", 293_150);
-    let id = |n: &str| f.table.id(n).unwrap();
-    let mut c = gate5_scene(LevelConsts::new(0, 2), &f, t);
-    for (i, j, s) in c.segment_ids() {
-        let x = c.cell(i, j, s);
-        if x.parts.is_empty() {
-            continue;
-        }
-        let m = x.parts[0].mass;
-        if (2..8).contains(&i) && (3..9).contains(&j) {
-            c.set_cell(i, j, s, &cell_of(&[(id("water"), m / 2), (id("dye"), m / 2)], x.energy));
-        } else if (5..11).contains(&i) && (18..26).contains(&j) {
-            c.set_cell(
-                i,
-                j,
-                s,
-                &cell_of(&[(id("water"), m / 3), (id("brine"), m)], x.energy * 2),
-            );
-        } else if (9..14).contains(&i) && (10..16).contains(&j) {
-            c.set_temperature(i, j, s, 330_000);
-        } else if (16..20).contains(&i) && (20..24).contains(&j) {
-            c.add_mass(i, j, s, id("fuel"), m / 5000, 360_000);
-            c.add_mass(i, j, s, id("oxygen"), m / 1000, 360_000);
-            c.set_temperature(i, j, s, 360_000);
-        } else if (24..27).contains(&i) && (2..6).contains(&j) {
-            c.set_temperature(i, j, s, 373_000);
-            c.add_energy(i, j, s, 1 << 40);
-        }
-    }
-    c
+    gate5_mixed(LevelConsts::new(0, 2), t)
 }
 
 #[test]
