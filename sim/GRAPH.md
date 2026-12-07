@@ -623,11 +623,36 @@ build, this machine.
    random edits on a noisy 64 x 64 terrain, each equal to a full build with
    the total unchanged (280 cells recomputed an edit on average); one outlet
    per cell on every terrain.
-7. **Hand-overs** (`graph_gate7_handover`): materialise a third of a
-   crater lake at three levels (every unit kept, columns within 4e-8 m
-   below the level, the lake's level up by at most the rounding bound);
-   fold back exact; full cover exact; edge splits exact and within one unit
-   of proportional.
+7. **Contents and hand-overs** (`graph_gate7_handover`, step 3b; every
+   expected value derived before the run):
+   - Round trips: one liquid at the fill's energy (an amount with an odd
+     remainder, and an amount under one level unit), one liquid at 280 K,
+     water and dye at 30 C with mass under a unit and odd energy, water
+     carrying smoke at 50 C, and dry smoke at 60 C, each at levels 0, 8 and
+     17 over a 12 x 10 rough ground: materialise then fold back restores
+     the contents, the amount, the fluid and the relation bit for bit, the
+     world's ledger holds after each, the one-liquid columns are Uniform
+     (8 tiles, none Heat or Mixed) and the tiles are Empty after the fold.
+   - Conservation through a change: a 16 x 16 lake at level 2, dye (4
+     pours, 160,000,000,074 quanta) and heat (3 columns) through the edit
+     API, stepped to rest (96,684 steps), folded back: water mass equal,
+     dye equal to the pours, mass and energy equal to the node's before
+     plus what the edits booked, as integers.
+   - Rest: a 32 x 24 lake materialised over rough ground at level 2: all
+     428 wet heads at `floor(eta)` (the derived bound allows `floor(eta)`
+     or one more), every tile Uniform, 1,000 steps with no bit changed.
+     Then, with the graph's static and held nodes at rest and the tiles
+     asleep, 10,000 ticks visit 0 nodes, 0 links and 0 tiles.
+   - Kinematic: a triangle tide between 1 m and 1.5 m on a prism of `2^16`
+     units a delta feeding a basin: after each of 3,000 base steps the
+     level is `f(now)` exactly and the booked volume, mass and energy
+     equal the change (`d`, `d 10^6`, `d eps 2^16`); the basin holds what
+     was booked (29,483,584 units).
+   - Links: two tanks of one fluid move mass and energy with the amount
+     for 2,000 steps; a link between water and dye, between water at 20 C
+     and 30 C, and a step that would move a mixture panic ("a graph link
+     carries amounts only"); a partial cover panics ("a partial cover is
+     refused").
 8. **Order and threads** (`graph_gate8_order`): a 3000-node, 8387-link
    graph far from rest, 3000 base steps (3.1 million link steps a run)
    under sequential, two shuffled orders, 2, 3 and 4 threads, and slices of

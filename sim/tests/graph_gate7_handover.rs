@@ -91,6 +91,11 @@ fn round_trip(level: u32, contents: impl Fn(&Storage) -> Contents, uniform: bool
     assert_eq!((g.contents(0), g.amount(0)), (&Cell::default(), 0));
     assert!(ledger_holds(&g, &tiles), "ledger after materialise");
     let (_, u, h, m) = tiles.class_counts();
+    eprintln!(
+        "gate 2: level {level}, node {:?}, tiles {:?}",
+        before.2,
+        tiles.class_counts()
+    );
     if uniform {
         assert!(
             u > 0 && h == 0 && m == 0,
@@ -271,6 +276,7 @@ fn gate4_and_6_rest_costs_nothing() {
     let seg = s.segs()[s.segs().partition_point(|x| x.v <= v) - 1];
     let lam_floor = i128::from(seg.z) + (v - seg.v).div_euclid(i128::from(seg.area));
     materialise(&mut g, 0, &mut tiles, &cols);
+    let mut at = [0usize; 2];
     for &(i, j, k) in &cols {
         if tiles.amount(i, j, k) > 0 || tiles.remainder(i, j, k) > 0 {
             let h = i128::from(tiles.head(i, j, k));
@@ -278,8 +284,17 @@ fn gate4_and_6_rest_costs_nothing() {
                 h == lam_floor || h == lam_floor + 1,
                 "head {h} against floor(eta) {lam_floor}"
             );
+            at[(h - lam_floor) as usize] += 1;
         }
     }
+    eprintln!(
+        "gate 6: {} columns, {} wet: {} heads at floor(eta), {} at floor(eta) + 1; classes {:?}",
+        cols.len(),
+        at[0] + at[1],
+        at[0],
+        at[1],
+        tiles.class_counts()
+    );
     let s0 = snapshot(&tiles);
     for _ in 0..1000 {
         step(&mut tiles);
@@ -297,15 +312,13 @@ fn gate4_and_6_rest_costs_nothing() {
         g.advance(1);
         step(&mut tiles);
     }
-    assert_eq!(
-        (
-            g.stats.node_steps - ns,
-            g.stats.link_steps - ls,
-            tiles.tile_steps() - ts
-        ),
-        (0, 0, 0),
-        "a static world visits no node, link or tile"
+    let visited = (
+        g.stats.node_steps - ns,
+        g.stats.link_steps - ls,
+        tiles.tile_steps() - ts,
     );
+    eprintln!("gate 4: before the ticks {ns} node, {ls} link, {ts} tile steps; during 10,000 ticks {visited:?}");
+    assert_eq!(visited, (0, 0, 0), "a static world visits no node, link or tile");
     assert!(ledger_holds(&g, &tiles));
 }
 
@@ -363,6 +376,13 @@ fn gate5_kinematic_level() {
         assert!(g.ledger_holds());
     }
     assert!(moved > 0, "the tide filled the basin");
+    eprintln!(
+        "gate 5: 3000 base steps, level = f(now) after each; booked volume {} mass {} energy {}; the basin holds {}",
+        g.ledger.boundary,
+        g.ledger.mass_boundary,
+        g.ledger.energy_boundary,
+        g.amount(1)
+    );
 }
 
 fn two_tanks(a: Contents, b: Contents) -> Graph {

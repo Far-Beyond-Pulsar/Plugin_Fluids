@@ -297,7 +297,9 @@ pub struct Graph {
     /// The node's fluid is in the columns of its region (`handover`): it
     /// holds nothing and its links rest.
     materialised: Vec<bool>,
-    hold: Vec<Option<Hold>>,
+    /// The definition a node is held to; boxed, so a dynamic node pays one
+    /// pointer.
+    hold: Vec<Option<Box<Hold>>>,
     /// Nodes whose level follows a function, evaluated every base step.
     level_nodes: Vec<u32>,
     pub approach_width: Vec<i64>,
@@ -518,16 +520,16 @@ impl Graph {
         self.set_contents(id as usize, cell);
         self.hold.push(match n.kinematic {
             None => None,
-            Some(Kinematic::Held) => Some(Hold::Held(self.contents[id as usize].clone())),
+            Some(Kinematic::Held) => Some(Box::new(Hold::Held(self.contents[id as usize].clone()))),
             Some(Kinematic::Level(f)) => {
                 self.level_nodes.push(id);
-                Some(Hold::Level(f))
+                Some(Box::new(Hold::Level(f)))
             }
         });
         self.approach_width.push(n.approach_width);
         self.node_alive.push(true);
         self.node_links.push(vec![]);
-        if let Some(Hold::Level(f)) = &self.hold[id as usize] {
+        if let Some(Hold::Level(f)) = self.hold[id as usize].as_deref() {
             let target = self.storage[id as usize].volume_floor((f.0)(self.now));
             let d = target - self.amount[id as usize];
             let (s, eps) = self.one_or_fill(id as usize, "a kinematic node");
@@ -676,7 +678,9 @@ impl Graph {
     /// Restores a held node to its definition's contents, booking the
     /// difference.
     fn restore(&mut self, n: usize) {
-        let Some(Hold::Held(c0)) = &self.hold[n] else { return };
+        let Some(Hold::Held(c0)) = self.hold[n].as_deref() else {
+            return;
+        };
         if *c0 == self.contents[n] {
             return;
         }
@@ -701,7 +705,7 @@ impl Graph {
             if !self.node_alive[n] {
                 continue;
             }
-            let Some(Hold::Level(f)) = &self.hold[n] else {
+            let Some(Hold::Level(f)) = self.hold[n].as_deref() else {
                 unreachable!()
             };
             let target = self.storage[n].volume_floor((f.0)(self.now));
@@ -926,7 +930,7 @@ impl Graph {
         let fixed = size_of::<Cell>()
             + size_of::<i128>()
             + size_of::<NodeFluid>()
-            + size_of::<Option<Hold>>()
+            + size_of::<Option<Box<Hold>>>()
             + size_of::<i64>()
             + 2;
         let node: usize = self.storage.iter().map(|s| s.bytes()).sum::<usize>()
@@ -935,6 +939,18 @@ impl Graph {
                 .contents
                 .iter()
                 .map(|c| size_of::<Part>() * c.parts.capacity())
+                .sum::<usize>()
+            + self
+                .hold
+                .iter()
+                .flatten()
+                .map(|h| {
+                    size_of::<Hold>()
+                        + match &**h {
+                            Hold::Held(c) => size_of::<Part>() * c.parts.capacity(),
+                            Hold::Level(_) => 0,
+                        }
+                })
                 .sum::<usize>()
             + n * fixed;
         let link = l * (4 * 2 + 4 * 2 + 8 * 2 + 4 * 2 + 1 + 16 + 8 + 1 + 1 + 8 + 16 * 2)
@@ -1930,7 +1946,7 @@ impl Graph {
         let (au, bu) = (a as usize, b as usize);
         self.unmaterialised(au, "merge");
         self.unmaterialised(bu, "merge");
-        let levelled = |h: &Option<Hold>| matches!(h, Some(Hold::Level(_)));
+        let levelled = |h: &Option<Box<Hold>>| matches!(h.as_deref(), Some(Hold::Level(_)));
         assert!(
             !levelled(&self.hold[au]) && !levelled(&self.hold[bu]),
             "a node whose level follows a function is not merged"
@@ -1947,12 +1963,12 @@ impl Graph {
             self.remove_link(l);
         }
         self.storage[au] = self.storage[au].add(&self.storage[bu]);
-        let held = |g: &Self, n: usize| match &g.hold[n] {
+        let held = |g: &Self, n: usize| match g.hold[n].as_deref() {
             Some(Hold::Held(c)) => c.clone(),
             _ => g.contents[n].clone(),
         };
         let hold = (self.hold[au].is_some() || self.hold[bu].is_some())
-            .then(|| Hold::Held(add_contents(&held(self, au), &held(self, bu))));
+            .then(|| Box::new(Hold::Held(add_contents(&held(self, au), &held(self, bu)))));
         let cb = std::mem::take(&mut self.contents[bu]);
         self.set_contents(bu, Cell::default());
         let sum = add_contents(&self.contents[au], &cb);
