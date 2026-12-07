@@ -2,7 +2,7 @@
 //! mass of each substance and one sensible energy. Tests, gameplay and
 //! class changes read and write a segment through it; it is data only.
 //! The step moves contents as components in the tile's own storage
-//! (`tiles.rs`), and processes and sources work on [`Lanes`](crate::lanes::Lanes).
+//! (`tiles`), and processes and sources work on [`Lanes`](crate::lanes::Lanes).
 
 use crate::substance::SubstanceId;
 

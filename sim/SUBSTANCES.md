@@ -223,7 +223,7 @@ index remaps, and a 17th or 300th substance in a tile is one more lane.
 
 ### 4.4 Settling: the class follows the contents
 
-`step_comp` writes a tile in the Mixed form, and `settle` (`tiles.rs`)
+`step_comp` writes a tile in the Mixed form, and `settle` (`tiles/classes.rs`)
 then picks the class from what is there, in this order:
 
 1. A lane with no amount, no `frac`, no base remainder and no link

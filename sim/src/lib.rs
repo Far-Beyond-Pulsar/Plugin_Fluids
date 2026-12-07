@@ -10,7 +10,8 @@
 //! - `tiles`: the tile set: storage, the step over tiles (`step_dense` for a
 //!   window of one liquid at one energy, `step_comp` for components), the
 //!   tile classes and their settling, the process pass, the contents API
-//!   and the ledgers.
+//!   and the ledgers. Its modules: `build`, `schedule`, `step`, `window`,
+//!   `dense`, `comp`, `classes`, `edit`, `read`.
 //! - `components`: the kernel's phases C to E for components: the fraction
 //!   `phi`, a component's flux, a link's friction, a segment's energy.
 //! - `energy`: energy as a component (energy level units, `eps V + rho`).

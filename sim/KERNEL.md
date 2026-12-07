@@ -546,7 +546,7 @@ tiles of level `L` exactly (step 3). Its window is 38 x 38 columns, 150 KB
 (the first kernel's 136 bytes a column took 192 KiB).
 
 The phases run over the window a row at a time, through slices of one
-length per row (`tiles::run`), so the loops carry no bounds checks.
+length per row (`tiles::window::run`), so the loops carry no bounds checks.
 
 The halo costs recomputation. Phases B and C compute `2 (T + 3)(T + 2)`
 links for the tile's `2 T^2`, 16 % more at `T = 32`; phase A `(T + 4)^2 / T^2`,

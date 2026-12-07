@@ -1,6 +1,6 @@
 //! The column arithmetic (KERNEL.md section 2): what one segment and one
 //! link compute in a step. It is defined once, here. The tile step
-//! (`tiles.rs`) calls it for dense links, whose inputs it finds by
+//! (`tiles::dense`) calls it for dense links, whose inputs it finds by
 //! position, and for general links, whose inputs it finds through index
 //! tables.
 //!
