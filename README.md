@@ -16,7 +16,7 @@ The design and its phases are in Helio's
 |---|---|---|
 | `fluids_plugin` | `./` (`src/`) | The plugin's root crate: the one place it registers everything it contributes (`src/runtime.rs`; `src/editor.rs` with the `editor` feature). Its integration tests are in `tests/`. |
 | `fluids_component` | `component/` | The substance table as a project asset: the file format and its version seam, the union of a project's files, the table's problems as findings |
-| `fluids_sim` | `sim/` | The authoritative solvers: pure integer Rust, no engine type. The column kernel for liquids with its friction (`sim/KERNEL.md`, `sim/UNITS.md`), the substances it moves as components (`sim/SUBSTANCES.md`) and their gates |
+| `fluids_sim` | `sim/` | The authoritative solvers: pure integer Rust, no engine type. The column kernel for liquids with its friction (`sim/KERNEL.md`, `sim/UNITS.md`), the substances it moves as components (`sim/SUBSTANCES.md`), the graph tier for water away from where columns run (`sim/GRAPH.md`) and their gates |
 
 - **Root crate** `fluids_plugin` registers, with its `origin`:
   - the plugin's read-only folder `plugins/Fluids/`, which serves the shipped substance table;
@@ -127,12 +127,14 @@ standalone builds.
 | `tiles` | The tile set: storage per tile class (empty, uniform, heat, mixed), the step (`step_dense` for one liquid at one energy, `step_comp` for components), class changes, the process pass, the contents API and the ledgers. Modules: `build` (columns into tiles, window graphs), `schedule` (which tiles a step visits: exact skipping; the step over a tile list, threads, buffer swap), `step` (one tile: dense or component), `window` (a tile's window and the gathers into it), `dense` (the one-liquid step), `comp` (the component step, by position), `classes` (settle, Mixed form, process pass), `edit` (writes between steps, each waking its tile's window), `read` (reads, totals, state hash) |
 | `components` | Phases C to E for components: the fraction `phi`, a component's flux, a link's friction factor, a segment's energy |
 | `energy` | Energy as a component: energy level units, `eps V + rho` |
-| `lanes` | A segment's components as processes and sources see them |
+| `lanes` | A segment's components as processes and sources see them, and the one rule a liquid volume is derived from masses by (`liquid_units`, also a graph node's amount) |
 | `cell` | The exchange form of a segment's contents (`Cell`, `Part`) and `Booked` |
 | `process` | Transitions, decay and reactions in one segment (`react`) |
 | `substance` | The substance table (rows, transitions, reactions), its validation and compiled form |
-| `levels`, `units` | The hand-over of amounts between levels; the integer units and a level's step constants |
+| `levels`, `units` | Amounts across levels (split, join, refine by `apportion`, coarsen); the integer units and a level's step constants |
 | `fixed`, `wide` | Rounding shifts, reciprocals, wide comparisons; 256-bit intermediates |
+| `storage`, `graph` | A node's storage relation (level from amount); the graph tier: nodes that hold contents (masses by substance and energy, the amount derived from them), static, held or following a level function, joined by local inertial links that carry one fluid, stepped at power-of-two rates (`sim/GRAPH.md`) |
+| `drainage`, `handover`, `scaled` | The builder of a terrain's drainage graph and its edits; a whole node's contents into the columns of its region and back (materialise, fold back, exact) and `apportion`, the one largest-remainder rule; scaled integers and exact `a b / c` for the graph tier |
 
 Gates: `sim/tests/subst_*.rs` (classes, ledgers, processes, transport,
 validation, widths), `sim/tests/friction.rs`, and the kernel gates

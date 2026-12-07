@@ -27,7 +27,8 @@ pub(super) fn seg_totals(c: &Comp, ns_t: usize, ls: usize, v: i32, level: u32, t
 
 /// Settles a tile written in the Mixed form (`st.comp` with any lanes) to
 /// its class (SUBSTANCES.md 4.3): the lanes present stay; one liquid alone
-/// is Heat, and Uniform when every wet segment has the same `eps` and no
+/// is Heat, and Uniform when every segment's energy is one `eps` times its
+/// units times `2^16` (by value, whatever its parts) and no link carries an
 /// energy remainder; nothing at all is Empty. Past level 0 it writes the
 /// tile's base remainders (dense into `rem.0`, general into `rem.1`) where
 /// the class keeps them: the liquid's in the kernel's place (Uniform,
@@ -113,28 +114,39 @@ pub(super) fn settle(
             rg[ls - t2]
         }
     };
-    // Uniform: every wet segment at one eps, no rho, no energy remainder
-    // on a link, and erem the remainder's share at that eps.
-    let mut eps0 = None;
-    let mut uniform = c.er.iter().all(|&x| x == 0) && c.rho.iter().all(|&x| x == 0);
+    // Uniform: no energy remainder on a link, and every segment's energy
+    // `eps` times its units (`V 4^L + rem`) times `2^16` for one `eps`
+    // (a dry segment none). The test reads the energy's value, not its
+    // parts: past level 0 `energy::split` puts the energy of the units
+    // under a level unit into `eps V + rho` once it passes one ELU, so a
+    // uniform segment's parts need not be `(eps, 0, eps rem 2^16)`.
+    let mut eps0: Option<u64> = None;
+    let mut uniform = c.er.iter().all(|&x| x == 0);
     if uniform {
         for ls in 0..ns_t {
             let v = if ls < t2 { st.v[ls] } else { st.gv[ls - t2] };
-            if v > 0 {
-                match eps0 {
-                    None => eps0 = Some(c.eps[ls]),
-                    Some(e) if e != c.eps[ls] => {
-                        uniform = false;
-                        break;
-                    }
-                    _ => {}
+            let units = ((v as u128) << (2 * level)) + u128::from(r(ls));
+            let e = energy::join(c.eps[ls], v, c.rho[ls], c.erem[ls], level);
+            let per = units << energy::EPS_SHIFT;
+            let eps = if units == 0 {
+                (e == 0).then_some(None)
+            } else if e.is_multiple_of(per) {
+                u64::try_from(e / per).ok().map(Some)
+            } else {
+                None
+            };
+            match (eps, eps0) {
+                (Some(None), _) => {}
+                (Some(Some(x)), None) => eps0 = Some(x),
+                (Some(Some(x)), Some(y)) if x == y => {}
+                _ => {
+                    uniform = false;
+                    break;
                 }
             }
         }
     }
-    if let (true, Some(eps)) = (uniform, eps0)
-        && (0..ns_t).all(|ls| c.erem[ls] == (u128::from(eps) * u128::from(r(ls))) << energy::EPS_SHIFT)
-    {
+    if let (true, Some(eps)) = (uniform, eps0) {
         st.class = Class::Uniform { s, eps };
         c.clear();
         return level > 0;
@@ -289,15 +301,6 @@ pub(super) fn put_lanes(tile: &mut Tile, t: usize, ls: usize, level: u32, l: &La
     c.prem.sort_unstable();
 }
 
-/// The liquid volume of [`Lanes`] in base units.
-pub(super) fn liquid_units(l: &Lanes, table: &Compiled) -> i128 {
-    l.lanes
-        .iter()
-        .filter(|x| table.get(x.id).phase == Phase::Liquid)
-        .map(|x| x.units as i128)
-        .sum()
-}
-
 /// Whether a process keyed on liquid `s` can run in a segment of `s` alone
 /// with energy `e` and heat capacity `hc` (any common scale): a decay, a
 /// transition past its threshold, or a reaction with `s` its only reactant
@@ -396,10 +399,10 @@ impl TileSet {
                 before.lanes.clone_from(&l.lanes);
                 before.energy = l.energy;
                 before.rems.clone_from(&l.rems);
-                let v0 = liquid_units(l, &table);
+                let v0 = l.liquid_units(&table);
                 let fx = process::react(l, &table, d);
                 if l != before {
-                    self.ledger.converted += liquid_units(l, &table) - v0;
+                    self.ledger.converted += l.liquid_units(&table) - v0;
                     self.ledger.mass_boundary += fx.booked.mass;
                     self.ledger.energy_boundary += fx.booked.energy;
                     put_lanes(tile, t, ls, level, l, &table);

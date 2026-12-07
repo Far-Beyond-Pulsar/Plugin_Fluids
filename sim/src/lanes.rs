@@ -8,7 +8,7 @@
 use core::cmp::Ordering;
 
 use crate::cell::{Booked, Cell, Part};
-use crate::substance::{Compiled, SubstanceId};
+use crate::substance::{Compiled, Phase, SubstanceId};
 use crate::wide::{U256, mul_div};
 
 /// One substance of a segment: `units` base units (2^-18 m^3, or the
@@ -34,6 +34,17 @@ impl Lanes {
     fn mass_at(&self, table: &Compiled, i: usize) -> u128 {
         let l = &self.lanes[i];
         l.units * u128::from(table.get(l.id).mass_per_unit) + u128::from(l.frac)
+    }
+
+    /// The liquid volume in base units: the units of the liquid lanes. The
+    /// one rule a volume is derived from masses by (a tile's segment, a
+    /// graph node's amount); mass under one unit (`frac`) is not volume.
+    pub fn liquid_units(&self, table: &Compiled) -> i128 {
+        self.lanes
+            .iter()
+            .filter(|x| table.get(x.id).phase == Phase::Liquid)
+            .map(|x| x.units as i128)
+            .sum()
     }
 
     /// Whether no substance is present.
