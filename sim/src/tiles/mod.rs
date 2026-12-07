@@ -58,6 +58,8 @@ mod window;
 
 use build::WinGraph;
 use classes::*;
+pub use schedule::Quiesce;
+use schedule::Activity;
 use comp::*;
 use dense::*;
 use step::*;
@@ -233,7 +235,7 @@ enum Class {
 /// segments; links as its `+x` links `q`, `+y` links `T^2 + q`, then
 /// `2 T^2 +` its general links. Lanes are lane-major (`lane * count +
 /// index`).
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 struct Comp {
     /// Mixed: the substances, ascending, one lane each.
     pal: Vec<SubstanceId>,
@@ -277,8 +279,10 @@ struct Fill {
     eps: u64,
 }
 
-/// A tile's mutable state (one of its two buffers).
-#[derive(Clone, Debug, Default)]
+/// A tile's mutable state (one of its two buffers). Two buffers are equal
+/// exactly when they hold the same integers, so stepping either gives the
+/// same result (`schedule`, change detection).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 struct TileState {
     class: Class,
     comp: Comp,
@@ -350,6 +354,9 @@ pub struct TileSet {
     /// of a step, both reused.
     all: Vec<u32>,
     work: Vec<Work>,
+    /// Which tiles the next step visits, and the quiesce policy (KERNEL.md
+    /// section 10).
+    activity: Activity,
 }
 
 /// One listed tile's step: its new state, summary and result.
@@ -359,4 +366,6 @@ struct Work {
     st: TileState,
     sum: TileSummary,
     res: TileResult,
+    /// The step changed the tile's state or booked something.
+    changed: bool,
 }

@@ -1,5 +1,7 @@
 //! The edit API: amounts, contents, sources, heat and velocities written
-//! between steps, each booked in the ledger.
+//! between steps, each booked in the ledger. Every write reaches a tile
+//! through [`TileSet::edit_tile`], which queues the tile's window for the
+//! next step (KERNEL.md section 10).
 
 use super::*;
 
@@ -15,7 +17,7 @@ impl TileSet {
         match self.tiles[ti].state.class {
             Class::Uniform { s: id, eps } => {
                 let (v, rem) = levels::add((self.seg(i, j, k).0, self.seg(i, j, k).1), level, d);
-                let tile = &mut self.tiles[ti];
+                let tile = self.edit_tile(ti);
                 let (vs, rs) = if s & GEN == 0 {
                     (&mut tile.state.v[s as usize], tile.rem.get_mut(s as usize))
                 } else {
@@ -128,7 +130,7 @@ impl TileSet {
         let (ti, ls) = self.seg_loc(i, j, k);
         let (t, level) = (self.tile, self.consts.level);
         let table = self.table.clone();
-        let tile = &mut self.tiles[ti];
+        let tile = self.edit_tile(ti);
         to_mixed(tile, t, level);
         let mut l = lanes_of(tile, t, ls, level);
         let v0 = liquid_units(&l, &table);
@@ -146,14 +148,14 @@ impl TileSet {
     pub fn set_velocity(&mut self, id: LinkId, c: i64) {
         match id {
             LinkId::Dense { tile, q, axis } => {
-                let st = &mut self.tiles[tile as usize].state;
+                let st = &mut self.edit_tile(tile as usize).state;
                 if axis == 0 {
                     st.cx[q as usize] = c
                 } else {
                     st.cy[q as usize] = c
                 }
             }
-            LinkId::General { tile, index } => self.tiles[tile as usize].state.gc[index as usize] = c,
+            LinkId::General { tile, index } => self.edit_tile(tile as usize).state.gc[index as usize] = c,
         }
     }
 }

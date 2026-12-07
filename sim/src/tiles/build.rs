@@ -576,7 +576,9 @@ impl TileSet {
             scratch: vec![],
             all: (0..ntx as u32 * nty as u32).collect(),
             work: vec![],
+            activity: Activity::default(),
         };
+        set.wake_all();
         set.ledger.initial = set.total();
         set.ledger.mass_initial = set.mass();
         set.ledger.energy_initial = set.energy();
