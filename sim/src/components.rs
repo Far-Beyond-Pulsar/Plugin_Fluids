@@ -33,8 +33,8 @@ pub fn phi(x0: i64, v: i32, c: i64, rec: &mut (u64, i32)) -> u64 {
     let ax = x0.unsigned_abs();
     let es = (64 - ax.leading_zeros()).saturating_sub(32);
     let p = (ax >> es) * rec.0; // < 2^32 x 2^31
-    // phi = ax 2^30 / V = p 2^(es + 30 - 62 - e) = p >> (32 + e - es).
-    let s = 32 + rec.1 - es as i32;
+    // phi = ax / V (ax is Q30) = p 2^(es - 62 - e) = p >> (62 + e - es).
+    let s = 62 + rec.1 - es as i32;
     let q = if s >= 0 {
         p >> s
     } else if (p.leading_zeros() as i32) < 1 - s {
@@ -106,5 +106,40 @@ pub fn energy(eps: u64, v: i32, rho: u64, v_new: i32, enet: i128, gnet: i64, mix
         ((e / i128::from(v_new)) as u64, (e % i128::from(v_new)) as u64)
     } else {
         (0, e as u64)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `phi` is `floor(|x0| / V)` (Q30) from below, within `2^-29` of it
+    /// relative and never above it, and exactly `|c_t|` when `x0 = V c_t`.
+    #[test]
+    fn phi_is_the_quotient_from_below() {
+        let mut s = 0x1234_5678_9abc_def0u64;
+        let mut next = || {
+            s ^= s << 13;
+            s ^= s >> 7;
+            s ^= s << 17;
+            s
+        };
+        for _ in 0..200_000 {
+            let v = ((next() >> (33 + next() % 31)) as i32).max(1);
+            let ct = (next() >> 34) as i64; // up to 2^30
+            let c = ct << 32;
+            // A share a little off V c_t, as transit makes it.
+            let x0 = (i64::from(v) * ct + (next() % 1000) as i64).min(i64::from(v) << 30);
+            let exact = (x0 as u128 / v as u128) as u64;
+            let mut rec = (0, 0);
+            let q = phi(x0, v, c, &mut rec);
+            if x0 == i64::from(v) * ct {
+                assert_eq!(q, ct as u64);
+            } else {
+                assert!(q <= exact && exact - q <= (exact >> 29) + 1, "x0 {x0} v {v}: {q} against {exact}");
+            }
+            let neg = phi(-x0, v, -c, &mut rec);
+            assert_eq!(neg, q);
+        }
     }
 }
