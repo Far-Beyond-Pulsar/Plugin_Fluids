@@ -224,6 +224,66 @@ impl TileSet {
         i64::from(self.seg(i, j, k).2.k)
     }
 
+    /// Floor of segment `k` of column `(i, j)` in delta.
+    pub fn floor(&self, i: usize, j: usize, k: usize) -> i32 {
+        self.seg(i, j, k).2.floor
+    }
+
+    /// Whether every link touching a listed segment is at rest: no
+    /// velocity, no last flux, and no remainder of volume, of any lane or
+    /// of energy. A hand-over that folds the segments back needs it, so no
+    /// kinetic energy and no fraction in transit is lost. Visits only the
+    /// listed columns and their `-x` and `-y` neighbours.
+    pub fn links_at_rest(&self, segments: &[(usize, usize, usize)]) -> bool {
+        let listed: HashSet<(usize, usize, usize)> = segments.iter().copied().collect();
+        let mut cols: Vec<(usize, usize)> = vec![];
+        for &(i, j, _) in segments {
+            cols.push((i, j));
+            if i > 0 {
+                cols.push((i - 1, j));
+            }
+            if j > 0 {
+                cols.push((i, j - 1));
+            }
+        }
+        cols.sort_unstable();
+        cols.dedup();
+        let mut views = vec![];
+        for (i, j) in cols {
+            views.clear();
+            self.column_links(i, j, &mut views);
+            for (v, ll) in &views {
+                if (listed.contains(&v.a) || listed.contains(&v.b)) && !self.link_rests(v, *ll) {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
+    /// Link `v` (tile-local link index `ll`) has no velocity, flux or
+    /// remainder in any lane or of energy.
+    fn link_rests(&self, v: &LinkView, ll: usize) -> bool {
+        if v.c != 0 || v.flux != 0 || v.r != 0 {
+            return false;
+        }
+        let ti = match v.id {
+            LinkId::Dense { tile, .. } | LinkId::General { tile, .. } => tile as usize,
+        };
+        let tile = &self.tiles[ti];
+        let (_, nl_t) = counts(tile, self.tile);
+        let c = &tile.state.comp;
+        let lanes = match tile.state.class {
+            Class::Mixed => (0..c.pal.len()).all(|p| c.lr[p * nl_t + ll] == 0),
+            _ => true,
+        };
+        let energy = match tile.state.class {
+            Class::Mixed | Class::Heat { .. } => c.er.get(ll).is_none_or(|&x| x == 0),
+            _ => true,
+        };
+        lanes && energy
+    }
+
     /// Every segment as `(i, j, k)`, columns row-major, bottom to top.
     pub fn segment_ids(&self) -> Vec<(usize, usize, usize)> {
         let mut v = vec![];
@@ -247,61 +307,78 @@ impl TileSet {
     /// segment pairs), which does not depend on the tile size.
     pub fn links(&self) -> Vec<LinkView> {
         let mut v = vec![];
+        let mut col = vec![];
         for j in 0..self.ny {
             for i in 0..self.nx {
-                let (ti, q) = self.locate(i, j);
-                let tile = &self.tiles[ti];
-                for axis in 0..2u8 {
-                    let (ii, jj) = if axis == 0 { (i + 1, j) } else { (i, j + 1) };
-                    if ii >= self.nx || jj >= self.ny {
-                        continue;
-                    }
-                    let (tb, qb) = self.locate(ii, jj);
-                    if tile.floor[q] != WALL && self.tiles[tb].floor[qb] != WALL {
-                        let st = &tile.state;
-                        let t2 = self.tile * self.tile;
-                        let (c, r, flux) = if axis == 0 {
-                            (st.cx[q], self.link_rem(tile, q, st.rx[q]), st.fx[q])
-                        } else {
-                            (st.cy[q], self.link_rem(tile, t2 + q, st.ry[q]), st.fy[q])
-                        };
-                        v.push(LinkView {
-                            id: LinkId::Dense {
-                                tile: ti as u32,
-                                q: q as u32,
-                                axis,
-                            },
-                            a: (i, j, 0),
-                            b: (ii, jj, 0),
-                            axis,
-                            c,
-                            r,
-                            flux: flux.into(),
-                        });
-                    }
-                    for g in tile.lcol[q] as usize..tile.lcol[q + 1] as usize {
-                        let l = tile.glink[g];
-                        if l.axis != axis {
-                            continue;
-                        }
-                        debug_assert_eq!(l.col as usize, q);
-                        v.push(LinkView {
-                            id: LinkId::General {
-                                tile: ti as u32,
-                                index: g as u32,
-                            },
-                            a: (i, j, l.ka as usize),
-                            b: (ii, jj, l.kb as usize),
-                            axis,
-                            c: tile.state.gc[g],
-                            r: self.link_rem(tile, 2 * self.tile * self.tile + g, tile.state.gr[g]),
-                            flux: tile.state.gf[g].into(),
-                        });
-                    }
-                }
+                col.clear();
+                self.column_links(i, j, &mut col);
+                v.extend(col.iter().map(|x| x.0));
             }
         }
         v
+    }
+
+    /// The links whose minus side is column `(i, j)`, in the canonical
+    /// order, each with its tile-local link index.
+    fn column_links(&self, i: usize, j: usize, v: &mut Vec<(LinkView, usize)>) {
+        let (ti, q) = self.locate(i, j);
+        let tile = &self.tiles[ti];
+        let t2 = self.tile * self.tile;
+        for axis in 0..2u8 {
+            let (ii, jj) = if axis == 0 { (i + 1, j) } else { (i, j + 1) };
+            if ii >= self.nx || jj >= self.ny {
+                continue;
+            }
+            let (tb, qb) = self.locate(ii, jj);
+            if tile.floor[q] != WALL && self.tiles[tb].floor[qb] != WALL {
+                let st = &tile.state;
+                let ll = if axis == 0 { q } else { t2 + q };
+                let (c, r, flux) = if axis == 0 {
+                    (st.cx[q], self.link_rem(tile, ll, st.rx[q]), st.fx[q])
+                } else {
+                    (st.cy[q], self.link_rem(tile, ll, st.ry[q]), st.fy[q])
+                };
+                v.push((
+                    LinkView {
+                        id: LinkId::Dense {
+                            tile: ti as u32,
+                            q: q as u32,
+                            axis,
+                        },
+                        a: (i, j, 0),
+                        b: (ii, jj, 0),
+                        axis,
+                        c,
+                        r,
+                        flux: flux.into(),
+                    },
+                    ll,
+                ));
+            }
+            for g in tile.lcol[q] as usize..tile.lcol[q + 1] as usize {
+                let l = tile.glink[g];
+                if l.axis != axis {
+                    continue;
+                }
+                debug_assert_eq!(l.col as usize, q);
+                let ll = 2 * t2 + g;
+                v.push((
+                    LinkView {
+                        id: LinkId::General {
+                            tile: ti as u32,
+                            index: g as u32,
+                        },
+                        a: (i, j, l.ka as usize),
+                        b: (ii, jj, l.kb as usize),
+                        axis,
+                        c: tile.state.gc[g],
+                        r: self.link_rem(tile, ll, tile.state.gr[g]),
+                        flux: tile.state.gf[g].into(),
+                    },
+                    ll,
+                ));
+            }
+        }
     }
 
     /// A link's volume remainder (Q30): the kernel's own on a single

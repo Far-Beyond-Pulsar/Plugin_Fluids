@@ -82,17 +82,60 @@ impl TileSet {
     /// Replaces the contents of segment `k` of column `(i, j)`, booking the
     /// difference (an authored state, a gameplay edit). Between steps only.
     pub fn set_cell(&mut self, i: usize, j: usize, k: usize, cell: &Cell) {
-        self.with_lanes(i, j, k, |l, table| {
-            let before = Booked {
-                mass: l.cell(table).parts.iter().map(|p| p.mass as i128).sum(),
-                energy: l.energy as i128 + l.content_energy(table),
-            };
-            *l = Lanes::from_cell(cell, table, std::mem::take(&mut l.rems));
-            Booked {
-                mass: cell.parts.iter().map(|p| p.mass as i128).sum::<i128>() - before.mass,
-                energy: l.energy as i128 + l.content_energy(table) - before.energy,
+        self.set_cells(&[((i, j, k), cell.clone())]);
+    }
+
+    /// Replaces the contents of many segments at once (a hand-over between
+    /// a graph node and its columns), booking the difference; returns the
+    /// liquid volume (base units) and the mass and energy (sensible plus
+    /// content) it booked. Each tile written is put in the Mixed form once,
+    /// written, and settled once to the class its contents need (one liquid
+    /// at one energy a unit is Uniform), and its window is queued. A
+    /// segment's process remainders are kept. Between steps only.
+    pub fn set_cells(&mut self, writes: &[((usize, usize, usize), Cell)]) -> (i128, Booked) {
+        let (t, level) = (self.tile, self.consts.level);
+        let table = self.table.clone();
+        let mut by_tile: Vec<(usize, usize, &Cell)> = writes
+            .iter()
+            .map(|&((i, j, k), ref c)| {
+                let (ti, ls) = self.seg_loc(i, j, k);
+                (ti, ls, c)
+            })
+            .collect();
+        by_tile.sort_by_key(|x| (x.0, x.1));
+        assert!(
+            by_tile.windows(2).all(|w| (w[0].0, w[0].1) != (w[1].0, w[1].1)),
+            "a segment is written twice"
+        );
+        let (mut vol, mut booked) = (0i128, Booked::default());
+        let mut a = 0;
+        while a < by_tile.len() {
+            let ti = by_tile[a].0;
+            let b = a + by_tile[a..].iter().take_while(|x| x.0 == ti).count();
+            let tile = self.edit_tile(ti);
+            to_mixed(tile, t, level);
+            for &(_, ls, cell) in &by_tile[a..b] {
+                let mut l = lanes_of(tile, t, ls, level);
+                let before = (
+                    l.liquid_units(&table),
+                    l.cell(&table).parts.iter().map(|p| p.mass as i128).sum::<i128>(),
+                    l.energy as i128 + l.content_energy(&table),
+                );
+                l = Lanes::from_cell(cell, &table, std::mem::take(&mut l.rems));
+                vol += l.liquid_units(&table) - before.0;
+                booked += Booked {
+                    mass: cell.parts.iter().map(|p| p.mass as i128).sum::<i128>() - before.1,
+                    energy: l.energy as i128 + l.content_energy(&table) - before.2,
+                };
+                put_lanes(tile, t, ls, level, &l, &table);
             }
-        });
+            settle_tile(tile, t, level, &table);
+            a = b;
+        }
+        self.ledger.boundary += vol;
+        self.ledger.mass_boundary += booked.mass;
+        self.ledger.energy_boundary += booked.energy;
+        (vol, booked)
     }
 
     /// Adds `m` quanta of `id` at `t_mk` to a segment (a source).
@@ -133,9 +176,9 @@ impl TileSet {
         let tile = self.edit_tile(ti);
         to_mixed(tile, t, level);
         let mut l = lanes_of(tile, t, ls, level);
-        let v0 = liquid_units(&l, &table);
+        let v0 = l.liquid_units(&table);
         let booked = f(&mut l, &table);
-        let v1 = liquid_units(&l, &table);
+        let v1 = l.liquid_units(&table);
         put_lanes(tile, t, ls, level, &l, &table);
         settle_tile(tile, t, level, &table);
         self.ledger.boundary += v1 - v0;
