@@ -61,7 +61,6 @@ use classes::*;
 use comp::*;
 use dense::*;
 use schedule::Activity;
-pub use schedule::Quiesce;
 use step::*;
 use window::*;
 
@@ -354,8 +353,7 @@ pub struct TileSet {
     /// of a step, both reused.
     all: Vec<u32>,
     work: Vec<Work>,
-    /// Which tiles the next step visits, and the quiesce policy (KERNEL.md
-    /// section 10).
+    /// Which tiles the next step visits (KERNEL.md section 10).
     activity: Activity,
 }
 

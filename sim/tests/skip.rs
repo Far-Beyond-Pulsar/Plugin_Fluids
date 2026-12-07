@@ -1,5 +1,4 @@
-//! f1 step 3a: exact tile skipping and the quiesce policy (KERNEL.md
-//! section 10).
+//! f1 step 3a: exact tile skipping (KERNEL.md section 10).
 //!
 //! Expected values, derived before the runs:
 //!
@@ -25,13 +24,11 @@
 //!    is asleep one step after.
 //! 5. Ledger: skipping moves nothing, so the total is the same integer
 //!    after every step, through sleep and wake, with edits between steps.
-//! 6. Quiesce: see `quiesce_*` below.
 
 mod common;
 use common::*;
-use fluids_sim::tiles::Quiesce;
 use fluids_sim::{GridSpec, LevelConsts, LinkId, Schedule, SegmentSpec, TileSet};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 /// Runs in debug builds are cut to this fraction of their steps (the
 /// arithmetic is the same; debug only checks the overflow assertions).
@@ -96,15 +93,14 @@ fn deepest(c: &TileSet) -> i64 {
 
 /// A scene in tiles of a given size.
 type MakeT = Box<dyn Fn(usize) -> TileSet>;
-/// A scene.
-type Make = Box<dyn Fn() -> TileSet>;
 
 // ---- gate 1: same bits ----
 
 /// Steps `make(t)` with every tile (the reference) and with skipping in
 /// four schedules, comparing the state hash after every step. Returns the
-/// tile steps of the skipping run and of the reference.
-fn same_bits(name: &str, make: &dyn Fn(usize) -> TileSet, t: usize, n: u64) -> (u64, u64) {
+/// tile steps of the skipping run and of the reference, and the tiles the
+/// skipping run would visit next.
+fn same_bits(name: &str, make: &dyn Fn(usize) -> TileSet, t: usize, n: u64) -> (u64, u64, usize) {
     let mut reference = make(t);
     reference.set_skipping(false);
     let nt = reference.tiles.len();
@@ -131,7 +127,7 @@ fn same_bits(name: &str, make: &dyn Fn(usize) -> TileSet, t: usize, n: u64) -> (
             );
         }
     }
-    (runs[0].1.tile_steps(), reference.tile_steps())
+    (runs[0].1.tile_steps(), reference.tile_steps(), runs[0].1.awake())
 }
 
 #[test]
@@ -164,13 +160,16 @@ fn skipping_gives_the_same_bits() {
     ];
     for (name, make, n) in &scenes {
         for t in [4usize, 7, 32] {
-            let (skip, all) = same_bits(name, make.as_ref(), t, *n);
+            let (skip, all, awake) = same_bits(name, make.as_ref(), t, *n);
             eprintln!(
                 "gate 1 (same bits) {name}, tile {t}: {n} steps x 4 schedules bit-identical; tile steps {skip} against {all} ({:.1} %)",
                 100.0 * skip as f64 / all as f64
             );
             if *name == "dam break, dry bed" || (*name == "two basins" && !cfg!(debug_assertions)) {
                 assert!(skip < all, "{name}: no tile slept");
+            }
+            if *name == "two basins" && !cfg!(debug_assertions) {
+                assert_eq!(awake, 0, "{name}: not asleep at exact rest");
             }
         }
     }
@@ -476,193 +475,5 @@ fn every_edit_wakes_its_tile() {
                 on.steps
             );
         }
-    }
-}
-
-// ---- gate 6: the quiesce policy ----
-
-/// The policy for a scene with speed `s = 2^-e` Courant and `m` steps,
-/// and the steps it adds to `N(s)` (below), derived:
-///
-/// - the basins (two substeps, level 0) take `s = 2^-12` (7 mm/s at 0.25 m
-///   and 120 steps a second): above the measured tail's velocities (under
-///   5e-4 from step 105,000), so the policy acts in the tail it is meant
-///   for; `m = 120`, one simulated second of calm;
-/// - head: chosen so that it never decides. If every link's velocity is
-///   under `s` at steps `n` and `n + 1`, then at step `n + 1` gravity's
-///   change of a link's velocity, `G dP_eff`, is under `|c*| + |c_adv|`,
-///   with `|c*| = |c'| (1 + kappa |c_old|) < s (1 + kappa s)` (friction
-///   divides by that) and the advected velocity a convex combination of
-///   velocities under `s`. So `G |dP_eff| < s (2 + kappa s)`, or the static
-///   rule zeroed `c'` with `|dP|` within its band (at most `K`). The
-///   integer head difference differs from `dP_eff` by the two ends'
-///   amounts in transit, under one unit a link times `K` each: at most
-///   `4 K` a side for a column's four faces. `K` is the largest head a unit
-///   moves in the scene: the stiffest slot, or 1 with none. So
-///   `head = ceil(s (2 + kappa_max s) / G) + 8 K + 1`, with `kappa_max` at
-///   a depth of one delta, makes every such state calm.
-///
-/// Then the step by which every tile sleeps: friction brings every
-/// amplitude under `s` by `N(s) = 3 pi (1 + kappa / 2) (1 + 2^-13) /
-/// (4 kappa s)` (KERNEL.md section 3, `kappa` at the deepest opening; the
-/// act only sets velocities and fluxes to zero, never a head, so it adds
-/// no energy). From step `N(s) + 1` every stepped tile is calm on every
-/// step, and counters only grow. A step after which a tile is still queued
-/// has a tile that changed and was not quiesced, so its counter was under
-/// `m`; that can happen at most `m` times a tile. So every tile sleeps by
-/// `N(s) + 2 + T m` with `T` tiles.
-fn derived_policy(c: &TileSet, e: u32, m: u32) -> (Quiesce, u64) {
-    let k = c.consts;
-    let g = k.g62 as f64 / 2f64.powi(62);
-    let s = 2f64.powi(-(e as i32));
-    let kf = water(40).table.get(0).friction as f64 * 2f64.powi(k.level as i32 - 28);
-    let ids = c.segment_ids();
-    let kk = ids.iter().map(|&(i, j, x)| c.slot_k(i, j, x).max(1)).max().unwrap() as f64;
-    let head = (s * (2.0 + kf * s) / g).ceil() + 8.0 * kk + 1.0;
-    let p = Quiesce {
-        head: head as i32,
-        speed: 1u64 << (62 - e),
-        steps: m,
-    };
-    (p, m as u64 * c.tiles.len() as u64 + 2)
-}
-
-fn basins_policy(c: &TileSet) -> (Quiesce, u64) {
-    derived_policy(c, 12, 120)
-}
-
-/// `N(s)` for the deepest opening `h_max` (delta).
-fn speed_bound(k: &LevelConsts, h_max: i64, s: f64) -> u64 {
-    let kf = water(40).table.get(0).friction as f64 * 2f64.powi(k.level as i32 - 28);
-    let kappa = kf / h_max as f64;
-    (3.0 * std::f64::consts::PI * (1.0 + kappa / 2.0) * (1.0 + 2f64.powi(-13)) / (4.0 * kappa * s)).ceil() as u64
-}
-
-#[test]
-fn quiesce_puts_the_basins_to_sleep() {
-    let (mut c, _) = basins(4);
-    let (p, tail) = basins_policy(&c);
-    c.set_quiesce(Some(p));
-    let total = c.total();
-    let mut h_max = deepest(&c);
-    let mut quiesced = 0usize;
-    let mut first = None;
-    while c.awake() > 0 {
-        // The same step with the policy off: the act changes no amount.
-        let mut off = c.clone();
-        off.set_quiesce(None);
-        off.step();
-        step(&mut c);
-        assert_eq!(c.snapshot().0, off.snapshot().0, "amounts differ at step {}", c.steps);
-        assert_eq!(c.ledger, off.ledger);
-        assert_eq!(c.total(), total, "the total changed at step {}", c.steps);
-        if c.quiesced() > 0 {
-            first.get_or_insert(c.steps);
-            quiesced += c.quiesced();
-        }
-        h_max = h_max.max(deepest(&c));
-        let bound = speed_bound(&c.consts, h_max, 2f64.powi(-12)) + tail;
-        assert!(c.steps <= bound, "not asleep by {bound}");
-    }
-    let bound = speed_bound(&c.consts, h_max, 2f64.powi(-12)) + tail;
-    let asleep = c.steps;
-    assert!(at_rest_or_quiet(&c));
-    // An edit wakes the edited tile and its window on the next step.
-    let held: HashSet<u32> = (0..c.tiles.len() as u32).collect();
-    c.add_base(10, 0, 0, 100);
-    step(&mut c);
-    let stepped: HashSet<u32> = c.stepped().iter().copied().collect();
-    let window: HashSet<u32> = [1, 2, 3].into();
-    assert!(stepped.is_superset(&window), "{stepped:?}");
-    assert!(stepped.is_subset(&held));
-    eprintln!(
-        "gate 6 (quiesce) basins, tiles of 4: policy head {} delta, speed 2^-12, {} steps; first quiesce at step {:?}, {quiesced} tile quiesces, all asleep after {asleep} steps (bound {bound}, h_max {h_max}; exact rest without the policy: 195,051); amounts equal to the policy-off step after every step, total unchanged; an edit in tile 2 woke {} tiles ({stepped:?})",
-        p.head,
-        p.steps,
-        first,
-        stepped.len()
-    );
-}
-
-/// Every link has zero velocity and flux.
-fn at_rest_or_quiet(c: &TileSet) -> bool {
-    c.links().iter().all(|l| l.c == 0 && l.flux == 0)
-}
-
-#[test]
-fn quiesce_is_order_and_thread_independent() {
-    // The basins in tiles of 4 and a drop in gate 1's lake in tiles of 7,
-    // stepped in four schedules with the policy on, until asleep, then an
-    // edit and on until asleep again.
-    let lake = |t: usize| {
-        let (mut c, _, _) = rough_lake(0, 40, 30, t);
-        c.add_base(20, 15, 0, amount_for_depth(0.01) as i128);
-        c
-    };
-    // The lake drop: 2^-10 Courant (3 cm/s at one substep) for 60 steps,
-    // so it quiesces within the run; its head follows from its caves'
-    // slots (`derived_policy`).
-    let scenes: Vec<(&str, Make, (Quiesce, u64), u32)> = vec![
-        ("basins", Box::new(|| basins(4).0), basins_policy(&basins(4).0), 12),
-        (
-            "lake drop",
-            Box::new(move || lake(7)),
-            derived_policy(&lake(7), 10, 60),
-            10,
-        ),
-    ];
-    for (name, make, (p, tail), e) in &scenes {
-        let mut runs: Vec<TileSet> = (0..4).map(|_| make()).collect();
-        for c in runs.iter_mut() {
-            c.set_quiesce(Some(*p));
-        }
-        let nt = runs[0].tiles.len();
-        let orders = [(0..nt as u32).rev().collect::<Vec<u32>>(), shuffled(nt, 3)];
-        let mut edited = false;
-        let mut n = 0u64;
-        let cap = steps(400_000);
-        // Steps since the start or the edit, and the deepest opening since.
-        let (mut since, mut h_max) = (0u64, deepest(&runs[0]));
-        loop {
-            for (x, c) in runs.iter_mut().enumerate() {
-                match x {
-                    0 => c.step(),
-                    1 => c.step_with(Schedule::Order(&orders[0])),
-                    2 => c.step_with(Schedule::Order(&orders[1])),
-                    _ => c.step_with(Schedule::Threads(4)),
-                }
-                assert!(c.ledger_holds());
-            }
-            let h = runs[0].state_hash();
-            for (x, c) in runs.iter().enumerate().skip(1) {
-                assert_eq!(c.state_hash(), h, "{name}: schedule {x} differs at step {}", c.steps);
-                assert_eq!(c.stepped(), runs[0].stepped());
-            }
-            n += 1;
-            since += 1;
-            h_max = h_max.max(deepest(&runs[0]));
-            let bound = speed_bound(&runs[0].consts, h_max, 2f64.powi(-(*e as i32))) + tail;
-            assert!(since <= bound, "{name}: not asleep by {bound} steps");
-            if runs[0].awake() == 0 {
-                eprintln!(
-                    "gate 6 (quiesce) {name}: asleep after {since} steps (bound {bound}, head {})",
-                    p.head
-                );
-                if edited {
-                    break;
-                }
-                for c in runs.iter_mut() {
-                    c.add_base(10, 0, 0, 300);
-                }
-                edited = true;
-                since = 0;
-            }
-            // Debug runs check the bits for a tenth of the steps; release
-            // runs go on until asleep again, under the derived bound.
-            if cfg!(debug_assertions) && n >= cap {
-                break;
-            }
-        }
-        eprintln!("gate 6 (quiesce) {name}: 4 schedules bit-identical for {n} steps (edited: {edited})");
     }
 }
