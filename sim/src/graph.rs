@@ -1864,13 +1864,21 @@ impl Graph {
 
     /// Removes a node, its contents moving into `into` (masses and energy
     /// add), its links removed. A node `into` a definition holds is
-    /// restored to it, booking the difference.
+    /// restored to it, booking the difference. Refuses `into` a node whose
+    /// level follows a function: its contents are its function's amount of
+    /// its own liquid, so what arrives would be taken back at the boundary
+    /// by the next step, or, of another liquid or energy, make a mixture
+    /// the function cannot set. A node of any kind may be removed.
     pub fn remove_node(&mut self, n: u32, into: u32) {
         self.idle();
         let (nu, iu) = (n as usize, into as usize);
         assert!(n != into && self.node_alive[iu]);
         self.unmaterialised(nu, "remove_node");
         self.unmaterialised(iu, "remove_node");
+        assert!(
+            !matches!(self.hold[iu].as_deref(), Some(Hold::Level(_))),
+            "a node whose level follows a function takes no other node's contents"
+        );
         let links: Vec<u32> = self.node_links[nu].iter().map(|e| e >> 1).collect();
         for l in links {
             self.remove_link(l);

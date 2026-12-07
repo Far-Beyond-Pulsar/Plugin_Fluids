@@ -12,7 +12,10 @@
 //! - A static world costs no step; a kinematic node follows its level
 //!   function and books the change; columns materialised from a node at
 //!   rest stay at rest bit for bit.
-//! - Refusals: links between nodes whose contents differ, a partial cover.
+//! - Refusals: links between nodes whose contents differ, a partial cover,
+//!   a reservoir in a node's region.
+//! - Removing and merging held and level nodes: contents and ledger exact,
+//!   or refused where the combination has no meaning.
 
 mod common;
 use common::*;
@@ -187,11 +190,11 @@ fn gate3_conservation_through_a_change() {
     let fluid = fluid_of(&sample_table(), "water", 293_150);
     let (w, dye) = (id(&fluid, "water"), id(&fluid, "dye"));
     let (mut tiles, cols, storage) = ground(2, 16, 16, 8, &fluid);
-    // Every column under at least 0.6 m: a film stranded on a dry top by
-    // the pour's waves would drain only at the kernel's slow tail (a
-    // velocity remainder of 14 Q30 a step on a 2-unit film, about 7.7e7
-    // steps a unit), which is the momentum round's to settle, not this
-    // gate's to wait for.
+    // Every column under at least 0.6 m: at 0.9 m the pour's waves strand
+    // a 2-unit film on a high column whose links owe it in remainders and
+    // never rest (KERNEL.md section 5, "A film the remainders owe";
+    // tests/thin_film_drain.rs), which is the momentum round's to settle,
+    // not this gate's to wait for.
     let v = volume_at(&storage, 2.2, 5) as u128;
     let mut g = graph_of(
         &fluid,
@@ -473,4 +476,204 @@ fn gate7_refuses_a_partial_cover() {
     let v = volume_at(&storage, 0.5, 0);
     let mut g = graph_of(&fluid, storage, Contents::Fill(v));
     materialise(&mut g, 0, &mut tiles, &cols[1..]);
+}
+
+// ---- Refusals and edits of held and level nodes (step 3b review) ----
+
+/// A world whose column (2, 3) is a reservoir; otherwise [`ground`]'s.
+fn ground_with_reservoir(level: u32, fluid: &Fluid) -> (TileSet, Vec<Seg>, Storage) {
+    let (_, cols, storage) = ground(level, 8, 8, 4, fluid);
+    let (plain, _, _) = ground(level, 8, 8, 4, fluid);
+    let columns = cols
+        .iter()
+        .map(|&(i, j, k)| {
+            let mut s = SegmentSpec::open(plain.floor(i, j, k), 0);
+            s.fixed = (i, j) == (2, 3);
+            vec![s]
+        })
+        .collect();
+    let tiles = TileSet::with_tile(
+        &GridSpec { nx: 8, ny: 8, columns },
+        LevelConsts::new(level, 1),
+        fluid,
+        4,
+    );
+    assert!(tiles.is_reservoir(2, 3, 0) && !tiles.is_reservoir(3, 3, 0));
+    (tiles, cols, storage)
+}
+
+#[test]
+#[should_panic(expected = "column (2, 3, 0) is a reservoir")]
+fn gate7_refuses_to_materialise_into_a_reservoir() {
+    let fluid = fluid_of(&sample_table(), "water", 293_150);
+    let (mut tiles, cols, storage) = ground_with_reservoir(2, &fluid);
+    let v = volume_at(&storage, 0.5, 0);
+    let mut g = graph_of(&fluid, storage, Contents::Fill(v));
+    materialise(&mut g, 0, &mut tiles, &cols);
+}
+
+#[test]
+#[should_panic(expected = "column (2, 3, 0) is a reservoir")]
+fn gate7_refuses_to_fold_back_from_a_reservoir() {
+    let fluid = fluid_of(&sample_table(), "water", 293_150);
+    let (mut tiles, cols, storage) = ground(2, 8, 8, 4, &fluid);
+    let v = volume_at(&storage, 0.5, 0);
+    let mut g = graph_of(&fluid, storage, Contents::Fill(v));
+    materialise(&mut g, 0, &mut tiles, &cols);
+    // The same region with a reservoir in it: the fold is refused before
+    // anything is read or moved.
+    let (mut other, _, _) = ground_with_reservoir(2, &fluid);
+    fold_back(&mut g, 0, &mut other, &cols);
+}
+
+/// Three tanks with no links: 0 and 1 of the given contents and kinds,
+/// 2 dynamic water. Every node a prism of 2^16 units a delta.
+fn tanks(a: (Contents, Option<Kinematic>), b: (Contents, Option<Kinematic>)) -> Graph {
+    let fluid = fluid_of(&sample_table(), "water", 293_150);
+    let tank = Storage::prism(0, 1 << 16);
+    let node = |(c, k): (Contents, Option<Kinematic>)| {
+        let mut n = NodeSpec::with_contents(tank.clone(), c);
+        n.kinematic = k;
+        n
+    };
+    Graph::new(
+        GraphSpec::default(),
+        &fluid,
+        vec![node(a), node(b), node((Contents::Fill(2 << 16), None))],
+        &[],
+    )
+}
+
+fn level_at(units: i64) -> Option<Kinematic> {
+    Some(Kinematic::Level(LevelFn(Arc::new(move |_| units << 16))))
+}
+
+/// Dye at 30 C: another substance at another energy a unit.
+fn dye_cell(units: u128) -> Cell {
+    let fluid = fluid_of(&sample_table(), "water", 293_150);
+    let dye = id(&fluid, "dye");
+    at_temperature(&fluid, &[(dye, (units << 16) * mpu(&fluid, "dye"))], 303_150, 7)
+}
+
+/// What the ledger has booked: (volume, mass, energy).
+fn booked(g: &Graph) -> (i128, i128, i128) {
+    (g.ledger.boundary, g.ledger.mass_boundary, g.ledger.energy_boundary)
+}
+
+#[test]
+fn gate7_remove_a_held_node() {
+    // A held node removed into a dynamic one: its contents move, nothing is
+    // booked, and the node it went into is not held.
+    let mut g = tanks(
+        (Contents::Fill(5 << 16), None),
+        (Contents::Fill(3 << 16), Some(Kinematic::Held)),
+    );
+    g.put_contents(1, &dye_cell(1));
+    let (c0, c1, b0) = (g.contents(0).clone(), g.contents(1).clone(), booked(&g));
+    g.remove_node(1, 0);
+    assert_eq!(*g.contents(0), fluids_sim::handover::add_contents(&c0, &c1));
+    assert_eq!(booked(&g), b0, "a move between nodes books nothing");
+    assert!(g.ledger_holds());
+    // The held node's contents were its definition plus the dye; the node
+    // 0 now holds both and is dynamic: a hand-out takes it.
+    let out = g.hand_out(0);
+    assert_eq!(out, fluids_sim::handover::add_contents(&c0, &c1));
+}
+
+#[test]
+fn gate7_remove_into_a_held_node() {
+    // A dynamic node removed into a held one: the held node is restored to
+    // its definition and the removed contents leave at the boundary.
+    let mut g = tanks(
+        (Contents::Fill(5 << 16), Some(Kinematic::Held)),
+        (Contents::Fill(1 << 16), None),
+    );
+    g.put_contents(1, &dye_cell(2));
+    let (def, c1, b0) = (g.contents(0).clone(), g.contents(1).clone(), booked(&g));
+    let (v1, t1) = g.cell_totals(&c1);
+    g.remove_node(1, 0);
+    assert_eq!(*g.contents(0), def, "the held node keeps its definition");
+    assert_eq!(
+        booked(&g),
+        (b0.0 - v1, b0.1 - t1.mass, b0.2 - t1.energy),
+        "the removed contents are booked out"
+    );
+    assert!(g.ledger_holds());
+}
+
+#[test]
+fn gate7_remove_a_level_node() {
+    // A level node removed into a dynamic one: its contents move and it no
+    // longer sets anything; the steps after it change no node.
+    let mut g = tanks((Contents::Fill(5 << 16), None), (Contents::Fill(0), level_at(3)));
+    g.step();
+    assert_eq!(g.amount(1), 3 << 16, "the level node follows its function");
+    let (c0, c1, b0) = (g.contents(0).clone(), g.contents(1).clone(), booked(&g));
+    g.remove_node(1, 0);
+    let sum = fluids_sim::handover::add_contents(&c0, &c1);
+    assert_eq!(*g.contents(0), sum);
+    assert_eq!(booked(&g), b0);
+    for _ in 0..10 {
+        g.step();
+    }
+    assert_eq!(*g.contents(0), sum, "no function sets the node it went into");
+    assert_eq!(booked(&g), b0);
+    assert!(g.ledger_holds());
+}
+
+#[test]
+#[should_panic(expected = "takes no other node's contents")]
+fn gate7_refuses_to_remove_into_a_level_node() {
+    let mut g = tanks((Contents::Fill(0), level_at(3)), (Contents::Fill(1 << 16), None));
+    g.step();
+    g.remove_node(1, 0);
+}
+
+#[test]
+fn gate7_merge_held_nodes() {
+    // A held node off its definition (dye put in, which no link has
+    // restored) merged with a dynamic one: the merged node is held at the
+    // definition plus the dynamic node's contents, and the dye leaves at
+    // the boundary.
+    let mut g = tanks(
+        (Contents::Fill(5 << 16), Some(Kinematic::Held)),
+        (Contents::Fill(1 << 16), None),
+    );
+    let def = g.contents(0).clone();
+    let b0 = booked(&g);
+    g.put_contents(0, &dye_cell(1));
+    assert_ne!(booked(&g), b0);
+    let c1 = g.contents(1).clone();
+    g.merge(0, 1);
+    let sum = fluids_sim::handover::add_contents(&def, &c1);
+    assert_eq!(*g.contents(0), sum, "held at its definition plus the other's contents");
+    assert_eq!(g.storage[0], Storage::prism(0, 2 << 16));
+    assert_eq!(booked(&g), b0, "the dye put in is booked back out");
+    assert!(g.ledger_holds());
+
+    // Two held nodes: the merged node is held at the sum of the
+    // definitions, which is what they hold, so nothing is booked.
+    let mut g = tanks(
+        (Contents::Fill(5 << 16), Some(Kinematic::Held)),
+        (Contents::Fill(3 << 16), Some(Kinematic::Held)),
+    );
+    let (c0, c1, b0) = (g.contents(0).clone(), g.contents(1).clone(), booked(&g));
+    g.merge(0, 1);
+    assert_eq!(*g.contents(0), fluids_sim::handover::add_contents(&c0, &c1));
+    assert_eq!(booked(&g), b0);
+    assert!(g.ledger_holds());
+}
+
+#[test]
+#[should_panic(expected = "a node whose level follows a function is not merged")]
+fn gate7_refuses_to_merge_into_a_level_node() {
+    let mut g = tanks((Contents::Fill(0), level_at(3)), (Contents::Fill(1 << 16), None));
+    g.merge(0, 1);
+}
+
+#[test]
+#[should_panic(expected = "a node whose level follows a function is not merged")]
+fn gate7_refuses_to_merge_a_level_node() {
+    let mut g = tanks((Contents::Fill(1 << 16), None), (Contents::Fill(0), level_at(3)));
+    g.merge(0, 1);
 }

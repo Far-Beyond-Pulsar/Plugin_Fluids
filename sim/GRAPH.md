@@ -401,7 +401,8 @@ node a due link touches, once a step); with nothing due it stays put
 Every edit keeps the ledger and wakes what it can move: `add_node` (its
 contents booked), `add_link` (a breach), `remove_link` (its remainder is a
 debt under a unit), `set_opening` (a valve), `remove_node(n, into)` (its
-contents and sources go to `into`), `split` (a causeway: the parts'
+contents and sources go to `into`; a held `into` is restored to its
+definition and the difference booked), `split` (a causeway: the parts'
 relations must sum to the node's; both keep the old level within a unit,
 and the contents are shared by `split_contents` with the parts' volumes
 as weights), `merge` (relations and contents add; a held node makes the
@@ -409,7 +410,11 @@ merged node held at the sum), `put`, `take` and `transfer` (amounts of the
 node's own fluid), `put_contents` (any contents: a second substance,
 heat), and the hand-overs `hand_out` and `hand_in` (section 11). Edits on
 a materialised node panic. A node a definition sets is not split; a node
-whose level follows a function is not merged. No edit may run while a
+whose level follows a function is not merged and takes no other node's
+contents in `remove_node`: its contents are its function's amount of its
+own liquid, so what arrived would be taken back at the boundary by the
+next step, or, of another liquid or energy, make a mixture the function
+cannot set. Any node may itself be removed. No edit may run while a
 sliced step is in progress.
 
 ## 10. Drainage builder
@@ -495,7 +500,10 @@ node) is step 3c.
 **The cover.** The columns are open segments of the tile set, each listed
 once, and the relation of their floors at the level's cell area
 (`Storage::from_cells`, `4^L` units a delta) must equal the node's
-relation. Anything else panics ("a partial cover is refused"). So the
+relation. Anything else panics ("a partial cover is refused"). A
+reservoir column (a segment whose amount the step restores) panics too
+("is a reservoir"): what a hand-over put in or took out would be undone by
+the next step, and that pairing is not verified. So the
 node's region and its columns hold the same volume below every level, and
 a column's share of the node's volume is its volume below the node's
 level.
@@ -652,7 +660,17 @@ build, this machine.
      for 2,000 steps; a link between water and dye, between water at 20 C
      and 30 C, and a step that would move a mixture panic ("a graph link
      carries amounts only"); a partial cover panics ("a partial cover is
-     refused").
+     refused"), and so does a reservoir in the region, in materialise and
+     in fold back ("is a reservoir").
+   - Edits of held and level nodes: removing a held node or a level node
+     into a dynamic one moves the contents exactly and books nothing;
+     removing a node into a held one restores the held node to its
+     definition and books the removed contents out (volume, mass and
+     energy exact); merging a held node that is off its definition with a
+     dynamic one holds the sum of the definition and the other's contents
+     and books the difference back; two held nodes merge to the sum with
+     nothing booked. Removing into a level node and merging a level node
+     either way panic.
 8. **Order and threads** (`graph_gate8_order`): a 3000-node, 8387-link
    graph far from rest, 3000 base steps (3.1 million link steps a run)
    under sequential, two shuffled orders, 2, 3 and 4 threads, and slices of

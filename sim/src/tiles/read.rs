@@ -229,6 +229,13 @@ impl TileSet {
         self.seg(i, j, k).2.floor
     }
 
+    /// Whether segment `k` of column `(i, j)` is a reservoir: its amount is
+    /// prescribed and restored after every step.
+    pub fn is_reservoir(&self, i: usize, j: usize, k: usize) -> bool {
+        let (ti, r) = self.seg_ref(i, j, k);
+        self.tiles[ti].fixed.iter().any(|&(s, _)| s == r)
+    }
+
     /// Whether every link touching a listed segment is at rest: no
     /// velocity, no last flux, and no remainder of volume, of any lane or
     /// of energy. A hand-over that folds the segments back needs it, so no

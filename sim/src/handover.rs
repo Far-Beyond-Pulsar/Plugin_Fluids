@@ -186,6 +186,10 @@ fn region_weights(storage: &Storage, tiles: &TileSet, columns: &[(usize, usize, 
             i64::from(OPEN),
             "column ({i}, {j}, {k}) of a node's region must be an open segment"
         );
+        assert!(
+            !tiles.is_reservoir(i, j, k),
+            "column ({i}, {j}, {k}) is a reservoir: its amount is prescribed and restored every step,              so a hand-over into it or out of it is refused (not verified)"
+        );
         floors.push(tiles.floor(i, j, k));
     }
     let cover = Storage::from_cells(floors.iter().map(|&f| (f, area)));
