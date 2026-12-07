@@ -139,7 +139,9 @@ Energy in the step is counted in **energy level units** (ELU) of `2^(16 +
 | `eps`, energy per level unit of liquid, in `2^16` quanta a base unit | `u64` | `2^43 x 2^23 / 10^6 / 2^16` = 2^30.07 | 7 |
 | `eps V + rho` | ELU, `u64`, `u64` | `eps V` under 2^60.1 for `V` under 2^30 level units; refused past 2^62 | 7 |
 | `erem`: energy under one ELU and the energy of the base remainders | `u128` quanta | under 2^82 at level 17 | 7 |
-| Energy flux with the volume `eps F` | `i128` net | 2^30.1 x 2^30 a link | 7 |
+| Energy flux with the volume `eps F` | `u64` a link | at most the source's `eps V`, under 2^62 (below) | 7 |
+| A segment's net of `eps F`, `enet` | `i128` | its links' terms, up to 2^62 each: can pass 2^63 (below) | |
+| The new energy `E'` and its split `E' / V'` | `i128` sum, `u64` division | `E'` checked in `[0, 2^62]` before the division | 7 |
 | A lane's amount | `i32` level units | the kernel's (`apply` refuses past `i32`) | |
 | A lane's base remainder (level > 0) | `u64` | under `4^L` base units | |
 | A lane's mass under a base unit `frac` | `u32` | `< mass_per_unit < 2^32` | 1 |
@@ -151,6 +153,33 @@ Energy in the step is counted in **energy level units** (ELU) of `2^(16 +
 | Rate progress `mass x k_q + rem` | `u128` | under 2^127 at level 17 with 4096 substeps | 7 |
 | Reaction energy `extent x release` | `i128` | `<= mass x |h|` under 2^124 | 7 |
 | Mass and energy ledgers | `i128` | ocean mass 2^99, sensible energy 2^119, content under 2^127 | 7 |
+
+**The energy in the step, proved.** Every segment in a component window
+has `eps V + rho <= 2^62` ELU: Heat and Mixed segments get `eps` and `rho`
+only from `energy::split` and `components::energy`, which refuse anything
+past it, and a Uniform tile, which keeps one `eps` while edits change its
+amounts, is checked as each segment enters the window (`tiles::comp`).
+Then:
+
+- **`eps F` is a 64-bit product.** A link's volume flux is the sum of its
+  liquid lanes' fluxes, each limited against that lane's amount in the
+  source (`kernel::limit`), and the liquid lanes sum to the source's
+  volume, so `|F| <= V_src` and `eps_src |F| <= eps_src V_src <= 2^62`.
+  This needs no bound on `eps` itself: `eps` is energy per unit of liquid,
+  and a segment holding little liquid and a hot carried gas may have a
+  large one (`eps <= 2^62 / V`). The bound `eps < 2^30.1` above holds only
+  for liquids under 2^23 mK and is not used.
+- **`enet` can pass 64 bits.** What leaves a segment with its volume is
+  at most `eps V <= 2^62`, but what enters comes from up to four grid
+  neighbours and any general links, each bringing up to its own `eps V`,
+  2^62. Four sources reach 2^64. So the terms are 64-bit products summed
+  in 128 bits (two instructions an add).
+- **The split is a 64-bit division.** `E' = eps V + rho + enet + gnet` is
+  checked against `[0, 2^62]` before it is split, so `E' / V'` and its
+  remainder are `u64` operations. The crate's reciprocal
+  (`fixed::Recip`) is not used: its mantissa has 31 bits, and the
+  quotient here has up to 62, so it would need a correction loop to be
+  exact; the hardware division is exact in one instruction.
 
 Gate 7 (`tests/subst_widths.rs`) computes every bound from the
 constants, and steps 11 km of a liquid with a unit heat just under 2^43 at

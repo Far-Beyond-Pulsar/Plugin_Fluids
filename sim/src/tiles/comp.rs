@@ -33,6 +33,13 @@ fn seg_in(win: &mut Window, src: &Tile, t: usize, map: &[usize], ls: usize, s: u
     match st.class {
         Class::Empty => {}
         Class::Uniform { eps, .. } => {
+            // Heat and Mixed segments were split under 2^62 ELU; a Uniform
+            // tile keeps one eps while edits change its amounts, so its
+            // segments are checked as they enter (SUBSTANCES.md section 3).
+            assert!(
+                u128::from(eps) * win.v[s] as u128 <= energy::MAX_ELU,
+                "a segment's energy passed 2^62 ELU"
+            );
             win.la[map[0] * ns_w + s] = win.v[s];
             win.eps[s] = eps;
         }
@@ -328,10 +335,11 @@ pub(super) fn step_comp(
             win.ln[p * ns_w + rb] += i64::from(win.lf[li]);
         }
         win.ff[l] = f;
-        // Energy with the volume, at the source's eps.
+        // Energy with the volume, at the source's eps: a 64-bit product,
+        // as `|f|` is at most the source's volume and `eps V <= 2^62`.
         if f != 0 {
             let ((src, dst), (rs, rd)) = if f > 0 { ((a, b), (ra, rb)) } else { ((b, a), (rb, ra)) };
-            let e = i128::from(win.eps[src]) * i128::from(f.unsigned_abs());
+            let e = i128::from(win.eps[src] * u64::from(f.unsigned_abs()));
             win.enet[rs] -= e;
             win.enet[rd] += e;
             win.emix[rd] |= win.eps[src] != win.eps[dst];
