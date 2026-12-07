@@ -158,39 +158,49 @@ pub(super) fn to_mixed(tile: &mut Tile, t: usize, level: u32) {
     let (s, eps_u) = match st.class {
         Class::Mixed => return,
         Class::Empty => {
-            st.comp = Comp {
-                eps: vec![0; ns_t],
-                rho: vec![0; ns_t],
-                erem: vec![0; ns_t],
-                er: vec![0; nl_t],
-                ..Default::default()
-            };
+            let c = &mut st.comp;
+            c.clear();
+            c.eps.resize(ns_t, 0);
+            c.rho.resize(ns_t, 0);
+            c.erem.resize(ns_t, 0);
+            c.er.resize(nl_t, 0);
             st.class = Class::Mixed;
             return;
         }
         Class::Uniform { s, eps } => (s, Some(eps)),
         Class::Heat { s } => (s, None),
     };
+    // Arrays are refilled in place, keeping their capacity.
     let c = &mut st.comp;
-    c.pal = vec![s];
-    c.a = st.v.iter().chain(&st.gv).copied().collect();
-    c.frac = vec![0; ns_t];
-    c.lr = st.rx.iter().chain(&st.ry).chain(&st.gr).copied().collect();
+    c.pal.clear();
+    c.pal.push(s);
+    c.a.clear();
+    c.a.extend(st.v.iter().chain(&st.gv));
+    c.frac.clear();
+    c.frac.resize(ns_t, 0);
+    c.lr.clear();
+    c.lr.extend(st.rx.iter().chain(&st.ry).chain(&st.gr));
     st.rx.fill(0);
     st.ry.fill(0);
     st.gr.fill(0);
+    c.rem.clear();
     if level > 0 {
-        c.rem = tile.rem.iter().chain(&tile.grem).copied().collect();
+        c.rem.extend(tile.rem.iter().chain(&tile.grem));
         tile.rem.fill(0);
         tile.grem.fill(0);
     }
     if let Some(eps) = eps_u {
-        c.eps = vec![eps; ns_t];
-        c.rho = vec![0; ns_t];
-        c.erem = (0..ns_t)
-            .map(|ls| (u128::from(eps) * u128::from(c.rem.get(ls).copied().unwrap_or(0))) << energy::EPS_SHIFT)
-            .collect();
-        c.er = vec![0; nl_t];
+        c.eps.clear();
+        c.eps.resize(ns_t, eps);
+        c.rho.clear();
+        c.rho.resize(ns_t, 0);
+        c.erem.clear();
+        c.erem.extend(
+            (0..ns_t)
+                .map(|ls| (u128::from(eps) * u128::from(c.rem.get(ls).copied().unwrap_or(0))) << energy::EPS_SHIFT),
+        );
+        c.er.clear();
+        c.er.resize(nl_t, 0);
     }
     debug_assert_eq!(c.a.len(), t2 + tile.gseg.len());
     st.class = Class::Mixed;
@@ -205,31 +215,32 @@ pub(super) fn settle_tile(tile: &mut Tile, t: usize, level: u32, table: &Compile
 
 /// Segment `ls` of a tile in the Mixed form as [`Lanes`].
 pub(super) fn lanes_of(tile: &Tile, t: usize, ls: usize, level: u32) -> Lanes {
+    let mut l = Lanes::default();
+    lanes_into(tile, t, ls, level, &mut l);
+    l
+}
+
+/// [`lanes_of`] into `l`, reusing its storage.
+pub(super) fn lanes_into(tile: &Tile, t: usize, ls: usize, level: u32, l: &mut Lanes) {
     let (ns_t, _) = counts(tile, t);
     let t2 = t * t;
     let st = &tile.state;
     let c = &st.comp;
     let v = if ls < t2 { st.v[ls] } else { st.gv[ls - t2] };
-    Lanes {
-        lanes: (0..c.pal.len())
-            .map(|p| Lane {
-                id: c.pal[p],
-                units: levels::join(
-                    c.a[p * ns_t + ls],
-                    if level > 0 { c.rem[p * ns_t + ls] } else { 0 },
-                    level,
-                ) as u128,
-                frac: u64::from(c.frac[p * ns_t + ls]),
-            })
-            .collect(),
-        energy: energy::join(c.eps[ls], v, c.rho[ls], c.erem[ls], level),
-        rems: c
-            .prem
-            .iter()
-            .filter(|x| x.0 as usize == ls)
-            .map(|x| (x.1, x.2))
-            .collect(),
-    }
+    l.lanes.clear();
+    l.lanes.extend((0..c.pal.len()).map(|p| Lane {
+        id: c.pal[p],
+        units: levels::join(
+            c.a[p * ns_t + ls],
+            if level > 0 { c.rem[p * ns_t + ls] } else { 0 },
+            level,
+        ) as u128,
+        frac: u64::from(c.frac[p * ns_t + ls]),
+    }));
+    l.energy = energy::join(c.eps[ls], v, c.rho[ls], c.erem[ls], level);
+    l.rems.clear();
+    l.rems
+        .extend(c.prem.iter().filter(|x| x.0 as usize == ls).map(|x| (x.1, x.2)));
 }
 
 /// Writes [`Lanes`] back to segment `ls` of a tile in the Mixed form,
@@ -330,6 +341,10 @@ impl TileSet {
         }
         let (t, level) = (self.tile, self.consts.level);
         let d = crate::units::rate_den(&self.consts);
+        // A segment's lanes and their copy before the step, in the first
+        // window's reused storage.
+        let win = &mut self.scratch[0];
+        let (l, before) = (&mut win.lanes, &mut win.before);
         for &ti in list {
             let tile = &mut self.tiles[ti as usize];
             let (ns_t, _) = counts(tile, t);
@@ -373,18 +388,21 @@ impl TileSet {
             }
             to_mixed(tile, t, level);
             for ls in 0..ns_t {
-                let mut l = lanes_of(tile, t, ls, level);
+                lanes_into(tile, t, ls, level, l);
                 if l.is_empty() {
                     continue;
                 }
-                let before = l.clone();
-                let v0 = liquid_units(&l, &table);
-                let fx = process::react(&mut l, &table, d);
+                // Field by field: a derived clone_from would reallocate.
+                before.lanes.clone_from(&l.lanes);
+                before.energy = l.energy;
+                before.rems.clone_from(&l.rems);
+                let v0 = liquid_units(l, &table);
+                let fx = process::react(l, &table, d);
                 if l != before {
-                    self.ledger.converted += liquid_units(&l, &table) - v0;
+                    self.ledger.converted += liquid_units(l, &table) - v0;
                     self.ledger.mass_boundary += fx.booked.mass;
                     self.ledger.energy_boundary += fx.booked.energy;
-                    put_lanes(tile, t, ls, level, &l, &table);
+                    put_lanes(tile, t, ls, level, l, &table);
                 }
             }
             settle_tile(tile, t, level, &table);

@@ -3,25 +3,86 @@
 
 use super::*;
 
-/// Window lane of each of a tile's substances (its palette for Mixed, its
-/// liquid for Uniform and Heat).
-pub(super) fn lane_map(pal: &[SubstanceId], st: &TileState) -> Vec<usize> {
+/// Writes the window lane of each of a tile's substances (its palette for
+/// Mixed, its liquid for Uniform and Heat) at the end of `map`, and
+/// returns where they start and how many.
+fn lane_map(pal: &[SubstanceId], st: &TileState, map: &mut Vec<usize>) -> (usize, usize) {
     let ids: &[SubstanceId] = match &st.class {
         Class::Uniform { s, .. } | Class::Heat { s } => std::slice::from_ref(s),
         Class::Mixed => &st.comp.pal,
         Class::Empty => &[],
     };
-    ids.iter().map(|id| pal.binary_search(id).unwrap()).collect()
+    let start = map.len();
+    map.extend(ids.iter().map(|id| pal.binary_search(id).unwrap()));
+    (start, ids.len())
 }
 
-/// A link the limit visits: its index, its endpoints, and its endpoints
-/// restricted to the tile (else the sink).
-pub(super) type Touching = (usize, (usize, usize), (usize, usize));
+/// The neighbour slot of tile `tix` in `tile.nb`.
+#[inline(always)]
+fn nb_slot(tile: &Tile, tix: u32) -> usize {
+    tile.nb.iter().position(|&x| x == tix).unwrap()
+}
+
+/// Copies one segment's components from its source tile (local index
+/// `ls`) into window segment `s`; `map` is the source's lanes in the
+/// window.
+#[inline(always)]
+fn seg_in(win: &mut Window, src: &Tile, t: usize, map: &[usize], ls: usize, s: usize) {
+    let (ns_w, pl) = (win.v.len(), win.pal.len());
+    let st = &src.state;
+    match st.class {
+        Class::Empty => {}
+        Class::Uniform { eps, .. } => {
+            win.la[map[0] * ns_w + s] = win.v[s];
+            win.eps[s] = eps;
+        }
+        Class::Heat { .. } => {
+            win.la[map[0] * ns_w + s] = win.v[s];
+            win.eps[s] = st.comp.eps[ls];
+            win.rho[s] = st.comp.rho[ls];
+        }
+        Class::Mixed => {
+            let ns_t = counts(src, t).0;
+            for (p, &wl) in map.iter().enumerate() {
+                win.la[wl * ns_w + s] = st.comp.a[p * ns_t + ls];
+            }
+            win.eps[s] = st.comp.eps[ls];
+            win.rho[s] = st.comp.rho[ls];
+        }
+    }
+    win.la[pl * ns_w + s] = win.rho[s].min(i32::MAX as u64) as i32;
+}
+
+/// Copies one link's lane remainders from its source tile (local index
+/// `ll`) into window link `l`.
+#[inline(always)]
+fn link_in(win: &mut Window, src: &Tile, t: usize, map: &[usize], ll: usize, l: usize) {
+    let (nl_w, pl) = (win.c.len(), win.pal.len());
+    let st = &src.state;
+    match st.class {
+        Class::Empty => {}
+        Class::Uniform { .. } => win.lr[map[0] * nl_w + l] = win.r[l],
+        Class::Heat { .. } => {
+            win.lr[map[0] * nl_w + l] = win.r[l];
+            win.lr[pl * nl_w + l] = st.comp.er[ll];
+        }
+        Class::Mixed => {
+            let nl_t = counts(src, t).1;
+            for (p, &wl) in map.iter().enumerate() {
+                win.lr[wl * nl_w + l] = st.comp.lr[p * nl_t + ll];
+            }
+            win.lr[pl * nl_w + l] = st.comp.er[ll];
+        }
+    }
+}
 
 /// The step of a window with components (SUBSTANCES.md section 5): the
 /// kernel's phases with every amount a sum of lanes, through
-/// [`components`]. Written in the Mixed form with the window's lanes,
-/// then settled to the tile's class.
+/// [`components`]. Grid links are found by position, as in the dense
+/// step, with the lanes in the inner loop; patches and general links go
+/// through their index tables. Written in the Mixed form with the
+/// window's lanes, then settled to the tile's class. Every array it uses
+/// is the window's or the tile's own, reused from step to step.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn step_comp(
     tiles: &[Tile],
@@ -67,14 +128,16 @@ pub(super) fn step_comp(
     win.liq.clear();
     win.liq
         .extend(win.pal.iter().map(|&id| table.get(id).phase == Phase::Liquid));
+    win.lfric.clear();
+    win.lfric.extend(win.pal.iter().map(|&id| table.get(id).friction));
     for (a, len) in [(&mut win.la, np * ns_w), (&mut win.lr, np * nl_w)] {
         a.clear();
         a.resize(len, 0);
     }
-    for (a, len) in [(&mut win.lf, np * nl_w), (&mut win.lfr, np * nl_w)] {
-        a.clear();
-        a.resize(len, 0);
-    }
+    // Raw and limited fluxes are written on every link phase C runs on
+    // before any phase reads them.
+    win.lf.resize(np * nl_w, 0);
+    win.lfr.resize(np * nl_w, 0);
     for a in [&mut win.lo, &mut win.ln] {
         a.clear();
         a.resize(np * ns_w, 0);
@@ -91,96 +154,75 @@ pub(super) fn step_comp(
     win.emix.resize(ns_w, false);
     win.tq.clear();
     win.tq.resize(nl_w, 0);
-    win.sh.clear();
+    // A share is read only on links phase C ran on.
     win.sh.resize(nl_w, Share::Dry);
-    win.phi.clear();
-    win.phi.resize(nl_w, 0);
-    win.ab.clear();
+    // The general part of the hand-on entries; the grid's are by position.
+    win.ab.truncate(2 * n);
     win.ab.resize(nl_w, (0, 0));
-    win.nbk.clear();
+    win.nbk.truncate(2 * n);
     win.nbk.resize(nl_w, [NONE; 2]);
-    win.done.clear();
+    win.done.truncate(2 * n);
     win.done.resize(nl_w, false);
 
     // Gather the lanes. A Uniform or Heat tile's liquid is the kernel's
     // amount and link remainder, already in the window.
-    let maps: Vec<Vec<usize>> = tile
-        .nb
-        .iter()
-        .map(|&nb| {
+    win.map.clear();
+    for i in 0..9 {
+        let nb = tile.nb[i];
+        win.map_at[i] = if nb == NONE {
+            (0, 0)
+        } else {
+            lane_map(&win.pal, &tiles[nb as usize].state, &mut win.map)
+        };
+    }
+    let map = std::mem::take(&mut win.map);
+    let map_at = win.map_at;
+    let lanes_of = |slot: usize| {
+        let (s0, len) = map_at[slot];
+        s0..s0 + len
+    };
+    // Dense positions by runs: the left halo, the tile's own columns and
+    // the right halo of each window row, each from one source tile.
+    for wy in 0..w {
+        let gy = wy as isize - h as isize;
+        let (dy, ly) = if gy < 0 {
+            (0, (gy + t as isize) as usize)
+        } else if gy >= t as isize {
+            (2, (gy - t as isize) as usize)
+        } else {
+            (1, gy as usize)
+        };
+        for (dx, wx0, lx0, len) in [(0, 0, t - h, h), (1, h, 0, t), (2, h + t, 0, h)] {
+            let slot = dx + 3 * dy;
+            let nb = tile.nb[slot];
             if nb == NONE {
-                vec![]
-            } else {
-                lane_map(&win.pal, &tiles[nb as usize].state)
+                continue;
             }
-        })
-        .collect();
-    let seg_in = |win: &mut Window, src: &Tile, map: &[usize], ls: usize, s: usize| {
-        let st = &src.state;
-        let (ns_t, _) = counts(src, t);
-        match st.class {
-            Class::Empty => {}
-            Class::Uniform { eps, .. } => {
-                win.la[map[0] * ns_w + s] = win.v[s];
-                win.eps[s] = eps;
-            }
-            Class::Heat { .. } => {
-                win.la[map[0] * ns_w + s] = win.v[s];
-                win.eps[s] = st.comp.eps[ls];
-                win.rho[s] = st.comp.rho[ls];
-            }
-            Class::Mixed => {
-                for (p, &wl) in map.iter().enumerate() {
-                    win.la[wl * ns_w + s] = st.comp.a[p * ns_t + ls];
+            let src = &tiles[nb as usize];
+            let m = &map[lanes_of(slot)];
+            for i in 0..len {
+                let (q, lq) = (wy * w + wx0 + i, ly * t + lx0 + i);
+                if src.floor[lq] == WALL {
+                    continue;
                 }
-                win.eps[s] = st.comp.eps[ls];
-                win.rho[s] = st.comp.rho[ls];
+                seg_in(win, src, t, m, lq, q);
+                link_in(win, src, t, m, lq, q);
+                link_in(win, src, t, m, t * t + lq, n + q);
             }
         }
-        win.la[pl * ns_w + s] = win.rho[s].min(i32::MAX as u64) as i32;
-    };
-    let link_in = |win: &mut Window, src: &Tile, map: &[usize], ll: usize, l: usize| {
-        let st = &src.state;
-        let (_, nl_t) = counts(src, t);
-        match st.class {
-            Class::Empty => {}
-            Class::Uniform { .. } => win.lr[map[0] * nl_w + l] = win.r[l],
-            Class::Heat { .. } => {
-                win.lr[map[0] * nl_w + l] = win.r[l];
-                win.lr[pl * nl_w + l] = st.comp.er[ll];
-            }
-            Class::Mixed => {
-                for (p, &wl) in map.iter().enumerate() {
-                    win.lr[wl * nl_w + l] = st.comp.lr[p * nl_t + ll];
-                }
-                win.lr[pl * nl_w + l] = st.comp.er[ll];
-            }
-        }
-    };
-    let nb_slot = |tix: u32| tile.nb.iter().position(|&x| x == tix).unwrap();
-    let mut dense_src = vec![];
-    sources(tile, t, w, |q, nb, lq| dense_src.push((q, nb, lq)));
-    for &(q, nb, lq) in &dense_src {
-        if nb == NONE {
-            continue;
-        }
-        let src = &tiles[nb as usize];
-        if src.floor[lq] == WALL {
-            continue;
-        }
-        let map = &maps[nb_slot(nb)];
-        seg_in(win, src, map, lq, q);
-        link_in(win, src, map, lq, q);
-        link_in(win, src, map, t * t + lq, n + q);
     }
     for (i, &(st, si)) in g.seg_src.iter().enumerate() {
         let src = &tiles[st as usize];
-        seg_in(win, src, &maps[nb_slot(st)], t * t + si as usize, n + i);
+        let m = &map[lanes_of(nb_slot(tile, st))];
+        seg_in(win, src, t, m, t * t + si as usize, n + i);
     }
     for (i, &(st, si)) in g.link_src.iter().enumerate() {
         let src = &tiles[st as usize];
-        link_in(win, src, &maps[nb_slot(st)], 2 * t * t + si as usize, 2 * n + i);
+        let m = &map[lanes_of(nb_slot(tile, st))];
+        link_in(win, src, t, m, 2 * t * t + si as usize, 2 * n + i);
     }
+    let old_map = lanes_of(4);
+    win.map = map;
 
     // Friction of each segment's contents: the volume-weighted mean of its
     // liquids' factors (SUBSTANCES.md 5.4).
@@ -194,7 +236,7 @@ pub(super) fn step_comp(
         for p in 0..pl {
             let a = win.la[p * ns_w + s];
             if win.liq[p] && a != 0 {
-                let r = table.get(win.pal[p]).friction;
+                let r = win.lfric[p];
                 only = if a == v { Some(r) } else { None };
                 sum += a as u128 * u128::from(r);
             }
@@ -225,48 +267,27 @@ pub(super) fn step_comp(
         win.t[b as usize] += r;
     }
 
-    // B and C: momentum, share and every lane's raw flux.
-    for y in h - 1..h + t + 1 {
-        for x in h - 2..h + t + 1 {
-            let q = y * w + x;
-            let zf = win.fl[q].max(win.fl[q + 1]);
-            comp_link(
-                win,
-                k,
-                table,
-                q,
-                (q as u32, (q + 1) as u32),
-                (zf, OPEN),
-                &slots_read(q, 0, w),
-            );
-        }
-    }
-    for y in h - 2..h + t + 1 {
-        for x in h - 1..h + t + 1 {
-            let q = y * w + x;
-            let zf = win.fl[q].max(win.fl[q + w]);
-            comp_link(
-                win,
-                k,
-                table,
-                n + q,
-                (q as u32, (q + w) as u32),
-                (zf, OPEN),
-                &slots_read(q, 1, w),
-            );
-        }
-    }
+    // B and C: momentum, share and every lane's raw flux; grid links by
+    // position, then patches and general links through their tables.
+    comp_links::<false>(win, k, (h - 2, h + t + 1), (h - 1, h + t + 1));
+    comp_links::<true>(win, k, (h - 1, h + t + 1), (h - 2, h + t + 1));
     for (l, nb) in &g.patches {
         let l = *l as usize;
         let (q, b) = if l >= n { (l - n, l - n + w) } else { (l, l + 1) };
         let zf = win.fl[q].max(win.fl[b]);
-        comp_link(win, k, table, l, (q as u32, b as u32), (zf, OPEN), nb);
+        comp_link(win, k, l, (q as u32, b as u32), (zf, OPEN), nb);
     }
     for (i, nb, _) in &g.raw {
         let i = *i as usize;
-        comp_link(win, k, table, 2 * n + i, g.link_ab[i], g.link_z[i], nb);
+        comp_link(win, k, 2 * n + i, g.link_ab[i], g.link_z[i], nb);
     }
     hand_on(win);
+    // The patches' hand-on entries back to the grid's.
+    for &(l, _) in &g.patches {
+        let l = l as usize;
+        let (d, ab, nbk) = grid_link(l, w);
+        (win.done[l], win.ab[l], win.nbk[l]) = (d, ab, nbk);
+    }
 
     // D1: every lane's outflow from the segments within 1 of the tile.
     for p in 0..np {
@@ -288,31 +309,10 @@ pub(super) fn step_comp(
     }
 
     // D2: every lane limited against its own amount, on the links touching
-    // the tile; the volume flux is the liquids' sum.
-    // Each link: (index, endpoints, endpoints restricted to the tile, else
-    // the sink). The limit reads the true endpoints, the net the tile's.
-    let mut touching: Vec<Touching> = Vec::with_capacity(2 * (t + 1) * t + g.lim.len());
-    for y in h..h + t {
-        for x in h - 1..h + t {
-            let q = y * w + x;
-            touching.push((q, (q, q + 1), (q, q + 1)));
-        }
-    }
-    for y in h - 1..h + t {
-        for x in h..h + t {
-            let q = y * w + x;
-            touching.push((n + q, (q, q + w), (q, q + w)));
-        }
-    }
-    for (i, (a, b)) in &g.lim {
-        let (ta, tb) = g.link_ab[*i as usize];
-        touching.push((
-            2 * n + *i as usize,
-            (ta as usize, tb as usize),
-            (*a as usize, *b as usize),
-        ));
-    }
-    for &(l, (a, b), (ra, rb)) in &touching {
+    // the tile; the volume flux is the liquids' sum. The limit reads the
+    // true endpoints `(a, b)`, the net the endpoints restricted to the tile
+    // (else the sink) `(ra, rb)`.
+    let mut limit_link = |l: usize, (a, b): (usize, usize), (ra, rb): (usize, usize)| {
         let mut f = 0i32;
         for p in 0..np {
             let (li, ai, bi) = (p * nl_w + l, p * ns_w + a, p * ns_w + b);
@@ -336,6 +336,22 @@ pub(super) fn step_comp(
             win.enet[rd] += e;
             win.emix[rd] |= win.eps[src] != win.eps[dst];
         }
+    };
+    for y in h..h + t {
+        for x in h - 1..h + t {
+            let q = y * w + x;
+            limit_link(q, (q, q + 1), (q, q + 1));
+        }
+    }
+    for y in h - 1..h + t {
+        for x in h..h + t {
+            let q = y * w + x;
+            limit_link(n + q, (q, q + w), (q, q + w));
+        }
+    }
+    for &(i, (a, b)) in &g.lim {
+        let (ta, tb) = g.link_ab[i as usize];
+        limit_link(2 * n + i as usize, (ta as usize, tb as usize), (a as usize, b as usize));
     }
 
     // E: apply every lane and the energy, and write the tile in the Mixed
@@ -343,7 +359,7 @@ pub(super) fn step_comp(
     let (ns_t, nl_t) = counts(tile, t);
     let level = k.level;
     let old = &tile.state;
-    let old_map = &maps[4];
+    let old_map = &win.map[old_map];
     let c = &mut out.comp;
     c.pal.clone_from(&win.pal);
     c.a.clear();
@@ -501,15 +517,7 @@ pub(super) fn step_comp(
 
 /// Phases B and C of one link in component mode: its velocity, its share
 /// and fraction `phi`, and every lane's raw flux.
-pub(super) fn comp_link(
-    win: &mut Window,
-    k: &LevelConsts,
-    _table: &Compiled,
-    l: usize,
-    ab: (u32, u32),
-    z: (i32, i32),
-    nb: &[u32; 8],
-) {
+pub(super) fn comp_link(win: &mut Window, k: &LevelConsts, l: usize, ab: (u32, u32), z: (i32, i32), nb: &[u32; 8]) {
     let (ns_w, nl_w) = (win.v.len(), win.c.len());
     let (a, b) = (ab.0 as usize, ab.1 as usize);
     let r = components::link_friction((win.fric[a], win.v[a]), (win.fric[b], win.v[b]));
@@ -529,7 +537,6 @@ pub(super) fn comp_link(
         _ => (a, 0),
     };
     win.sh[l] = sh;
-    win.phi[l] = phi;
     win.ab[l] = ab;
     win.nbk[l] = [nb[0], nb[1]];
     win.done[l] = true;
@@ -541,6 +548,102 @@ pub(super) fn comp_link(
         let a_up = win.la[p * ns_w + up];
         let li = p * nl_w + l;
         (win.lf[li], win.lfr[li]) = components::flux(sh, phi, a_up, v_up, liquid, aa == 0 && bb == 0, win.lr[li]);
+    }
+}
+
+/// Phases B and C of the grid links of one axis over `[x0, x1) x [y0, y1)`
+/// of the window, inputs found by position as in [`dense_links`]: the
+/// velocity, the share and `phi`, and every lane's raw flux. A dense
+/// position is an open segment (no ceiling), so its side is
+/// [`Side::open`]. The same arithmetic as [`comp_link`] on the slots
+/// [`slots_read`] names; a tile's patches are recomputed through
+/// [`comp_link`] after.
+#[inline(always)]
+fn comp_links<const Y: bool>(win: &mut Window, k: &LevelConsts, (x0, x1): (usize, usize), (y0, y1): (usize, usize)) {
+    let w = win.w;
+    let n = w * w;
+    let (ns_w, nl_w) = (win.v.len(), win.c.len());
+    let pl = win.pal.len();
+    let (along, cross) = if Y { (w, 1) } else { (1, w) };
+    let (own, other) = if Y { (n, 0) } else { (0, n) };
+    let Window {
+        fl,
+        hd,
+        v,
+        t,
+        c,
+        r,
+        f,
+        nc,
+        liq,
+        la,
+        lr,
+        lf,
+        lfr,
+        fric,
+        rec,
+        sh,
+        ..
+    } = win;
+    let len = x1 - x0;
+    for y in y0..y1 {
+        let q0 = y * w + x0;
+        let b0 = q0 + along;
+        for i in 0..len {
+            let (a, b) = (q0 + i, b0 + i);
+            let l = own + a;
+            let zf = fl[a].max(fl[b]);
+            let sa = Side::open(hd[a], t[a]);
+            let sb = Side::open(hd[b], t[b]);
+            let mut nf = [0; 6];
+            nf[NF_BACK] = f[own + a - along];
+            nf[NF_FWD] = f[own + b];
+            nf[NF_A_LO] = f[other + a - cross];
+            nf[NF_A_HI] = f[other + a];
+            nf[NF_B_LO] = f[other + b - cross];
+            nf[NF_B_HI] = f[other + b];
+            let mut ncv = [0; 4];
+            ncv[NC_BACK] = c[own + a - along];
+            ncv[NC_FWD] = c[own + b];
+            ncv[NC_DOWN] = c[own + a - cross];
+            ncv[NC_UP] = c[own + a + cross];
+            let kf = k.kf(components::link_friction((fric[a], v[a]), (fric[b], v[b])));
+            let inp = LinkIn {
+                zf,
+                zc: OPEN,
+                a: sa,
+                b: sb,
+                c: c[l],
+                r: r[l],
+                flux: f[l],
+                nf,
+                nc: ncv,
+                kf,
+            };
+            let (cn, keep) = kernel::momentum_keep(&inp, k);
+            nc[l] = cn;
+            let s = if keep {
+                kernel::share(zf, OPEN, &sa, &sb, cn)
+            } else {
+                Share::Dry
+            };
+            let (up, phi) = match s {
+                Share::Move { x0, up_a } => {
+                    let u = if up_a { a } else { b };
+                    (u, components::phi(x0, v[u], cn, &mut rec[u]))
+                }
+                _ => (a, 0),
+            };
+            sh[l] = s;
+            let v_up = v[up];
+            for p in 0..=pl {
+                let (aa, bb) = (la[p * ns_w + a], la[p * ns_w + b]);
+                let liquid = p < pl && liq[p];
+                let a_up = la[p * ns_w + up];
+                let li = p * nl_w + l;
+                (lf[li], lfr[li]) = components::flux(s, phi, a_up, v_up, liquid, aa == 0 && bb == 0, lr[li]);
+            }
+        }
     }
 }
 
