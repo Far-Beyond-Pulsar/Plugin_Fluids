@@ -599,7 +599,86 @@ follows its lanes, not the table's size. Each substance carries its
 
 ## 9. Cost (gate 9, measured)
 
-COST
+`cargo run --release --example throughput` steps a 512 x 512 grid at level
+0 in tiles of 32 for 200 steps after 20 to warm up. Besides the kernel's
+four single-liquid scenes it runs the waves (every link moving) three more
+ways: **heat** (every segment at its own temperature: 256 Heat tiles),
+**mixed 2** (water and dye in varying parts: 256 Mixed tiles, two lanes
+and the energy) and **mixed 4** (water, dye and brine in varying parts and
+a carried gas: four lanes and the energy). The classes do not change
+during a run.
+
+The runner `gate7-components.ps1` (beside `ab-results.txt` in the
+baseline folder) runs the kernel before components (9598ba8, `A`) and this
+build (`C`) in turn, five rounds, each process pinned to as many cores as
+threads, and records the machine's load before and after every run
+(`ab-components.txt`). The machine is shared: loads were 22 to 69% at one
+thread and 60 to 96% at four. Medians over the rounds, with the range:
+
+| Scene | Threads | A, ns a column-step | C, ns a column-step | C / A | C / A paired by round |
+|---|---|---|---|---|---|
+| moving | 1 | 74.9 (65.5 to 103.4) | 89.3 (77.4 to 99.1) | 1.19 | 1.16 (0.86 to 1.51) |
+| at rest | 1 | 83.5 (63.9 to 117.5) | 82.5 (72.9 to 104.4) | 0.99 | 1.14 (0.62 to 1.29) |
+| caves | 1 | 353.5 (287.8 to 422.0) | 353.8 (287.2 to 529.8) | 1.00 | 1.00 (0.81 to 1.26) |
+| waves | 1 | 123.5 (105.7 to 137.1) | 152.6 (131.2 to 190.1) | 1.24 | 1.23 (1.11 to 1.80) |
+| moving | 4 | 63.5 (47.6 to 105.6) | 63.0 (49.9 to 92.1) | 0.99 | 0.89 (0.60 to 1.67) |
+| at rest | 4 | 60.9 (50.4 to 68.9) | 55.8 (38.0 to 119.0) | 0.92 | 0.87 (0.57 to 2.10) |
+| caves | 4 | 233.6 (203.4 to 297.8) | 214.8 (157.5 to 253.0) | 0.92 | 0.95 (0.53 to 1.04) |
+| waves | 4 | 82.7 (64.9 to 98.2) | 75.4 (68.0 to 152.4) | 0.91 | 1.05 (0.69 to 2.35) |
+| heat | 1 | | 541.8 (462.9 to 669.3) | | |
+| mixed 2 | 1 | | 666.7 (583.5 to 776.0) | | |
+| mixed 4 | 1 | | 855.1 (718.6 to 1891.8) | | |
+| heat | 4 | | 351.9 (247.1 to 575.1) | | |
+| mixed 2 | 4 | | 515.2 (286.2 to 680.9) | | |
+| mixed 4 | 4 | | 695.3 (434.2 to 703.3) | | |
+
+A single liquid runs `step_dense`, the kernel's arrays. At rest and in
+the caves it costs what it did. Where every link moves (waves, and the
+moving front) one thread is slower by a paired median of 16 to 23%, and
+every waves round was slower: that is the semi-implicit friction, which
+forms the reciprocal of `1 + tau` on each moving link where the explicit
+law it replaced had none. At four threads, where the step waits on memory,
+the difference is inside the noise. No other single-liquid work changed.
+
+A component's cost a link, the step's time over the links (523,264) and
+the quantities moved (the liquid lanes, a carried gas and the energy: 2,
+3 and 5):
+
+| Scene | 1 thread | over the waves | 4 threads | over the waves |
+|---|---|---|---|---|
+| heat (2 quantities) | 136 ns | 97 ns | 88 ns | 69 ns |
+| mixed 2 (3) | 111 ns | 86 ns | 86 ns | 73 ns |
+| mixed 4 (5) | 86 ns | 70 ns | 70 ns | 62 ns |
+
+**Profile.** `prof_patch.py` (baseline folder) adds a timer at each phase
+of `step_comp` to a copy of the crate; one pinned thread at a load of 7%
+(`prof-components.txt`), ns a column-step:
+
+| Phase | heat | mixed 2 | mixed 4 |
+|---|---|---|---|
+| window load, lane list, clearing | 17.0 | 21.3 | 24.1 |
+| gather the lanes | 47.6 | 72.8 | 85.7 |
+| friction of the contents | 12.4 | 16.6 | 21.2 |
+| A: heads, amounts in transit | 10.1 | 13.7 | 17.3 |
+| B and C: momentum, phi, every lane's flux, hand-on | 202.3 | 234.0 | 261.9 |
+| D1: every lane's outflow | 3.7 | 6.1 | 9.3 |
+| D2: every lane's limit, the energy | 42.8 | 61.1 | 92.1 |
+| E: apply, write the Mixed form | 43.2 | 53.2 | 68.9 |
+| settle | 1.1 | 0.6 | 0.7 |
+| whole tile step | 381.3 | 480.8 | 583.1 |
+
+The single-liquid waves took 124.5 ns in the same run. Phases B and C
+dominate, and grow by about 15 ns a lane: momentum is the kernel's, but
+`comp_link` reads its neighbours by explicit index rather than by
+position, keeps the endpoints and the next links for the hand-on, and
+forms `phi` (its reciprocal once for each upwind segment, kept in the
+window). The gather and the
+write grow with the lanes, as they must. Each tile's window is
+`(T + 6)^2` columns for `T^2` written, so at `T = 32` every phase before
+D2 does 1.41 times the tile's work; the dense path pays the same. What
+would cut the component path most is a dense form of `comp_link` (the
+kernel's positional neighbours, the lanes in the inner loop) and gathering
+only the lanes a tile's window holds; neither changes a result.
 
 ## 10. What this does not do
 

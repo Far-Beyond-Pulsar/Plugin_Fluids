@@ -463,6 +463,13 @@ contents.
 **Rest.** Section 3 derives the step by which every state rests under this
 form; gate 6 asserts it.
 
+**Cost.** The form adds one reciprocal (of `2^32 + tau`) and two products
+to each moving link; the reciprocal of `2 h_bar` is shared with
+advection. On one thread the waves scene (every link moving) went from
+123.5 to 152.6 ns a column-step against the explicit law (paired median
+1.23); at rest and in the caves it is unchanged, and at four threads the
+difference is inside the noise (`SUBSTANCES.md` section 9).
+
 ## 8. Tiles
 
 The step runs over square tiles of `T x T` columns (`tiles::TILE`). A tile
