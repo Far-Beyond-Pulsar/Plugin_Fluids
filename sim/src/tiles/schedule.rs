@@ -13,10 +13,12 @@
 use super::*;
 
 /// The quiesce policy (KERNEL.md section 10): a tile that has been calm for
-/// `steps` consecutive steps of its own has the velocities and last fluxes
-/// of the links it owns set to zero, and sleeps. Calm: on every link the
-/// tile owns, the head difference after reconstruction (as phase B sees it)
-/// is under `head` delta and `|c|` is under `speed` (Q62 Courant). Off by
+/// `steps` consecutive steps of its own, with every stepped tile of its
+/// window too, has the velocities and last fluxes of the links it owns set
+/// to zero, and sleeps. Calm: on every link the tile owns, the head
+/// difference after reconstruction (as phase B sees it) is under `head`
+/// delta and `|c|` is under `speed` (Q62 Courant). `head` must exceed the
+/// static band a state at rest can hold (section 10 derives it). Off by
 /// default; the crate ships no thresholds.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Quiesce {
@@ -40,11 +42,14 @@ pub(super) struct Activity {
     policy: Option<Quiesce>,
     /// Consecutive calm steps of each tile (the policy's counter).
     calm: Vec<u32>,
-    /// Quiesced and not stepped since: the tile holds a state its window
-    /// would change, so it is stepped whenever a tile it shares a link with
-    /// is.
+    /// In the window of a tile quiesced since the tile was last stepped:
+    /// it may hold a state its window would change, so it is stepped
+    /// whenever a tile it shares a link with is.
     held: Vec<bool>,
     n_held: usize,
+    /// Scratch: stepped by the current step and not yet calm for `steps`
+    /// steps (false everywhere between steps).
+    unready: Vec<bool>,
     /// The tiles the last step visited, ascending, and how many it
     /// quiesced; tile steps since the set was made.
     stepped: Vec<u32>,
@@ -279,6 +284,7 @@ impl TileSet {
         a.queued.resize(n, false);
         a.calm.resize(n, 0);
         a.held.resize(n, false);
+        a.unready.resize(n, false);
         a.inputs = Some((self.consts, self.table.clone()));
         for ti in 0..n {
             if holds_anything(&self.tiles[ti], self.fill) {
@@ -424,12 +430,28 @@ impl TileSet {
         if let Some(p) = a.policy {
             // Every decision reads the state after the step, before any
             // tile is quiesced, so it does not depend on the order.
-            a.flags.clear();
-            a.flags.extend(work.iter().map(|w| calm(&self.tiles, w.ti as usize, t, p)));
-            for (w, &calm_now) in work.iter_mut().zip(&a.flags) {
+            // A tile is ready when it has been calm for `steps` steps. One
+            // is quiesced only with every stepped tile of its window ready,
+            // so a region is quiesced together and a calm tile beside a
+            // moving one keeps stepping freely (an island, as rigid-body
+            // solvers put islands to sleep).
+            for w in work.iter() {
                 let ti = w.ti as usize;
+                let calm_now = calm(&self.tiles, ti, t, p);
                 a.calm[ti] = if calm_now { a.calm[ti].saturating_add(1) } else { 0 };
-                if w.changed && a.calm[ti] >= p.steps {
+                a.unready[ti] = a.calm[ti] < p.steps;
+            }
+            a.flags.clear();
+            a.flags.extend(work.iter().map(|w| {
+                let tile = &self.tiles[w.ti as usize];
+                tile.nb.iter().all(|&nb| nb == NONE || !a.unready[nb as usize])
+            }));
+            for w in work.iter() {
+                a.unready[w.ti as usize] = false;
+            }
+            for (w, &ready) in work.iter_mut().zip(&a.flags) {
+                let ti = w.ti as usize;
+                if w.changed && ready {
                     let tile = &mut self.tiles[ti];
                     let st = &mut tile.state;
                     for x in [&mut st.cx, &mut st.cy, &mut st.gc] {
@@ -440,22 +462,24 @@ impl TileSet {
                     }
                     tile.summary = TileSummary::default();
                     w.changed = false;
-                    a.held[ti] = true;
-                    a.n_held += 1;
                     a.quiesced += 1;
+                    // The tile's window no longer holds what it was
+                    // stepped against: hold all of it.
+                    for &nb in &tile.nb {
+                        if nb != NONE && !a.held[nb as usize] {
+                            a.held[nb as usize] = true;
+                            a.n_held += 1;
+                        }
+                    }
                 }
             }
         }
-        let from = a.queue.len();
         for w in work.iter().filter(|w| w.changed) {
             a.wake_window(&self.tiles, w.ti as usize);
         }
-        a.close(&self.tiles, from.min(a.queue.len()));
-        if a.n_held > 0 {
-            // Tiles already queued before this step may now border a tile
-            // the policy just held.
-            a.close(&self.tiles, 0);
-        }
+        // Tiles queued before this step may now border a tile the policy
+        // just held.
+        a.close(&self.tiles, 0);
     }
 }
 

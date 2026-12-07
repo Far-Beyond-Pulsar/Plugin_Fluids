@@ -421,12 +421,13 @@ fn every_edit_wakes_its_tile() {
 
 // ---- gate 6: the quiesce policy ----
 
-/// The policy for gate 6's basins (two substeps, level 0), derived:
+/// The policy for a scene with speed `s = 2^-e` Courant and `m` steps,
+/// and the steps it adds to `N(s)` (below), derived:
 ///
-/// - speed `s = 2^-12` Courant (7 mm/s at 0.25 m and 120 steps a second):
-///   above the measured tail's velocities (under 5e-4 from step 105,000),
-///   so the policy acts in the tail it is meant for;
-/// - steps `m = 120`: one simulated second of calm;
+/// - the basins (two substeps, level 0) take `s = 2^-12` (7 mm/s at 0.25 m
+///   and 120 steps a second): above the measured tail's velocities (under
+///   5e-4 from step 105,000), so the policy acts in the tail it is meant
+///   for; `m = 120`, one simulated second of calm;
 /// - head: chosen so that it never decides. If every link's velocity is
 ///   under `s` at steps `n` and `n + 1`, then at step `n + 1` gravity's
 ///   change of a link's velocity, `G dP_eff`, is under `|c*| + |c_adv|`,
@@ -436,7 +437,8 @@ fn every_edit_wakes_its_tile() {
 ///   rule zeroed `c'` with `|dP|` within its band (at most `K`). The
 ///   integer head difference differs from `dP_eff` by the two ends'
 ///   amounts in transit, under one unit a link times `K` each: at most
-///   `4 K` a side for a column's four faces. So
+///   `4 K` a side for a column's four faces. `K` is the largest head a unit
+///   moves in the scene: the stiffest slot, or 1 with none. So
 ///   `head = ceil(s (2 + kappa_max s) / G) + 8 K + 1`, with `kappa_max` at
 ///   a depth of one delta, makes every such state calm.
 ///
@@ -449,20 +451,24 @@ fn every_edit_wakes_its_tile() {
 /// has a tile that changed and was not quiesced, so its counter was under
 /// `m`; that can happen at most `m` times a tile. So every tile sleeps by
 /// `N(s) + 2 + T m` with `T` tiles.
-fn basins_policy(c: &TileSet) -> (Quiesce, u64) {
+fn derived_policy(c: &TileSet, e: u32, m: u32) -> (Quiesce, u64) {
     let k = c.consts;
     let g = k.g62 as f64 / 2f64.powi(62);
-    let s = 2f64.powi(-12);
+    let s = 2f64.powi(-(e as i32));
     let kf = water(40).table.get(0).friction as f64 * 2f64.powi(k.level as i32 - 28);
-    let kk = c.slot_k(20, 0, 0) as f64;
+    let ids = c.segment_ids();
+    let kk = ids.iter().map(|&(i, j, x)| c.slot_k(i, j, x).max(1)).max().unwrap() as f64;
     let head = (s * (2.0 + kf * s) / g).ceil() + 8.0 * kk + 1.0;
-    let m = 120u32;
     let p = Quiesce {
         head: head as i32,
-        speed: 1u64 << 50,
+        speed: 1u64 << (62 - e),
         steps: m,
     };
     (p, m as u64 * c.tiles.len() as u64 + 2)
+}
+
+fn basins_policy(c: &TileSet) -> (Quiesce, u64) {
+    derived_policy(c, 12, 120)
 }
 
 /// `N(s)` for the deepest opening `h_max` (delta).
@@ -533,21 +539,14 @@ fn quiesce_is_order_and_thread_independent() {
         c.add_base(20, 15, 0, amount_for_depth(0.01) as i128);
         c
     };
-    let scenes: Vec<(&str, Box<dyn Fn() -> TileSet>, Quiesce)> = vec![
-        ("basins", Box::new(|| basins(4).0), basins_policy(&basins(4).0).0),
-        (
-            "lake drop",
-            Box::new(move || lake(7)),
-            // A centimetre drop: 8 delta of head and 2^-10 Courant (3 cm/s
-            // at one substep) for 60 steps, so it quiesces within the run.
-            Quiesce {
-                head: 8,
-                speed: 1 << 52,
-                steps: 60,
-            },
-        ),
+    // The lake drop: 2^-10 Courant (3 cm/s at one substep) for 60 steps,
+    // so it quiesces within the run; its head follows from its caves'
+    // slots (`derived_policy`).
+    let scenes: Vec<(&str, Box<dyn Fn() -> TileSet>, (Quiesce, u64), u32)> = vec![
+        ("basins", Box::new(|| basins(4).0), basins_policy(&basins(4).0), 12),
+        ("lake drop", Box::new(move || lake(7)), derived_policy(&lake(7), 10, 60), 10),
     ];
-    for (name, make, p) in &scenes {
+    for (name, make, (p, tail), e) in &scenes {
         let mut runs: Vec<TileSet> = (0..4).map(|_| make()).collect();
         for c in runs.iter_mut() {
             c.set_quiesce(Some(*p));
@@ -557,6 +556,8 @@ fn quiesce_is_order_and_thread_independent() {
         let mut edited = false;
         let mut n = 0u64;
         let cap = steps(400_000);
+        // Steps since the start or the edit, and the deepest opening since.
+        let (mut since, mut h_max) = (0u64, deepest(&runs[0]));
         loop {
             for (x, c) in runs.iter_mut().enumerate() {
                 match x {
@@ -573,7 +574,12 @@ fn quiesce_is_order_and_thread_independent() {
                 assert_eq!(c.stepped(), runs[0].stepped());
             }
             n += 1;
+            since += 1;
+            h_max = h_max.max(deepest(&runs[0]));
+            let bound = speed_bound(&runs[0].consts, h_max, 2f64.powi(-(*e as i32))) + tail;
+            assert!(since <= bound, "{name}: not asleep by {bound} steps");
             if runs[0].awake() == 0 {
+                eprintln!("gate 6 (quiesce) {name}: asleep after {since} steps (bound {bound}, head {})", p.head);
                 if edited {
                     break;
                 }
@@ -581,14 +587,10 @@ fn quiesce_is_order_and_thread_independent() {
                     c.add_base(10, 0, 0, 300);
                 }
                 edited = true;
+                since = 0;
             }
-            if n >= cap {
-                break;
-            }
+            assert!(n < cap, "{name}: not asleep after {n} steps");
         }
-        eprintln!(
-            "gate 6 (quiesce) {name}: 4 schedules bit-identical for {n} steps (asleep, edited, {})",
-            if runs[0].awake() == 0 { "asleep again" } else { "cut at the debug cap" }
-        );
+        eprintln!("gate 6 (quiesce) {name}: 4 schedules bit-identical for {n} steps (asleep, edited, asleep again)");
     }
 }

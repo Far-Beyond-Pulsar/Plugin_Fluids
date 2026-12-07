@@ -732,12 +732,28 @@ default; the crate ships no thresholds). Exact rest can take long: section
 seiches of a few units sloshing at under `5e-4` Courant from step 100,000
 on). A tile is *calm* after a step when every link it owns has a head
 difference after reconstruction (what phase B sees) under `head` delta and
-`|c|` under `speed`. A tile calm for `steps` consecutive steps of its own
-that changed in a step is *quiesced*: the velocities and last fluxes of
-the links it owns are set to zero, it counts as unchanged, and it sleeps.
-The counter belongs to the tile; a step that is not calm and an edit
-restart it, and quiescing does not, so a calm tile woken beside a moving
-one is quiesced again on the step it is woken.
+`|c|` under `speed`; it is *ready* when it has been calm for `steps`
+consecutive steps of its own. A tile that changed in a step is
+*quiesced* when every tile of its window that was stepped is ready: the
+velocities and last fluxes of the links it owns are set to zero, it counts
+as unchanged, and it sleeps. So a region is quiesced together, and a calm
+tile beside a moving one keeps stepping (an island, as below). The
+counter belongs to the tile; a step that is not calm and an edit restart
+it, and quiescing does not.
+
+`head` is not free: a state at rest can hold a head difference up to the
+static band of section 5 (`K` across a slot's face), so a `head` under
+that leaves a tile beside a slot never calm, and its island never
+quiesced. Gate 6 derives it per scene (`derived_policy`): with every
+velocity under `speed = s` for two steps, `G |dP_eff| < s (2 + kappa s)`
+or the static rule holds the face within `K`, and the integer heads
+differ from `dP_eff` by the amounts in transit (at most `4 K` a side), so
+`head = ceil(s (2 + kappa_max s) / G) + 8 K + 1` with `K` the stiffest
+slot (1 with none) makes every such state calm. Every tile then sleeps by
+`N(s) + 2 + T steps` steps (`N(s)` from section 3, `T` tiles): after
+`N(s)` every stepped tile is calm on every step, and each step on which
+some tile is still queued has a stepped tile that is not yet ready, whose
+counter then grows; that happens at most `steps` times a tile.
 
 - **Deterministic.** Every decision reads the state after the step, all
   tiles' decisions are taken before any tile is quiesced, and the act
@@ -751,12 +767,14 @@ one is quiesced again on the step it is woken.
   lets the time to sleep be bounded below (gate 6). The brief asked for
   the remainders to be zeroed too; that is the reason they are not.
   Amounts, lanes, energy and base remainders are never touched.
-- **A quiesced tile is stepped with its neighbours.** It holds a state its
-  window would change, so a neighbour that is stepped while it is not
-  would compute a nonzero flux on a link they share and apply it to its
-  own column alone. So a held tile (quiesced and not stepped since) is
-  queued whenever a tile it shares a link with is, transitively over held
-  tiles. That is island waking (Box2D, PhysX): an edit beside a quiesced
+- **A quiesced window is stepped together.** The quiesced tile and every
+  tile of its window hold a state that the window would change (the
+  neighbours were stepped against velocities that are now zero), so a
+  tile of it stepped while one beside it is not would compute a nonzero
+  flux on a link they share and apply it to its own column alone. So
+  every tile of the window of a quiesced tile is *held* until it is next
+  stepped, and a held tile is queued whenever a tile it shares a link
+  with is, transitively over held tiles. That is island waking (Box2D, PhysX): an edit beside a quiesced
   region wakes the region it is connected to through held tiles, for as
   long as something beside it moves. Exact sleep has no such cost.
 
