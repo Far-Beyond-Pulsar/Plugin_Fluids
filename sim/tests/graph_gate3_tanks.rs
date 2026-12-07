@@ -65,7 +65,7 @@ fn build(c: &Case, spec: GraphSpec) -> Graph {
         manning: manning(c.n),
         opening: FULL_OPENING,
     };
-    Graph::new(spec, nodes, &[link])
+    Graph::new(spec, &fluid(), nodes, &[link])
 }
 
 /// Runs and returns the samples `(t, x)` at the link's steps.

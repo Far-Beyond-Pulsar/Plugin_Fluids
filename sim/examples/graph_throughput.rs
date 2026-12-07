@@ -9,8 +9,11 @@
 //! 3. Drainage on a 1024 x 1024 terrain (value noise with pits): cells a
 //!    second for the full build, the cost of a 5 x 5 edit, bytes a cell.
 
-use fluids_sim::graph::{FULL_OPENING, GraphSchedule, GraphSpec, LinkSpec, NodeSpec};
+use fluids_sim::Fluid;
+use fluids_sim::graph::{FULL_OPENING, GraphSchedule, GraphSpec, Kinematic, LinkSpec, NodeSpec};
+use fluids_sim::substance::{Phase, SubstanceRow, Table};
 use fluids_sim::{Drainage, DrainageSpec, Graph, Storage, Terrain};
+use std::sync::Arc;
 use std::time::Instant;
 
 const DELTA: f64 = 1.0 / 16384.0;
@@ -33,6 +36,31 @@ fn hash01(i: u64, j: u64) -> f64 {
     (v >> 11) as f64 / (1u64 << 53) as f64
 }
 
+/// Water at 20 C, the nodes' fill.
+fn fluid() -> Fluid {
+    let table = Table {
+        substances: vec![SubstanceRow {
+            name: "water".into(),
+            phase: Phase::Liquid,
+            density_g_m3: 1_000_000,
+            aerosol_unit_quanta: 0,
+            chezy: 0,
+            diffusion_mm2_s: 0,
+            heat_capacity_mj_kg_k: 4_181_300,
+            energy_j_kg: 0,
+            decay: None,
+            optics: vec![],
+            tags: vec![],
+        }],
+        ..Default::default()
+    };
+    Fluid {
+        table: Arc::new(table.compile().unwrap()),
+        fill: 0,
+        temperature_mk: 293_150,
+    }
+}
+
 /// Node 0 is the sea; node `i >= 1` drains to `i / 2` (node 1 to the sea).
 fn network(levels: u32, moving: bool) -> Graph {
     let n = 1usize << levels;
@@ -40,7 +68,7 @@ fn network(levels: u32, moving: bool) -> Graph {
     let (w, len) = (20.0, 2000.0);
     let mut nodes = Vec::with_capacity(n);
     let mut sea = NodeSpec::new(Storage::prism(d(-100.0), area(1e12)), (1e12 * 100.0 / UNIT) as i128);
-    sea.fixed = true;
+    sea.kinematic = Some(Kinematic::Held);
     nodes.push(sea);
     for i in 1..n {
         let bed = 0.5 * depth(i);
@@ -63,7 +91,7 @@ fn network(levels: u32, moving: bool) -> Graph {
             opening: FULL_OPENING,
         })
         .collect();
-    Graph::new(GraphSpec::default(), nodes, &links)
+    Graph::new(GraphSpec::default(), &fluid(), nodes, &links)
 }
 
 fn main() {

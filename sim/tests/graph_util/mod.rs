@@ -3,8 +3,36 @@
 //! solutions.
 #![allow(dead_code)]
 
-use fluids_sim::Graph;
 use fluids_sim::storage::LEVEL_SHIFT;
+use fluids_sim::substance::{Phase, SubstanceRow, Table};
+use fluids_sim::{Fluid, Graph};
+use std::sync::Arc;
+
+/// Water at 20 C as a one-row table: the fill every graph gate's nodes
+/// hold.
+pub fn fluid() -> Fluid {
+    let table = Table {
+        substances: vec![SubstanceRow {
+            name: "water".into(),
+            phase: Phase::Liquid,
+            density_g_m3: 1_000_000,
+            aerosol_unit_quanta: 0,
+            chezy: 0,
+            diffusion_mm2_s: 0,
+            heat_capacity_mj_kg_k: 4_181_300,
+            energy_j_kg: 0,
+            decay: None,
+            optics: vec![],
+            tags: vec![],
+        }],
+        ..Default::default()
+    };
+    Fluid {
+        table: Arc::new(table.compile().unwrap()),
+        fill: 0,
+        temperature_mk: 293_150,
+    }
+}
 
 pub const G: f64 = 9.80665;
 /// One delta in metres.
@@ -116,7 +144,7 @@ pub type Snapshot = (Vec<i128>, Vec<i128>, Vec<i64>, Vec<u8>, Vec<u8>, Vec<u64>)
 
 pub fn snapshot(g: &Graph) -> Snapshot {
     (
-        g.amount.clone(),
+        g.amounts().to_vec(),
         g.q.clone(),
         g.r.clone(),
         g.rate.clone(),

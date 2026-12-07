@@ -32,7 +32,7 @@
 mod graph_util;
 use fluids_sim::Graph;
 use fluids_sim::Storage;
-use fluids_sim::graph::{FULL_OPENING, GraphSpec, LinkSpec, NodeSpec};
+use fluids_sim::graph::{FULL_OPENING, GraphSpec, Kinematic, LinkSpec, NodeSpec};
 use graph_util::*;
 
 const W: f64 = 50.0;
@@ -103,10 +103,10 @@ fn river() -> (Graph, f64) {
         Storage::prism(d(sea_bottom), area(sea_area)),
         units(sea_area * (bed(REACHES) + hn - sea_bottom)),
     );
-    sea.fixed = true;
+    sea.kinematic = Some(Kinematic::Held);
     nodes.push(sea);
     let links: Vec<_> = (0..REACHES).map(|i| reach_link(i, bed(i))).collect();
-    let mut g = Graph::new(GraphSpec::default(), nodes, &links);
+    let mut g = Graph::new(GraphSpec::default(), &fluid(), nodes, &links);
     let q = discharge(&g, Q1);
     g.add_source(0, q, 6);
     (g, hn)
@@ -133,9 +133,9 @@ fn settle(g: &mut Graph, eps: f64, max_hours: u32) -> u32 {
 
 /// Outflow into the reservoir and inflow over `secs`, in m^3.
 fn flows_over(g: &mut Graph, secs: f64) -> (f64, f64, f64) {
-    let (d0, b0, v0) = (g.sources[0].delivered, g.ledger.boundary, g.total() - g.amount[REACHES]);
+    let (d0, b0, v0) = (g.sources[0].delivered, g.ledger.boundary, g.total() - g.amount(REACHES));
     run_aligned(g, secs);
-    let (d1, b1, v1) = (g.sources[0].delivered, g.ledger.boundary, g.total() - g.amount[REACHES]);
+    let (d1, b1, v1) = (g.sources[0].delivered, g.ledger.boundary, g.total() - g.amount(REACHES));
     let inflow = (d1 - d0) as f64 * UNIT;
     // The boundary is the source in minus what the reservoir's hold took.
     let outflow = ((d1 - d0) - (b1 - b0)) as f64 * UNIT;

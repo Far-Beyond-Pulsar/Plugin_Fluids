@@ -15,7 +15,7 @@
 //!    `6 m + H`, `H = 1.5 (Q / (W sqrt g))^(2/3)`.
 
 mod graph_util;
-use fluids_sim::graph::{FULL_OPENING, GraphSpec, LinkSpec, NodeSpec};
+use fluids_sim::graph::{FULL_OPENING, GraphSpec, Kinematic, LinkSpec, NodeSpec};
 use fluids_sim::{Graph, Storage};
 use graph_util::*;
 
@@ -33,7 +33,7 @@ fn lake_fills_then_sits_at_the_weir_head() {
     let full = bowl.volume_at(d(SPILL));
     let lake_area = bowl.area_at(d(SPILL + 1.0)) as f64 / 16.0;
     let mut sea = NodeSpec::new(Storage::prism(d(-20.0), area(1e6)), units(1e6 * 10.0));
-    sea.fixed = true;
+    sea.kinematic = Some(Kinematic::Held);
     let link = LinkSpec {
         a: 0,
         b: 1,
@@ -44,17 +44,22 @@ fn lake_fills_then_sits_at_the_weir_head() {
         manning: 0,
         opening: FULL_OPENING,
     };
-    let mut g = Graph::new(GraphSpec::default(), vec![NodeSpec::new(bowl, 0), sea], &[link]);
+    let mut g = Graph::new(
+        GraphSpec::default(),
+        &fluid(),
+        vec![NodeSpec::new(bowl, 0), sea],
+        &[link],
+    );
     let q = discharge(&g, Q);
     g.add_source(0, q, 6);
 
     // Filling: every unit delivered is in the lake until it holds V(spill).
     let mut checks = 0u64;
-    while g.amount[0] < full {
+    while g.amount(0) < full {
         run_seconds(&mut g, 10.0);
         let delivered = g.sources[0].delivered;
-        if g.amount[0] <= full {
-            assert_eq!(g.amount[0], delivered, "water left before the lake was full");
+        if g.amount(0) <= full {
+            assert_eq!(g.amount(0), delivered, "water left before the lake was full");
             assert_eq!(g.ledger.boundary, delivered, "the reservoir received water early");
             checks += 1;
         }

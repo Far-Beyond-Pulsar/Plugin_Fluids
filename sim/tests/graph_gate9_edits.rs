@@ -59,7 +59,7 @@ fn edits_keep_the_ledger() {
         pipe(1, 2, 0.5, 0.4, 50.0),
         pipe(2, 3, -0.8, 0.3, 20.0),
     ];
-    let mut g = Graph::new(GraphSpec::default(), nodes, &links);
+    let mut g = Graph::new(GraphSpec::default(), &fluid(), nodes, &links);
     let q = discharge(&g, 2.0);
     g.add_source(0, q, 4);
     let mut edits = 0;
@@ -172,8 +172,8 @@ fn edits_keep_the_ledger() {
                         g.next[l],
                         g.level(g.link_a[l] as usize),
                         g.level(g.link_b[l] as usize),
-                        g.amount[g.link_a[l] as usize],
-                        g.amount[g.link_b[l] as usize],
+                        g.amount(g.link_a[l] as usize),
+                        g.amount(g.link_b[l] as usize),
                         g.floor[l],
                         g.ceiling[l]
                     );

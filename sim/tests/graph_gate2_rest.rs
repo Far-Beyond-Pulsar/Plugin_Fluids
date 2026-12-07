@@ -100,7 +100,7 @@ fn a_graph_at_one_level_is_at_rest() {
             });
         }
     }
-    let mut g = Graph::new(GraphSpec::default(), nodes, &links);
+    let mut g = Graph::new(GraphSpec::default(), &fluid(), nodes, &links);
     for l in 0..g.n_links() {
         assert_eq!(g.force(l), 0, "link {l} feels a force at rest");
     }

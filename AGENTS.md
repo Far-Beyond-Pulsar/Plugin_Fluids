@@ -28,7 +28,7 @@ rather than copying rules here.
 |---|---|
 | [Helio `docs/architecture/fluids.md`](https://github.com/Far-Beyond-Pulsar/Helio/blob/main/docs/architecture/fluids.md) | The fluid system's design, its phases and "As built" notes |
 | `sim/KERNEL.md`, `sim/UNITS.md`, `sim/SUBSTANCES.md` | The column kernel's derivation and friction, the integer units, the substances and energy as the kernel's components |
-| `sim/GRAPH.md` | The graph tier: storage relations, the link law, rates, the drainage builder, hand-overs with columns |
+| `sim/GRAPH.md` | The graph tier: storage relations, what a node holds and the kinds of definition, the link law and what a link moves, rates, the drainage builder, the whole-node hand-over with columns |
 | Pulsar-Native `AGENTS.md`, `.agents/PLUGIN_SYSTEM.md`, `.agents/CRATES.md` | Plugin descriptors, the installed set, submodule pins |
 
 ## Rules of `fluids_sim`

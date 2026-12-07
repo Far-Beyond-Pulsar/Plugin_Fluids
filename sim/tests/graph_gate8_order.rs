@@ -12,7 +12,7 @@
 //! critical cap, stops by the rest rule) so the claim covers them.
 
 mod graph_util;
-use fluids_sim::graph::{FULL_OPENING, GraphSchedule, GraphSpec, LinkSpec, NodeSpec};
+use fluids_sim::graph::{FULL_OPENING, GraphSchedule, GraphSpec, Kinematic, LinkSpec, NodeSpec};
 use fluids_sim::{Graph, Storage};
 use graph_util::*;
 
@@ -48,7 +48,7 @@ fn graph() -> Graph {
         };
         let mut s = NodeSpec::new(storage, amount);
         s.approach_width = if h(5) < 0.5 { dl(1.0 + 3.0 * h(6)) } else { 0 };
-        s.fixed = h(7) < 0.03;
+        s.kinematic = (h(7) < 0.03).then_some(Kinematic::Held);
         nodes.push(s);
     }
     let mut links = Vec::new();
@@ -91,6 +91,7 @@ fn graph() -> Graph {
             substep_shift: 2,
             max_rate: 12,
         },
+        &fluid(),
         nodes,
         &links,
     );

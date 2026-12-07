@@ -13,12 +13,28 @@
 //! step visits only the links due then: every phase is a pure function of
 //! the state before the step, and every reduction is an integer sum, so the
 //! visiting order and the thread count change no bit.
+//!
+//! A node holds what a column segment holds (GRAPH.md section 2a): the mass
+//! of each substance and the sensible energy, a [`Cell`]. Its contents are
+//! the one authority; the amount its relation reads (the volume of its
+//! liquid parts) and whether it is one liquid at one energy a unit are
+//! derived from them, cached, and written only with them. Links carry
+//! amounts only: they move fluid between nodes of one liquid at one energy
+//! a unit and refuse any other pair (section 4a).
 
+use crate::cell::{Booked, Cell, Part};
+use crate::energy;
+use crate::handover::{add_contents, split_contents};
+use crate::lanes::Lanes;
 use crate::scaled::{Scaled, mul_div_floor};
 use crate::storage::{LEVEL_SHIFT, Storage, TRANSIT_SHIFT};
+use crate::substance::{self, Compiled, SubstanceId};
+use crate::tiles::{Fluid, Ledger};
 use crate::units::TICKS_PER_SECOND;
 use std::collections::BTreeMap;
+use std::fmt;
 use std::ops::{Add, Div, Mul};
+use std::sync::Arc;
 
 /// Fraction bits of a discharge (amount units a base step).
 pub const Q_SHIFT: u32 = 32;
@@ -54,28 +70,97 @@ impl Default for GraphSpec {
     }
 }
 
+/// A level (Q16 delta) as an integer function of the base step: a tide, a
+/// river stage, a scripted flood. The crate ships no model; the caller
+/// gives the function.
+#[derive(Clone)]
+pub struct LevelFn(pub Arc<dyn Fn(u64) -> i64 + Send + Sync>);
+
+impl fmt::Debug for LevelFn {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("LevelFn")
+    }
+}
+
+/// A node whose contents a definition sets, not the graph's step (GRAPH.md
+/// section 2a). Both kinds hold the node at a target and book the
+/// difference in the ledger as a reservoir, at the node's composition and
+/// temperature; they differ in where the target comes from.
+#[derive(Clone, Debug)]
+pub enum Kinematic {
+    /// Held at the contents it was built with: after every step that
+    /// changed it they are restored (a sea, a reservoir at a fixed level).
+    Held,
+    /// Its level follows a function of the base step: after every base step
+    /// its amount is the amount below `f(now)` (`Storage::volume_floor`), of
+    /// its own liquid at its own energy a unit (the graph's fill when it is
+    /// empty). Costs one evaluation a base step.
+    Level(LevelFn),
+}
+
+/// What a node starts with.
+#[derive(Clone, Debug)]
+pub enum Contents {
+    /// This many units (2^-18 m^3) of the graph's fill at its temperature.
+    Fill(i128),
+    /// Any contents: masses by substance and the sensible energy.
+    Cell(Cell),
+}
+
 #[derive(Clone, Debug)]
 pub struct NodeSpec {
     pub storage: Storage,
-    pub amount: i128,
+    pub contents: Contents,
     /// Width (delta) of the channel water approaches a link through, for
     /// the approach velocity head; 0 for a pool (a lake, a tank).
     pub approach_width: i64,
-    /// A reservoir: its amount is restored after every step and the
-    /// difference booked in the ledger.
-    pub fixed: bool,
+    /// `None`: dynamic (links, sources, edits and hand-overs change it). A
+    /// dynamic node nothing changes is static: its links rest and it costs
+    /// no step.
+    pub kinematic: Option<Kinematic>,
 }
 
 impl NodeSpec {
+    /// `amount` units of the graph's fill.
     pub fn new(storage: Storage, amount: i128) -> Self {
+        Self::with_contents(storage, Contents::Fill(amount))
+    }
+
+    pub fn with_contents(storage: Storage, contents: Contents) -> Self {
         Self {
             storage,
-            amount,
+            contents,
             approach_width: 0,
-            fixed: false,
+            kinematic: None,
         }
     }
 }
+
+/// What a node holds, as links and definitions need it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum NodeFluid {
+    /// Nothing: no mass and no energy.
+    #[default]
+    Empty,
+    /// One liquid, a whole number of units, at `eps` `2^16` energy quanta
+    /// a unit (a tile's `Uniform` class): `F` units move `F mass_per_unit`
+    /// mass quanta and `F eps 2^16` energy quanta, exactly.
+    One { s: SubstanceId, eps: u64 },
+    /// Anything else: several substances, a carried one, mass under a unit,
+    /// or energy that is not a whole number of quanta a unit.
+    Mixed,
+}
+
+/// The definition a node is held to.
+#[derive(Clone, Debug)]
+enum Hold {
+    Held(Cell),
+    Level(LevelFn),
+}
+
+/// The panic of a link that would move fluid between nodes whose contents
+/// differ (GRAPH.md section 4a).
+const REFUSED: &str = "a graph link carries amounts only";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct LinkSpec {
@@ -95,17 +180,13 @@ pub struct LinkSpec {
     pub opening: u32,
 }
 
-/// The ledger: the total changes only by what boundaries book.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct GraphLedger {
-    pub initial: i128,
-    pub boundary: i128,
-}
-
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct GraphStats {
     pub base_steps: u64,
     pub link_steps: u64,
+    /// Node visits of the steps' phases (each node a due link touches,
+    /// once a step).
+    pub node_steps: u64,
     /// Node-steps on which the outflow limiter scaled a node's fluxes.
     pub limited: u64,
     /// Link-steps whose gravity was capped to the finest rate's budget.
@@ -179,7 +260,8 @@ struct Pending {
     i: usize,
     laws: Vec<Law>,
     lims: Vec<(i128, bool)>,
-    newv: Vec<i128>,
+    /// Each touched node's new amount and what it holds after the apply.
+    newv: Vec<(i128, NodeFluid)>,
     changed: Vec<u32>,
     limited: u64,
 }
@@ -199,11 +281,26 @@ pub struct Graph {
     pub spec: GraphSpec,
     /// Base steps taken.
     pub now: u64,
+    /// The substance table and the fill (`Contents::Fill`, sources and
+    /// edits into an empty node): its substance and energy a unit.
+    table: Arc<Compiled>,
+    fill: (SubstanceId, u64),
     // Nodes.
     pub storage: Vec<Storage>,
-    pub amount: Vec<i128>,
+    /// What each node holds: the authority. `amount` and `fluid` are
+    /// derived from it and written only with it (`set_contents`, `shift`).
+    contents: Vec<Cell>,
+    /// The volume of the liquid parts in units, as a tile derives a
+    /// segment's (`Lanes::liquid_units`).
+    amount: Vec<i128>,
+    fluid: Vec<NodeFluid>,
+    /// The node's fluid is in the columns of its region (`handover`): it
+    /// holds nothing and its links rest.
+    materialised: Vec<bool>,
+    hold: Vec<Option<Hold>>,
+    /// Nodes whose level follows a function, evaluated every base step.
+    level_nodes: Vec<u32>,
     pub approach_width: Vec<i64>,
-    pub fixed: Vec<Option<i128>>,
     pub node_alive: Vec<bool>,
     /// Links of a node, each `link << 1 | side` (side 1: the node is `b`).
     pub node_links: Vec<Vec<u32>>,
@@ -239,7 +336,10 @@ pub struct Graph {
     budget: Vec<Scaled>,
     calendar: BTreeMap<u64, Vec<u32>>,
     pub sources: Vec<Source>,
-    pub ledger: GraphLedger,
+    /// Volume, mass and energy (sensible plus content) at construction and
+    /// what boundaries (sources, reservoirs, edits, hand-overs) booked; the
+    /// tile set's type, so a world's ledger is the two summed.
+    pub ledger: Ledger,
     pub stats: GraphStats,
     consts: Consts,
     scratch: Scratch,
@@ -333,15 +433,26 @@ fn shuffle(v: &mut [u32], seed: u64) {
 }
 
 impl Graph {
-    pub fn new(spec: GraphSpec, nodes: Vec<NodeSpec>, links: &[LinkSpec]) -> Self {
+    /// A graph of `nodes` joined by `links`; `fluid` gives the substance
+    /// table and the fill. Refuses a link between nodes whose contents
+    /// differ (section 4a).
+    pub fn new(spec: GraphSpec, fluid: &Fluid, nodes: Vec<NodeSpec>, links: &[LinkSpec]) -> Self {
         assert!(spec.substep_shift <= 16 && spec.max_rate <= 40);
+        let fill = fluid.table.get(fluid.fill);
+        assert!(fill.phase == substance::Phase::Liquid, "a graph's fill is a liquid");
         let mut g = Self {
             spec,
             now: 0,
+            table: fluid.table.clone(),
+            fill: (fluid.fill, energy::eps_at(fill, fluid.temperature_mk)),
             storage: vec![],
+            contents: vec![],
             amount: vec![],
+            fluid: vec![],
+            materialised: vec![],
+            hold: vec![],
+            level_nodes: vec![],
             approach_width: vec![],
-            fixed: vec![],
             node_alive: vec![],
             node_links: vec![],
             link_a: vec![],
@@ -362,7 +473,7 @@ impl Graph {
             budget: vec![],
             calendar: BTreeMap::new(),
             sources: vec![],
-            ledger: GraphLedger::default(),
+            ledger: Ledger::default(),
             stats: GraphStats::default(),
             consts: Consts::new(spec.substep_shift),
             scratch: Scratch::default(),
@@ -378,21 +489,278 @@ impl Graph {
             g.refresh_budget(l);
         }
         g.ledger.initial = g.total();
+        g.ledger.mass_initial = g.mass();
+        g.ledger.energy_initial = g.energy();
         g.wake_all();
         g
     }
 
+    /// Adds a node as specified. A node whose level follows a function
+    /// starts at the amount below its level at the current base step.
     fn push_node(&mut self, n: NodeSpec) -> u32 {
         assert!(!n.storage.is_empty(), "a node needs a region");
-        assert!(n.amount >= 0);
+        let cell = match n.contents {
+            Contents::Fill(a) => self.fill_cell(a),
+            Contents::Cell(c) => {
+                assert!(
+                    c.parts.windows(2).all(|w| w[0].id < w[1].id) && c.parts.iter().all(|p| p.mass > 0),
+                    "a node's parts ascend by substance and none is empty"
+                );
+                c
+            }
+        };
         let id = self.storage.len() as u32;
-        self.fixed.push(n.fixed.then_some(n.amount));
         self.storage.push(n.storage);
-        self.amount.push(n.amount);
+        self.contents.push(Cell::default());
+        self.amount.push(0);
+        self.fluid.push(NodeFluid::Empty);
+        self.materialised.push(false);
+        self.set_contents(id as usize, cell);
+        self.hold.push(match n.kinematic {
+            None => None,
+            Some(Kinematic::Held) => Some(Hold::Held(self.contents[id as usize].clone())),
+            Some(Kinematic::Level(f)) => {
+                self.level_nodes.push(id);
+                Some(Hold::Level(f))
+            }
+        });
         self.approach_width.push(n.approach_width);
         self.node_alive.push(true);
         self.node_links.push(vec![]);
+        if let Some(Hold::Level(f)) = &self.hold[id as usize] {
+            let target = self.storage[id as usize].volume_floor((f.0)(self.now));
+            let d = target - self.amount[id as usize];
+            let (s, eps) = self.one_or_fill(id as usize, "a kinematic node");
+            self.shift(id as usize, d, s, eps);
+        }
         id
+    }
+
+    // ---------------------------------------------------------------
+    // Contents (section 2a). Every write of a node's contents goes through
+    // `set_contents` or `shift`, which derive the amount and the fluid with
+    // them, so neither can be set on its own.
+
+    /// `a` units of the fill.
+    fn fill_cell(&self, a: i128) -> Cell {
+        assert!(a >= 0, "a negative amount");
+        let (s, eps) = self.fill;
+        let a = a as u128;
+        Cell {
+            parts: if a > 0 {
+                vec![Part {
+                    id: s,
+                    mass: a * u128::from(self.table.get(s).mass_per_unit),
+                }]
+            } else {
+                vec![]
+            },
+            energy: (a * u128::from(eps)) << energy::EPS_SHIFT,
+        }
+    }
+
+    /// The amount (liquid units, as a tile derives a segment's volume) and
+    /// the fluid of contents `c`.
+    fn derive(&self, c: &Cell) -> (i128, NodeFluid) {
+        let t = &*self.table;
+        let v = Lanes::from_cell(c, t, vec![]).liquid_units(t);
+        let fluid = match &c.parts[..] {
+            [] if c.energy == 0 => NodeFluid::Empty,
+            [p] if t.get(p.id).phase == substance::Phase::Liquid
+                && p.mass.is_multiple_of(u128::from(t.get(p.id).mass_per_unit)) =>
+            {
+                let per = (v as u128) << energy::EPS_SHIFT;
+                match u64::try_from(c.energy / per) {
+                    Ok(eps) if c.energy.is_multiple_of(per) => NodeFluid::One { s: p.id, eps },
+                    _ => NodeFluid::Mixed,
+                }
+            }
+            _ => NodeFluid::Mixed,
+        };
+        (v, fluid)
+    }
+
+    /// Replaces node `n`'s contents, deriving its amount and fluid.
+    fn set_contents(&mut self, n: usize, c: Cell) {
+        (self.amount[n], self.fluid[n]) = self.derive(&c);
+        self.contents[n] = c;
+    }
+
+    /// Adds `d` units (negative: removes) of liquid `s` at `eps` to node
+    /// `n`, which is empty or holds that fluid; returns what it booked
+    /// (mass, and energy with the content energy).
+    fn shift(&mut self, n: usize, d: i128, s: SubstanceId, eps: u64) -> Booked {
+        if d == 0 {
+            return Booked::default();
+        }
+        debug_assert!(matches!(self.fluid[n], NodeFluid::Empty) || self.fluid[n] == NodeFluid::One { s, eps });
+        let sub = self.table.get(s);
+        let dm = d * i128::from(sub.mass_per_unit);
+        let de = (d * i128::from(eps)) << energy::EPS_SHIFT;
+        let c = &mut self.contents[n];
+        match c.parts.binary_search_by_key(&s, |p| p.id) {
+            Ok(i) => {
+                let m = c.parts[i].mass as i128 + dm;
+                assert!(m >= 0, "a node gave more than it held");
+                if m == 0 {
+                    c.parts.remove(i);
+                } else {
+                    c.parts[i].mass = m as u128;
+                }
+            }
+            Err(i) => {
+                assert!(dm > 0, "a node gave more than it held");
+                c.parts.insert(
+                    i,
+                    Part {
+                        id: s,
+                        mass: dm as u128,
+                    },
+                );
+            }
+        }
+        c.energy = u128::try_from(c.energy as i128 + de).expect("a node's energy below zero");
+        self.amount[n] += d;
+        self.fluid[n] = if self.amount[n] == 0 {
+            NodeFluid::Empty
+        } else {
+            NodeFluid::One { s, eps }
+        };
+        debug_assert_eq!(self.derive(&self.contents[n]), (self.amount[n], self.fluid[n]));
+        Booked {
+            mass: dm,
+            energy: de + dm * i128::from(sub.energy),
+        }
+    }
+
+    /// The liquid and energy a unit a node gives or takes amounts of: its
+    /// own when it is one liquid, the fill when it is empty. Refuses a
+    /// node with other contents, naming `what` needs it.
+    fn one_or_fill(&self, n: usize, what: &str) -> (SubstanceId, u64) {
+        match self.fluid[n] {
+            NodeFluid::Empty => self.fill,
+            NodeFluid::One { s, eps } => (s, eps),
+            NodeFluid::Mixed => {
+                panic!("{what} moves amounts of one liquid at one energy a unit; node {n} holds other contents")
+            }
+        }
+    }
+
+    /// Volume, mass and energy (sensible plus content) of contents `c`.
+    pub fn cell_totals(&self, c: &Cell) -> (i128, Booked) {
+        (self.derive(c).0, self.mass_energy(c))
+    }
+
+    /// Mass, and energy with content, of contents `c`.
+    fn mass_energy(&self, c: &Cell) -> Booked {
+        let t = &*self.table;
+        let mass: i128 = c.parts.iter().map(|p| p.mass as i128).sum();
+        let content: i128 = c
+            .parts
+            .iter()
+            .map(|p| p.mass as i128 * i128::from(t.get(p.id).energy))
+            .sum();
+        Booked {
+            mass,
+            energy: c.energy as i128 + content,
+        }
+    }
+
+    /// Books a change of volume `v` and `b` at the boundary.
+    fn book(&mut self, v: i128, b: Booked) {
+        self.ledger.boundary += v;
+        self.ledger.mass_boundary += b.mass;
+        self.ledger.energy_boundary += b.energy;
+    }
+
+    /// Restores a held node to its definition's contents, booking the
+    /// difference.
+    fn restore(&mut self, n: usize) {
+        let Some(Hold::Held(c0)) = &self.hold[n] else { return };
+        if *c0 == self.contents[n] {
+            return;
+        }
+        let (b1, b0) = (self.mass_energy(c0), self.mass_energy(&self.contents[n]));
+        let c0 = c0.clone();
+        let v0 = self.amount[n];
+        self.set_contents(n, c0);
+        self.book(
+            self.amount[n] - v0,
+            Booked {
+                mass: b1.mass - b0.mass,
+                energy: b1.energy - b0.energy,
+            },
+        );
+    }
+
+    /// Sets every node whose level follows a function to the amount below
+    /// its level at base step `now`, booking the change at its own fluid.
+    fn apply_levels(&mut self) {
+        for i in 0..self.level_nodes.len() {
+            let n = self.level_nodes[i] as usize;
+            if !self.node_alive[n] {
+                continue;
+            }
+            let Some(Hold::Level(f)) = &self.hold[n] else {
+                unreachable!()
+            };
+            let target = self.storage[n].volume_floor((f.0)(self.now));
+            let d = target - self.amount[n];
+            if d != 0 {
+                let (s, eps) = self.one_or_fill(n, "a kinematic node");
+                let b = self.shift(n, d, s, eps);
+                self.book(d, b);
+                self.wake_node(n, self.now);
+            }
+        }
+    }
+
+    /// The table the graph's contents are counted in.
+    pub fn table(&self) -> &Arc<Compiled> {
+        &self.table
+    }
+
+    /// Node `n`'s contents.
+    pub fn contents(&self, n: usize) -> &Cell {
+        &self.contents[n]
+    }
+
+    /// Node `n`'s amount: the volume of its liquid parts in units.
+    pub fn amount(&self, n: usize) -> i128 {
+        self.amount[n]
+    }
+
+    /// Every node's amount.
+    pub fn amounts(&self) -> &[i128] {
+        &self.amount
+    }
+
+    /// What node `n` holds, as links see it.
+    pub fn fluid(&self, n: usize) -> NodeFluid {
+        self.fluid[n]
+    }
+
+    /// Whether node `n`'s fluid is in the columns of its region.
+    pub fn is_materialised(&self, n: usize) -> bool {
+        self.materialised[n]
+    }
+
+    /// Whether two nodes' contents may share a link: both one liquid at
+    /// the same energy a unit, or either empty.
+    fn compatible(a: NodeFluid, b: NodeFluid) -> bool {
+        match (a, b) {
+            (NodeFluid::Mixed, _) | (_, NodeFluid::Mixed) => false,
+            (NodeFluid::One { .. }, NodeFluid::One { .. }) => a == b,
+            _ => true,
+        }
+    }
+
+    fn refuse(&self, l: usize) -> ! {
+        let (a, b) = (self.link_a[l] as usize, self.link_b[l] as usize);
+        panic!(
+            "{REFUSED}: link {l} joins nodes {a} ({:?}) and {b} ({:?}), whose contents differ (substance, mixture or energy a unit); links move components from f3",
+            self.fluid[a], self.fluid[b]
+        )
     }
 
     fn push_link(&mut self, s: LinkSpec) -> u32 {
@@ -410,6 +778,12 @@ impl Graph {
         }
         assert!(ceiling > floor, "a link's opening must have height");
         let id = self.link_a.len() as u32;
+        if !Self::compatible(self.fluid[a], self.fluid[b]) {
+            panic!(
+                "{REFUSED}: a link between nodes {a} ({:?}) and {b} ({:?}), whose contents differ (substance, mixture or energy a unit), is refused; links move components from f3",
+                self.fluid[a], self.fluid[b]
+            );
+        }
         self.link_a.push(s.a);
         self.link_b.push(s.b);
         self.floor.push(floor);
@@ -472,7 +846,7 @@ impl Graph {
         self.link_a.len()
     }
 
-    /// Exact total amount.
+    /// Exact total amount (liquid volume, units).
     pub fn total(&self) -> i128 {
         self.amount
             .iter()
@@ -482,8 +856,35 @@ impl Graph {
             .sum()
     }
 
+    /// The live nodes' contents' totals: mass, and energy with content.
+    fn totals(&self) -> Booked {
+        let mut b = Booked::default();
+        for (c, &alive) in self.contents.iter().zip(&self.node_alive) {
+            if alive {
+                b += self.mass_energy(c);
+            }
+        }
+        b
+    }
+
+    /// Exact total mass in quanta.
+    pub fn mass(&self) -> i128 {
+        self.totals().mass
+    }
+
+    /// Exact total energy (sensible plus content) in quanta.
+    pub fn energy(&self) -> i128 {
+        self.totals().energy
+    }
+
+    /// The ledger identities: volume, mass and energy each equal their
+    /// initial totals plus what boundaries booked.
     pub fn ledger_holds(&self) -> bool {
-        self.total() == self.ledger.initial + self.ledger.boundary
+        let l = &self.ledger;
+        let b = self.totals();
+        self.total() == l.initial + l.boundary
+            && b.mass == l.mass_initial + l.mass_boundary
+            && b.energy == l.energy_initial + l.energy_boundary
     }
 
     /// The base step's length as `1 / (60 2^S)` s: base steps a second.
@@ -519,9 +920,23 @@ impl Graph {
     pub fn bytes(&self) -> (usize, usize) {
         let n = self.storage.len().max(1);
         let l = self.link_a.len().max(1);
+        use std::mem::size_of;
+        // Contents (a part list and the energy), the derived amount and
+        // fluid, the hold, the flags and the approach width.
+        let fixed = size_of::<Cell>()
+            + size_of::<i128>()
+            + size_of::<NodeFluid>()
+            + size_of::<Option<Hold>>()
+            + size_of::<i64>()
+            + 2;
         let node: usize = self.storage.iter().map(|s| s.bytes()).sum::<usize>()
             + self.node_links.iter().map(|v| 24 + 4 * v.capacity()).sum::<usize>()
-            + n * (16 + 8 + 32 + 1);
+            + self
+                .contents
+                .iter()
+                .map(|c| size_of::<Part>() * c.parts.capacity())
+                .sum::<usize>()
+            + n * fixed;
         let link = l * (4 * 2 + 4 * 2 + 8 * 2 + 4 * 2 + 1 + 16 + 8 + 1 + 1 + 8 + 16 * 2)
             + self.calendar.values().map(|v| 8 * v.capacity()).sum::<usize>();
         (node / n, link / l)
@@ -543,9 +958,14 @@ impl Graph {
     /// Wakes resting link `l` from base step `t0` at the rate the current
     /// levels need, so an oscillation starts at its stable step instead of
     /// ramping up to it (section 5, "Waking").
+    /// A link with a materialised end rests until the node is folded back
+    /// (its water is in columns; step 3c links columns and nodes).
     fn wake(&mut self, l: usize, t0: u64) {
+        let (a, b) = (self.link_a[l] as usize, self.link_b[l] as usize);
+        if self.materialised[a] || self.materialised[b] {
+            return;
+        }
         if self.q[l] == 0 && self.r[l] == 0 {
-            let (a, b) = (self.link_a[l] as usize, self.link_b[l] as usize);
             let (ea, eb) = (
                 self.storage[a].level(self.amount[a]),
                 self.storage[b].level(self.amount[b]),
@@ -932,6 +1352,7 @@ impl Graph {
                 self.apply_sources(k);
             }
             self.now = k + 1;
+            self.apply_levels();
             return None;
         }
         if let GraphSchedule::Shuffled(seed) = schedule {
@@ -1001,6 +1422,7 @@ impl Graph {
                             if sc.node_mark[x as usize] != k {
                                 sc.node_mark[x as usize] = k;
                                 p.touched.push(x);
+                                self.stats.node_steps += 1;
                             }
                         }
                     }
@@ -1072,18 +1494,14 @@ impl Graph {
                 Phase::Apply => {
                     let newv = {
                         let (lim, mark) = (&sc.lim, &sc.link_mark);
-                        par_map(&p.touched[r], threads, |x| {
-                            let mut v = self.amount[x as usize];
-                            for &e in &self.node_links[x as usize] {
-                                let l = (e >> 1) as usize;
-                                if mark[l] == k {
-                                    if e & 1 == 1 { v += lim[l] } else { v -= lim[l] }
-                                }
-                            }
-                            v
-                        })
+                        par_map(&p.touched[r], threads, |x| self.apply_node(x as usize, k, lim, mark))
                     };
-                    p.newv.extend(newv);
+                    for &(v, fl, refused) in &newv {
+                        if let Some(l) = refused {
+                            self.refuse(l);
+                        }
+                        p.newv.push((v, fl));
+                    }
                 }
                 Phase::Links => {
                     for i in r {
@@ -1106,13 +1524,16 @@ impl Graph {
                 Phase::Nodes => {
                     for i in r {
                         let x = p.touched[i] as usize;
-                        let mut v = p.newv[i];
-                        if let Some(fv) = self.fixed[x] {
-                            self.ledger.boundary += fv - v;
-                            v = fv;
+                        let (v, fl) = p.newv[i];
+                        let v0 = self.amount[x];
+                        if let NodeFluid::One { s, eps } = fl {
+                            // A link moves contents, not a boundary: nothing
+                            // is booked.
+                            self.shift(x, v - v0, s, eps);
                         }
-                        if v != self.amount[x] {
-                            self.amount[x] = v;
+                        debug_assert_eq!(self.amount[x], v);
+                        self.restore(x);
+                        if self.amount[x] != v0 {
                             p.changed.push(x as u32);
                         }
                     }
@@ -1148,6 +1569,7 @@ impl Graph {
                             self.apply_sources(k);
                         }
                         self.now = k + 1;
+                        self.apply_levels();
                         Phase::Done
                     }
                 };
@@ -1155,6 +1577,37 @@ impl Graph {
         };
         self.scratch = sc;
         done
+    }
+
+    /// Phase E for node `x`: its new amount, the fluid every amount a link
+    /// moved through it is of, and a link that would move fluid between
+    /// nodes whose contents differ (refused by the caller, outside the
+    /// workers). A node gives only one liquid at one energy a unit, and
+    /// takes only that or into an empty node, so every link moves `F` units
+    /// as `F mass_per_unit` mass quanta and `F eps 2^16` energy quanta.
+    fn apply_node(&self, x: usize, k: u64, lim: &[i128], mark: &[u64]) -> (i128, NodeFluid, Option<usize>) {
+        let mut v = self.amount[x];
+        let mut fl = NodeFluid::Empty;
+        for &e in &self.node_links[x] {
+            let l = (e >> 1) as usize;
+            if mark[l] != k || lim[l] == 0 {
+                continue;
+            }
+            let f = if e & 1 == 1 { lim[l] } else { -lim[l] };
+            v += f;
+            let giver = if lim[l] > 0 { self.link_a[l] } else { self.link_b[l] } as usize;
+            let other = (self.link_a[l] + self.link_b[l]) as usize - x;
+            let moved = self.fluid[giver];
+            let ok = matches!(moved, NodeFluid::One { .. })
+                && Self::compatible(self.fluid[x], moved)
+                && Self::compatible(self.fluid[other], moved)
+                && (fl == NodeFluid::Empty || fl == moved);
+            if !ok {
+                return (v, fl, Some(l));
+            }
+            fl = moved;
+        }
+        (v, fl, None)
     }
 
     fn apply_sources(&mut self, k: u64) {
@@ -1172,9 +1625,11 @@ impl Graph {
                 d = -self.amount[n];
                 acc = 0;
             }
-            if d != 0 && self.fixed[n].is_none() {
-                self.amount[n] += d;
-                self.ledger.boundary += d;
+            // A definition sets its node: a source into it delivers nothing.
+            if d != 0 && self.hold[n].is_none() {
+                let (sub, eps) = self.one_or_fill(n, "a source");
+                let b = self.shift(n, d, sub, eps);
+                self.book(d, b);
                 self.wake_node(n, k + 1);
             } else {
                 d = 0;
@@ -1186,8 +1641,12 @@ impl Graph {
         }
     }
 
-    /// The next base step at which a link or a source is due.
+    /// The next base step at which a link, a source or a level function is
+    /// due.
     pub fn next_due(&self) -> Option<u64> {
+        if !self.level_nodes.is_empty() {
+            return Some(self.now);
+        }
         let l = self.calendar.keys().next().copied();
         let s = self.sources.iter().map(|s| s.next).min();
         match (l, s) {
@@ -1207,7 +1666,11 @@ impl Graph {
         while self.now < end {
             let next_link = self.calendar.keys().next().copied().unwrap_or(u64::MAX);
             let next_src = self.sources.iter().map(|s| s.next).min().unwrap_or(u64::MAX);
-            let due = next_link.min(next_src).max(self.now);
+            let due = if self.level_nodes.is_empty() {
+                next_link.min(next_src).max(self.now)
+            } else {
+                self.now
+            };
             if due >= end {
                 self.now = end;
                 break;
@@ -1224,6 +1687,7 @@ impl Graph {
     /// Adds a source; `rate` from `discharge`.
     pub fn add_source(&mut self, node: u32, rate: i128, period_shift: u8) -> usize {
         self.idle();
+        self.unmaterialised(node as usize, "a source");
         let p = 1u64 << period_shift;
         let next = self.now.div_ceil(p) * p;
         self.sources.push(Source {
@@ -1237,35 +1701,82 @@ impl Graph {
         self.sources.len() - 1
     }
 
-    /// Puts `amount` into a node from outside (booked).
+    /// Refuses an edit of a node whose fluid is in columns.
+    fn unmaterialised(&self, n: usize, what: &str) {
+        assert!(
+            !self.materialised[n],
+            "{what} on node {n}, which is materialised: its fluid is in columns"
+        );
+    }
+
+    /// Puts `amount` units into a node from outside, of its own liquid at its
+    /// own energy a unit (the fill when it is empty); booked.
     pub fn put(&mut self, n: u32, amount: i128) {
         self.idle();
         assert!(amount >= 0);
-        self.amount[n as usize] += amount;
-        self.ledger.boundary += amount;
-        self.wake_node(n as usize, self.now);
+        let n = n as usize;
+        self.unmaterialised(n, "put");
+        let (s, eps) = self.one_or_fill(n, "put");
+        let b = self.shift(n, amount, s, eps);
+        self.book(amount, b);
+        self.wake_node(n, self.now);
     }
 
-    /// Takes up to `amount` from a node (booked); returns what it took.
+    /// Puts any contents into a node from outside (a second substance, heat;
+    /// booked); returns what it booked. A node that then holds a mixture
+    /// refuses to move amounts over its links until f3 (section 4a).
+    pub fn put_contents(&mut self, n: u32, c: &Cell) -> Booked {
+        self.idle();
+        let n = n as usize;
+        self.unmaterialised(n, "put_contents");
+        let v0 = self.amount[n];
+        let sum = add_contents(&self.contents[n], c);
+        self.set_contents(n, sum);
+        let b = self.mass_energy(c);
+        self.book(self.amount[n] - v0, b);
+        self.wake_node(n, self.now);
+        b
+    }
+
+    /// Takes up to `amount` units of a node's liquid (booked); returns what
+    /// it took.
     pub fn take(&mut self, n: u32, amount: i128) -> i128 {
         self.idle();
-        let t = amount.clamp(0, self.amount[n as usize]);
-        self.amount[n as usize] -= t;
-        self.ledger.boundary -= t;
-        self.wake_node(n as usize, self.now);
+        let n = n as usize;
+        self.unmaterialised(n, "take");
+        let t = amount.clamp(0, self.amount[n]);
+        if t > 0 {
+            let (s, eps) = self.one_or_fill(n, "take");
+            let b = self.shift(n, -t, s, eps);
+            self.book(-t, b);
+        }
+        self.wake_node(n, self.now);
         t
     }
 
-    /// Pumps up to `amount` from one node to another; the total is
-    /// unchanged. Returns what moved.
+    /// Pumps up to `amount` units from one node to another; nothing is
+    /// booked. Both must hold, or the receiver be empty of, the same liquid
+    /// at the same energy a unit. Returns what moved.
     pub fn transfer(&mut self, from: u32, to: u32, amount: i128) -> i128 {
         self.idle();
-        let t = amount.clamp(0, self.amount[from as usize]);
-        self.amount[from as usize] -= t;
-        self.amount[to as usize] += t;
-        self.wake_node(from as usize, self.now);
-        self.wake_node(to as usize, self.now);
-        t
+        let (f, t) = (from as usize, to as usize);
+        self.unmaterialised(f, "transfer");
+        self.unmaterialised(t, "transfer");
+        let x = amount.clamp(0, self.amount[f]);
+        if x > 0 {
+            let (s, eps) = self.one_or_fill(f, "transfer");
+            assert!(
+                Self::compatible(self.fluid[t], NodeFluid::One { s, eps }),
+                "{REFUSED}: a transfer from node {f} ({:?}) into node {t} ({:?}), whose contents differ",
+                self.fluid[f],
+                self.fluid[t]
+            );
+            self.shift(f, -x, s, eps);
+            self.shift(t, x, s, eps);
+        }
+        self.wake_node(f, self.now);
+        self.wake_node(t, self.now);
+        x
     }
 
     /// Sets a link's opening (a valve, a gate, a door): Q16 of its width.
@@ -1290,7 +1801,9 @@ impl Graph {
     pub fn add_node(&mut self, spec: NodeSpec) -> u32 {
         self.idle();
         let id = self.push_node(spec);
-        self.ledger.boundary += self.amount[id as usize];
+        let n = id as usize;
+        let b = self.mass_energy(&self.contents[n]);
+        self.book(self.amount[n], b);
         id
     }
 
@@ -1333,20 +1846,29 @@ impl Graph {
         }
     }
 
-    /// Removes a node, its amount moving into `into`, its links removed.
+    /// Removes a node, its contents moving into `into` (masses and energy
+    /// add), its links removed. A node `into` a definition holds is
+    /// restored to it, booking the difference.
     pub fn remove_node(&mut self, n: u32, into: u32) {
         self.idle();
-        assert!(n != into && self.node_alive[into as usize]);
-        let links: Vec<u32> = self.node_links[n as usize].iter().map(|e| e >> 1).collect();
+        let (nu, iu) = (n as usize, into as usize);
+        assert!(n != into && self.node_alive[iu]);
+        self.unmaterialised(nu, "remove_node");
+        self.unmaterialised(iu, "remove_node");
+        let links: Vec<u32> = self.node_links[nu].iter().map(|e| e >> 1).collect();
         for l in links {
             self.remove_link(l);
         }
-        let v = std::mem::take(&mut self.amount[n as usize]);
-        self.amount[into as usize] += v;
-        self.fixed[n as usize] = None;
-        self.node_alive[n as usize] = false;
+        let c = std::mem::take(&mut self.contents[nu]);
+        self.set_contents(nu, Cell::default());
+        let sum = add_contents(&self.contents[iu], &c);
+        self.set_contents(iu, sum);
+        self.restore(iu);
+        self.hold[nu] = None;
+        self.level_nodes.retain(|&x| x != n);
+        self.node_alive[nu] = false;
         self.retarget_sources(n, into);
-        self.wake_node(into as usize, self.now);
+        self.wake_node(iu, self.now);
     }
 
     /// Splits node `n` into two regions whose relations sum to its own (a
@@ -1361,16 +1883,21 @@ impl Graph {
             self.storage[nu],
             "a split's parts must sum to the node"
         );
+        self.unmaterialised(nu, "split");
+        assert!(self.hold[nu].is_none(), "a node a definition sets is not split");
         let level = self.level(nu);
         let v = self.amount[nu];
         let v1 = first.volume_floor(level).min(v);
+        let mut parts = split_contents(&self.contents[nu], &self.table, &[v1 as u128, (v - v1) as u128]).into_iter();
+        let (c1, c2) = (parts.next().unwrap(), parts.next().unwrap());
         let id = self.push_node(NodeSpec {
             storage: second,
-            amount: v - v1,
+            contents: Contents::Cell(c2),
             approach_width: self.approach_width[nu],
-            fixed: false,
+            kinematic: None,
         });
-        self.amount[nu] = v1;
+        self.set_contents(nu, c1);
+        debug_assert_eq!(self.amount[nu], v1);
         self.storage[nu] = first;
         let moving: Vec<u32> = self.node_links[nu]
             .iter()
@@ -1395,10 +1922,19 @@ impl Graph {
     }
 
     /// Merges node `b` into node `a` (a wall between two tanks removed):
-    /// the relations and amounts add; links between them go.
+    /// the relations and contents add; links between them go. A held node
+    /// merged makes the merged node held at the sum of the two nodes'
+    /// definitions (or contents, for a dynamic one).
     pub fn merge(&mut self, a: u32, b: u32) {
         self.idle();
         let (au, bu) = (a as usize, b as usize);
+        self.unmaterialised(au, "merge");
+        self.unmaterialised(bu, "merge");
+        let levelled = |h: &Option<Hold>| matches!(h, Some(Hold::Level(_)));
+        assert!(
+            !levelled(&self.hold[au]) && !levelled(&self.hold[bu]),
+            "a node whose level follows a function is not merged"
+        );
         let between: Vec<u32> = self.node_links[au]
             .iter()
             .map(|e| e >> 1)
@@ -1411,7 +1947,19 @@ impl Graph {
             self.remove_link(l);
         }
         self.storage[au] = self.storage[au].add(&self.storage[bu]);
-        self.amount[au] += std::mem::take(&mut self.amount[bu]);
+        let held = |g: &Self, n: usize| match &g.hold[n] {
+            Some(Hold::Held(c)) => c.clone(),
+            _ => g.contents[n].clone(),
+        };
+        let hold = (self.hold[au].is_some() || self.hold[bu].is_some())
+            .then(|| Hold::Held(add_contents(&held(self, au), &held(self, bu))));
+        let cb = std::mem::take(&mut self.contents[bu]);
+        self.set_contents(bu, Cell::default());
+        let sum = add_contents(&self.contents[au], &cb);
+        self.set_contents(au, sum);
+        self.hold[bu] = None;
+        self.hold[au] = hold;
+        self.restore(au);
         let moving = std::mem::take(&mut self.node_links[bu]);
         for e in moving {
             let l = (e >> 1) as usize;
@@ -1422,17 +1970,66 @@ impl Graph {
             }
             self.node_links[au].push(e);
         }
-        if let Some(fv) = self.fixed[bu].take() {
-            // A reservoir merged into a node makes the node a reservoir of
-            // their sum.
-            self.fixed[au] = Some(match self.fixed[au] {
-                Some(fa) => fa + fv,
-                None => self.amount[au],
-            });
-        }
         self.node_alive[bu] = false;
         self.retarget_sources(b, a);
         self.refresh_node(au);
         self.wake_node(au, self.now);
+    }
+
+    // ---------------------------------------------------------------
+    // Hand-overs (section 11; `handover::materialise`, `fold_back`).
+
+    /// Hands node `n`'s contents out to the caller, which puts them in the
+    /// columns of its region: the node keeps nothing, is marked
+    /// materialised, and its links rest until it is folded back. Books what
+    /// left. Refuses a node a definition sets, one fed by a source and one
+    /// with a link that moves or owes a remainder.
+    pub fn hand_out(&mut self, n: u32) -> Cell {
+        self.idle();
+        let nu = n as usize;
+        assert!(self.node_alive[nu], "node {n} is not alive");
+        self.unmaterialised(nu, "hand_out");
+        assert!(
+            self.hold[nu].is_none(),
+            "node {n} is set by a definition (kinematic) and is not materialised"
+        );
+        assert!(
+            self.sources.iter().all(|s| s.node != n),
+            "node {n} is fed by a source and is not materialised"
+        );
+        for i in 0..self.node_links[nu].len() {
+            let l = (self.node_links[nu][i] >> 1) as usize;
+            assert!(
+                self.q[l] == 0 && self.r[l] == 0,
+                "node {n} is not at rest: link {l} moves or owes a remainder"
+            );
+            // A link woken by a change that has not stepped yet.
+            self.next[l] = UNSCHEDULED;
+        }
+        let c = std::mem::take(&mut self.contents[nu]);
+        let (v, b) = self.cell_totals(&c);
+        self.set_contents(nu, Cell::default());
+        self.materialised[nu] = true;
+        self.book(
+            -v,
+            Booked {
+                mass: -b.mass,
+                energy: -b.energy,
+            },
+        );
+        c
+    }
+
+    /// Takes contents back into materialised node `n` (from the columns of
+    /// its region); books what arrived and wakes its links.
+    pub fn hand_in(&mut self, n: u32, c: Cell) {
+        self.idle();
+        let nu = n as usize;
+        assert!(self.materialised[nu], "node {n} is not materialised");
+        let (v, b) = self.cell_totals(&c);
+        self.set_contents(nu, c);
+        self.materialised[nu] = false;
+        self.book(v, b);
+        self.wake_node(nu, self.now);
     }
 }

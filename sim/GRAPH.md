@@ -18,8 +18,11 @@ library.
 
 ## 1. What the graph is
 
-A **node** is a body of water with a storage relation: a tank, a room, a
-lake basin, an ocean basin, a river reach. It holds an integer amount.
+A **node** is a body of fluid with a storage relation: a tank, a room, a
+lake basin, an ocean basin, a river reach. It holds what a column segment
+holds, the mass of each substance and the sensible energy (section 2a),
+and its amount, the liquid volume its relation reads, is derived from
+those.
 A **link** joins two nodes through an opening: a channel, a pipe, a weir
 crest, a culvert, a door, a valve. It has geometry (floor, optional
 ceiling, width, length, Manning's n, an opening fraction gameplay sets)
@@ -27,8 +30,8 @@ and one dynamic state, its discharge.
 
 Columns resolve water where it is seen and touched. The graph carries it
 everywhere else: rivers between tiles, lakes nobody looks at, the ocean,
-pipe networks, sealed rooms. Hand-overs (section 10) move water between
-the two without losing a unit.
+pipe networks, sealed rooms. Hand-overs (section 11) move a node's
+contents into columns and back without losing a quantum.
 
 ## 2. The storage relation (one owner, two users)
 
@@ -50,7 +53,7 @@ area is an integer, `V` is an integer at every integer height.
 - **Composition.** The area step function of two regions together is the
   sum of theirs, so `V_(P) = sum V_(child)` exactly, and a region without a
   part of it is the difference (`sub` refuses a result that is not a
-  relation). Materialise and fold back (section 10) rely on this.
+  relation). The hand-over's cover check (section 11) relies on this.
 - **Closed bodies.** A crown at `z_c` holding `v_c` closes the relation;
   above it the head rises `K` delta a unit (the Preissmann slot of
   `KERNEL.md` section 6).
@@ -86,6 +89,53 @@ lowers the energy iff the centre of `a`'s top unit is above the centre of
 the unit `b` would receive: `marginal_a(V_a - 1) > marginal_b(V_b)`. Each
 side's level changes by the relation's `rise` at its amount, not by a
 fixed `1/a`. Section 6 builds the graph's rest rule on this.
+
+## 2a. What a node holds
+
+A node holds what a column segment holds: the mass of each substance in
+mass quanta and the sensible energy in energy quanta, a `Cell` (the tiles'
+exchange form, `SUBSTANCES.md` section 7). The contents are the one
+authority. A node's **amount**, the integer its storage relation reads, is
+the volume of its liquid parts in base units, derived from the contents by
+the rule a tile derives a segment's volume by (`Lanes::liquid_units`: each
+liquid's mass over its unit mass, the mass under one unit not counted),
+and cached with them. Every write of a node's contents goes through
+`set_contents` or `shift`, which set the amount and the node's fluid with
+them, and neither field is public: the amount cannot be set on its own.
+
+**The node's fluid** (`NodeFluid`), also derived and cached: `Empty`,
+`One { s, eps }` (one liquid, a whole number of units, at `eps 2^16`
+energy quanta a unit: a tile's `Uniform` class) or `Mixed` (anything
+else). Links and amount edits need it (section 4a).
+
+**The fill.** `Graph::new` takes the tile set's `Fluid`: the substance
+table both tiers count in (one table a world; `materialise` checks the
+pointer) and the fill, the liquid and temperature that `Contents::Fill`,
+sources and edits into an empty node use. `NodeSpec::new(storage,
+amount)` is `amount` units of the fill.
+
+**Three kinds of definition, one mechanism.** A definition (an authored
+pool, a lake, the ocean) is a node.
+
+- **Dynamic** (`kinematic: None`): links, sources, edits and hand-overs
+  change it. A dynamic node nothing changes is **static**: its links rest,
+  no step visits it, and it costs nothing (section 7; gate 4 runs 10,000
+  ticks with no node, link or tile visited).
+- **Held** (`Kinematic::Held`): held at the contents it was built with.
+  After a step's commit changes it, its contents are restored and the
+  difference in volume, mass and energy is booked in the ledger: a sea, a
+  reservoir at a fixed level.
+- **Level** (`Kinematic::Level(f)`): its level is `f(now)`, an integer
+  function of the base step the caller gives (the crate ships no tide
+  model). After every base step its amount is `volume_floor(f(now))` of
+  its own liquid at its own energy a unit (the fill when it is empty), and
+  the change is booked at that composition and temperature. It costs one
+  evaluation a base step, and while one exists every base step is due
+  (`next_due`, `advance`). On a prism of `2^16` units a delta its level is
+  `f` exactly (gate 5).
+
+A definition is not materialised, split or merged with another level
+function; a source into it delivers nothing.
 
 ## 3. Choosing the link law
 
@@ -188,6 +238,25 @@ the same rules. Where it differs: the state is a discharge, not a Courant
 velocity; there is no advection term; friction is Manning, not Chezy; the
 critical-flow cap replaces the Courant clamp; the rest rule is the general
 relation's (section 6).
+
+## 4a. What a link moves
+
+A link carries an amount. It moves contents exactly only between nodes of
+the same fluid: when the giver is `One { s, eps }` and the receiver holds
+the same or nothing, `F` units are `F mass_per_unit(s)` mass quanta and
+`F eps 2^16` energy quanta, so masses and energy follow the amount
+without a remainder and the totals stay exact. A mixture, or two liquids
+at different energies a unit, would need each component's share of the
+flux and the energy flux (the kernel's component rule, `SUBSTANCES.md`
+section 5), which the graph does not have until f3. So every other pair is
+refused with a panic whose message starts "a graph link carries amounts
+only": when the link is built (`Graph::new`, `add_link`), and in a step's
+apply phase when a link would move fluid of a node whose contents changed
+since (`put_contents`, a fold back of columns a second substance was
+poured into). The check runs on the commit thread, not in a worker, so the
+message is the same under every schedule. `transfer` and `put`, `take`
+and sources move amounts in the node's own fluid under the same rule. The
+refusals are temporary: f3 gives links the component rule, and they go.
 
 ## 5. Rates
 
@@ -302,14 +371,21 @@ node it changes. So a link not in the calendar would evaluate to rest:
 skipping it is exact, not an approximation (gate 3's day at rest does no
 link step; gate 2 forces every link awake for 10,000 steps and nothing
 changes). A woken link's rate reads only links that were moving before the
-step, so the wake order changes no bit.
+step, so the wake order changes no bit. A link with a materialised end
+does not wake: the node's fluid is in columns (section 11). The
+`node_steps` counter counts the nodes a base step's phases visit (each
+node a due link touches, once a step); with nothing due it stays put
+(gate 4 of step 3b).
 
 ## 8. Properties
 
 - **Conservation.** Every flux is one integer, subtracted from one node and
-  added to the other. Sources, reservoirs and edits book what crosses the
-  boundary in the ledger: `total = initial + boundary` after every step and
-  every edit (every gate checks it).
+  added to the other, with its mass and energy (section 4a). Sources,
+  definitions, edits and hand-overs book what crosses the boundary in the
+  ledger (the tile set's `Ledger` type): volume, mass and energy each
+  equal their initial total plus what was booked, after every step and
+  every edit (every gate checks it). A world's ledger is the graph's and
+  the tile set's summed (`handover::ledger_holds`).
 - **Positivity.** The outflow limit keeps every amount at or above zero.
 - **Order and thread independence.** Phases A (levels), B (laws), C
   (outgoing sums), D (limits), E (apply) are pure maps of the previous
@@ -323,12 +399,18 @@ step, so the wake order changes no bit.
 ## 9. Change while running
 
 Every edit keeps the ledger and wakes what it can move: `add_node` (its
-water booked), `add_link` (a breach), `remove_link` (its remainder is a
+contents booked), `add_link` (a breach), `remove_link` (its remainder is a
 debt under a unit), `set_opening` (a valve), `remove_node(n, into)` (its
-water and sources go to `into`), `split` (a causeway: the parts' relations
-must sum to the node's; both keep the old level within a unit), `merge`
-(relations and amounts add; a reservoir stays a reservoir), `put`, `take`,
-`transfer`. No edit may run while a sliced step is in progress.
+contents and sources go to `into`), `split` (a causeway: the parts'
+relations must sum to the node's; both keep the old level within a unit,
+and the contents are shared by `split_contents` with the parts' volumes
+as weights), `merge` (relations and contents add; a held node makes the
+merged node held at the sum), `put`, `take` and `transfer` (amounts of the
+node's own fluid), `put_contents` (any contents: a second substance,
+heat), and the hand-overs `hand_out` and `hand_in` (section 11). Edits on
+a materialised node panic. A node a definition sets is not split; a node
+whose level follows a function is not merged. No edit may run while a
+sliced step is in progress.
 
 ## 10. Drainage builder
 
@@ -397,21 +479,86 @@ accumulation it changes, down to the sea.
 
 ## 11. Hand-overs
 
-| Function | When it runs | What it does |
-|---|---|---|
-| `materialise(node_amount, storage, columns)` | A tile wakes over part of a node's region (the player arrives) | Each column takes `floor(area (eta - floor))`; the node keeps the rest under its relation minus the covered prisms; a full cover gives the rounding remainder to the columns by largest fraction. Every unit accounted for. |
-| `fold_back(node_amount, storage, columns, amounts)` | The tile sleeps | Amounts add, relations add: exact inverse. |
-| `reach_into_edge(flux, weights)` | Each step a reach flows into a resident tile | The reach's integer flux into the edge columns by conveyance weight (Hamilton's rule); the parts sum to the flux. |
-| `edge_into_node(face_fluxes)` | Each step a tile drains across its edge | The faces' integer fluxes summed into the node beyond. |
-| `edge_level(columns, amounts)` | Each step a graph link reads a tile edge as a node | The level of the edge columns' summed relation. |
+`handover.rs` moves a node's fluid into the columns of its region and back.
+Step 3b covers a node whole: every column of the region is materialised,
+or none. A node covered in part (the boundary link between columns and a
+node) is step 3c.
 
-**What the tile step must pass.** The integer flux it moved across each
-domain-edge face this step (the graph's ledger needs integers), the edge
-columns' floors, areas and amounts (for `edge_level`), and the conveyance
-weight of each edge face (flow depth times face width) for
-`reach_into_edge`. Order within a step: the tile and graph steps read the
-state before the step; the edge fluxes are exchanged after both, before
-either's next step.
+| Function | What it does |
+|---|---|
+| `materialise(g, n, tiles, columns)` | The node's contents into its columns, well mixed. The node keeps nothing and is marked materialised. |
+| `fold_back(g, n, tiles, columns)` | What the columns hold back into the node, whatever class their tiles became; the columns are emptied. |
+| `split_contents(cell, table, weights)` | Contents shared over parts by volume weights (the columns, or the two sides of `Graph::split`). |
+| `apportion(total, weights)` | Hamilton's rule: the one rule a conserved integer is shared by (also `levels::refine`). |
+| `ledger_holds(g, tiles)` | The world's ledger: the graph's and the tile set's summed. |
+
+**The cover.** The columns are open segments of the tile set, each listed
+once, and the relation of their floors at the level's cell area
+(`Storage::from_cells`, `4^L` units a delta) must equal the node's
+relation. Anything else panics ("a partial cover is refused"). So the
+node's region and its columns hold the same volume below every level, and
+a column's share of the node's volume is its volume below the node's
+level.
+
+**Materialise.** Each column's weight is its exact volume below the
+node's exact level, `(z_k - f) a_k + v - v_k` on the relation's piece `k`
+that holds the amount `v` (the same factor `4^L / a_k` scales every
+weight, so it drops). It is not the level rounded to Q16: a rounded level
+can put two columns two units apart. `split_contents` then shares:
+
+- the liquid volume by the weights (`apportion`), then each liquid in turn
+  by what is left of every column's volume, the last liquid taking the
+  rest, so each column's liquids sum to its volume and each liquid's
+  parts to the node's;
+- carried substances (gases, aerosols) by the columns' volumes, or by the
+  weights when there is no liquid (equal shares for a dry node, whose
+  weights are all zero); mass under one unit by the same weights as its
+  substance's units;
+- the energy by the columns' heat capacities, so every column is at the
+  node's temperature within one energy quantum. One liquid at one energy
+  a unit gives each column exactly its units times that energy.
+
+The columns are written through `TileSet::set_cells`, which puts each tile
+in the Mixed form once, writes its segments and settles it once, so a
+tile takes the class its contents need (one liquid at one energy a unit
+is Uniform), and queues the tile's window (KERNEL.md section 10). The
+graph books what left the node and the tile set what arrived: the same
+integers with opposite signs, so the world's ledger does not move.
+
+**Where the fluid is.** A materialised node is marked, not emptied of its
+relation: its contents are empty (its amount is zero) and the tiles are
+the one place its fluid is. Its relation stays, because the relation is
+the region's geometry, which fold back and the cover check need. Its links
+rest while it is materialised (`wake` skips them) and edits on it panic.
+`hand_out` refuses a node a definition sets, a node a source feeds and a
+node with a link that moves or owes a remainder.
+
+**Rest is kept.** Every wet column's units are within one of its exact
+share, so its amount in level units is `floor(eta) - f` or one more, and
+its head is `floor(eta)` or `floor(eta) + 1`, with `eta` the node's exact
+level in delta. Two heads differ by at most one, which with zero velocity
+and zero remainder is the kernel's rest rule (`KERNEL.md` section 5): no
+link moves. Gate 6 checks the bound and 1,000 steps without a changed bit.
+
+**Fold back.** Only columns at rest fold back: every link touching a
+listed segment has zero velocity, zero last flux, and zero remainder of
+volume, of every lane and of energy (`TileSet::links_at_rest`). Then the
+columns' contents add (masses by substance, the energy; base remainders
+and the energy under one unit are in those integers) and the node takes
+the sum. Nothing is lost, because at rest there is no kinetic energy and
+no fraction in transit. A rule that folded back moving water would lose
+its kinetic energy (`1/2 m u^2`, which the kernel does not hold as
+energy) and the link remainders; refusing is exact, so it is the rule.
+The columns are emptied through `set_cells`: their tiles are Empty, hold
+no component arrays, and sleep after one step.
+
+**A round trip** (materialise, then fold back with nothing between)
+restores the node bit for bit: every mass, the energy, the amount and the
+relation (gate 2).
+
+**Cost.** Both directions are `O(columns)` with one sort of the writes by
+tile; `links_at_rest` visits the listed columns and their `-x` and `-y`
+neighbours only. Nothing is per step.
 
 ## 12. Widths at Earth scale
 
@@ -425,6 +572,8 @@ either's next step.
 | Discharge | Amazon 2e5 m^3/s = 3.75e18 Q32 units a base step (41% of `i64`) | `i128` | its flux at rate 24, 6.3e25, needs `i128` |
 | Gravity product `h dEta T` | `2^43 2^43 2^25` | `u128` | 2^128 |
 | Outflow limit `F V` | both up to 2^90 | 256-bit | exact |
+| A node's mass | world ocean of water: 3.5e23 units at 1e6 quanta a unit = 3.5e29 quanta | `u128` (`Cell`) | 3.4e38 |
+| A node's energy | the same at 20 C: 1.2e9 quanta a unit, 4.3e32 quanta | `u128` (`Cell`) | 3.4e38 |
 
 Gate 10's widths test runs these values through the code paths that hold
 them, in debug (overflow checks on) and release.
@@ -517,6 +666,12 @@ relation pieces. Drainage costs `O(N log N)` to build and, for an edit,
 the cells and nodes whose fill, receiver or accumulation it changes.
 
 ## 15. What this does not do
+
+- Links carry one liquid at one energy a unit; a link that would move a
+  mixture or fluids at different energies a unit panics (section 4a). f3
+  gives links the kernel's component rule.
+- A node is handed over whole; a node covered in part by columns (the
+  boundary link) is step 3c.
 
 - Supercritical flow and hydraulic jumps (no advection; section 3).
 - Approach velocity at a pool's spill (a lake's approach width is zero).

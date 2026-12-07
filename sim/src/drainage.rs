@@ -1125,15 +1125,16 @@ impl Drainage {
     }
 
     /// The fluid graph of this drainage: one node a drainage node (in key
-    /// order, with `amounts`), one link a drainage link. The sea is a
-    /// reservoir when `sea_fixed`.
+    /// order, with `amounts` of `fluid`'s fill), one link a drainage link.
+    /// The sea is held at its amount when `sea_fixed`.
     pub fn graph(
         &self,
         spec: crate::graph::GraphSpec,
+        fluid: &crate::tiles::Fluid,
         amounts: &BTreeMap<Key, i128>,
         sea_fixed: bool,
     ) -> (crate::graph::Graph, Vec<Key>) {
-        use crate::graph::{FULL_OPENING, Graph, LinkSpec, NodeSpec};
+        use crate::graph::{Contents, FULL_OPENING, Graph, Kinematic, LinkSpec, NodeSpec};
         let keys: Vec<Key> = self.nodes.keys().copied().collect();
         let index: BTreeMap<Key, u32> = keys.iter().enumerate().map(|(i, &k)| (k, i as u32)).collect();
         let nodes = keys
@@ -1142,9 +1143,9 @@ impl Drainage {
                 let n = &self.nodes[k];
                 NodeSpec {
                     storage: n.storage.clone(),
-                    amount: amounts.get(k).copied().unwrap_or(0),
+                    contents: Contents::Fill(amounts.get(k).copied().unwrap_or(0)),
                     approach_width: n.approach_width,
-                    fixed: *k == SEA && sea_fixed,
+                    kinematic: (*k == SEA && sea_fixed).then_some(Kinematic::Held),
                 }
             })
             .collect();
@@ -1162,7 +1163,7 @@ impl Drainage {
                 opening: FULL_OPENING,
             })
             .collect();
-        (Graph::new(spec, nodes, &links), keys)
+        (Graph::new(spec, fluid, nodes, &links), keys)
     }
 }
 

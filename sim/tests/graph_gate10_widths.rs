@@ -75,6 +75,7 @@ fn earth_scale_widths() {
                 substep_shift: 0,
                 max_rate,
             },
+            &fluid(),
             nodes.clone(),
             &[link],
         );

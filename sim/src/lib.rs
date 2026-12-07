@@ -20,13 +20,16 @@
 //! - `cell`: the exchange form of a segment's contents, and `Booked`.
 //! - `process`: transitions, decay and reactions in one segment.
 //! - `substance`: the substance table, its validation and compiled form.
-//! - `levels`: the hand-over of amounts between levels.
+//! - `levels`: amounts across levels (split, join, refine, coarsen).
 //! - `storage`: a node's storage relation (level from amount), `GRAPH.md`.
-//! - `graph`: the graph tier: nodes with a storage relation joined by
-//!   local inertial links, stepped at power-of-two rates.
+//! - `graph`: the graph tier: nodes that hold contents (masses by
+//!   substance and energy, the amount derived) under a storage relation,
+//!   joined by local inertial links, stepped at power-of-two rates; static,
+//!   held and level-function definitions.
 //! - `drainage`: the builder of a terrain's drainage graph and its edits.
-//! - `handover`: amounts between graph nodes and columns (materialise,
-//!   fold back).
+//! - `handover`: a whole node's contents into the columns of its region
+//!   and back (materialise, fold back), and `apportion`, the one
+//!   largest-remainder rule.
 //! - `scaled`: scaled integers and exact `a b / c` for the graph tier.
 //! - `units`: the integer units and a level's step constants.
 //! - `fixed`: rounding shifts, reciprocals and wide comparisons.
@@ -58,7 +61,7 @@ pub mod wide;
 
 pub use cell::{Booked, Cell, Part};
 pub use drainage::{Drainage, DrainageSpec, Terrain};
-pub use graph::{Graph, GraphSchedule, GraphSpec, LinkSpec, NodeSpec};
+pub use graph::{Contents, Graph, GraphSchedule, GraphSpec, Kinematic, LevelFn, LinkSpec, NodeFluid, NodeSpec};
 pub use lanes::{Lane, Lanes};
 pub use process::{Effect, react};
 pub use storage::Storage;

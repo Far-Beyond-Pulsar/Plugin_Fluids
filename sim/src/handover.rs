@@ -1,84 +1,32 @@
-//! Hand-overs between a graph node and the columns that cover part of it
-//! (GRAPH.md section 10). Pure functions on amounts: every unit that leaves
-//! one side enters the other.
+//! Hand-overs between a graph node and the columns of a tile set
+//! (GRAPH.md section 11), and the rule every hand-over shares a conserved
+//! integer by ([`apportion`]).
+//!
+//! A node holds what a column segment holds: the mass of each substance and
+//! the sensible energy (`Cell`). Step 3b covers a node whole: every column
+//! of its region is materialised, or none.
+//!
+//! - [`materialise`] moves a node's contents into the columns of its region,
+//!   well mixed: each column gets the node's composition and temperature,
+//!   every part split by [`split_contents`], and the node keeps nothing and
+//!   is marked materialised (the tiles are then the one place its fluid is).
+//! - [`fold_back`] moves what the columns hold back into the node, whatever
+//!   class their tiles became, and frees the columns. The columns must be at
+//!   rest, so no kinetic energy is lost.
+//!
+//! Every quantity that leaves one side enters the other: the graph books the
+//! hand-over in its ledger and the tile set the opposite, so the world's
+//! ledger ([`ledger_holds`]) does not move.
 
-use crate::storage::{LEVEL_SHIFT, Storage};
+use crate::cell::{Cell, Part};
+use crate::graph::Graph;
+use crate::lanes::Lanes;
+use crate::substance::{Compiled, Phase};
+use crate::tiles::TileSet;
+use crate::units::OPEN;
 use crate::wide::mul_div;
-
-/// One column covering part of a node: its floor (delta) and plan area
-/// (units per delta; `4^L` at column level `L`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Cover {
-    pub floor: i32,
-    pub area: i64,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Materialised {
-    /// Each column's amount.
-    pub amounts: Vec<i64>,
-    /// What the node keeps.
-    pub node_amount: i128,
-    /// The node's relation without the covered region.
-    pub node_storage: Storage,
-}
-
-/// The covered region's relation: the columns' prisms summed.
-pub fn covered(columns: &[Cover]) -> Storage {
-    Storage::from_cells(columns.iter().map(|c| (c.floor, c.area)))
-}
-
-/// Fills the columns from the node so each surface is at the node's level.
-///
-/// Each column takes `floor(area (eta - floor))` (its exact share at the
-/// node's level, rounded down), so its surface is within one unit of the
-/// level. The node keeps the rest, and its relation loses the covered
-/// region, so its level is unchanged to within those roundings. If the
-/// columns cover the whole node, the rounding remainder goes to the columns
-/// by largest dropped fraction, ties to the lower index (Hamilton's rule).
-/// The covered region must be a part of the node's (its relation must
-/// subtract); otherwise this panics.
-pub fn materialise(node_amount: i128, storage: &Storage, columns: &[Cover]) -> Materialised {
-    let eta = i128::from(storage.level(node_amount));
-    let rest = storage
-        .sub(&covered(columns))
-        .expect("the columns must cover a part of the node's region");
-    // Each column's exact share at the level, Q16.
-    let exact: Vec<u128> = columns
-        .iter()
-        .map(|c| ((eta - (i128::from(c.floor) << LEVEL_SHIFT)).max(0) * i128::from(c.area)) as u128)
-        .collect();
-    let mut amounts: Vec<i64> = exact
-        .iter()
-        .map(|&x| i64::try_from(x >> LEVEL_SHIFT).expect("a column amount fits i64 (UNITS.md)"))
-        .collect();
-    let taken: i128 = amounts.iter().map(|&a| i128::from(a)).sum();
-    assert!(taken <= node_amount);
-    if rest.is_empty() && node_amount > 0 {
-        // A whole cover: the node's amount by the exact shares.
-        for (a, x) in amounts.iter_mut().zip(apportion(node_amount as u128, &exact)) {
-            *a = x as i64;
-        }
-        return Materialised {
-            amounts,
-            node_amount: 0,
-            node_storage: rest,
-        };
-    }
-    Materialised {
-        amounts,
-        node_amount: node_amount - taken,
-        node_storage: rest,
-    }
-}
-
-/// Returns the columns to the node: amounts add, relations add. A round
-/// trip through `materialise` restores the node exactly.
-pub fn fold_back(node_amount: i128, storage: &Storage, columns: &[Cover], amounts: &[i64]) -> (i128, Storage) {
-    assert_eq!(columns.len(), amounts.len());
-    let sum: i128 = amounts.iter().map(|&a| i128::from(a)).sum();
-    (node_amount + sum, storage.add(&covered(columns)))
-}
+use crate::{Storage, levels};
+use std::sync::Arc;
 
 /// Splits `total` by `weights` (Hamilton's rule, largest remainder): each
 /// part gets `floor(total w_i / W)`, `W` the sum of the weights, and the
@@ -90,9 +38,8 @@ pub fn fold_back(node_amount: i128, storage: &Storage, columns: &[Cover], amount
 /// for any `u128` total and weights whose sum fits `u128`.
 ///
 /// The one rule by which a conserved integer is shared: refinement between
-/// levels (`levels::refine`), a node's amount over the columns that cover
-/// it ([`materialise`]) and a reach's flux over the faces of a tile edge
-/// ([`reach_into_edge`]).
+/// levels (`levels::refine`), a node's contents over its columns and a
+/// node split in two ([`split_contents`]).
 pub fn apportion(total: u128, weights: &[u128]) -> Vec<u128> {
     let n = weights.len();
     if n == 0 {
@@ -125,26 +72,216 @@ pub fn apportion(total: u128, weights: &[u128]) -> Vec<u128> {
     out
 }
 
-/// A reach's flux this step delivered into the columns at a tile edge,
-/// shared by each edge face's conveyance weight (`flow depth x face
-/// width`, the tile's to give).
-pub fn reach_into_edge(flux: i64, weights: &[u64]) -> Vec<i64> {
-    let w: Vec<u128> = weights.iter().map(|&x| u128::from(x)).collect();
-    apportion(u128::from(flux.unsigned_abs()), &w)
-        .into_iter()
-        .map(|x| if flux < 0 { -(x as i64) } else { x as i64 })
+/// A node's contents shared over parts (columns, or the two sides of a
+/// split) by volume weights: what each part's share of the node's liquid
+/// volume is in proportion to (its volume at the node's level, for
+/// columns).
+///
+/// - The liquid volume is apportioned by `weights` first. Then the liquids
+///   in turn, each apportioned by what is left of every part's volume, the
+///   last taking the rest: so each part's liquids sum to its volume exactly
+///   and each liquid's parts to the node's, with every share within the
+///   number of liquids of its exact one (one liquid: exactly the volume's).
+/// - Carried substances (gases, aerosols) follow the parts' volumes; with no
+///   liquid they follow `weights` (equal shares when those are all zero).
+///   Each substance's mass under one unit (`frac`) follows the same weights
+///   as its units.
+/// - The energy is apportioned by the parts' heat capacities, so every part
+///   is at the node's temperature to within one energy quantum. A node of
+///   one liquid at one energy a unit gives each part exactly its units
+///   times that energy: the class stays one liquid at one energy.
+///
+/// Every substance's mass and the energy sum to the node's exactly.
+pub fn split_contents(cell: &Cell, table: &Compiled, weights: &[u128]) -> Vec<Cell> {
+    let n = weights.len();
+    let lanes = Lanes::from_cell(cell, table, vec![]);
+    let liquid = |id| table.get(id).phase == Phase::Liquid;
+    let total: u128 = lanes.liquid_units(table) as u128;
+    let vol = apportion(total, weights);
+    // Units and mass under a unit, per lane and part.
+    let mut units: Vec<Vec<u128>> = Vec::with_capacity(lanes.lanes.len());
+    let mut fracs: Vec<Vec<u128>> = Vec::with_capacity(lanes.lanes.len());
+    let mut left = vol.clone();
+    let mut liquids_left = lanes.lanes.iter().filter(|l| liquid(l.id)).count();
+    for l in &lanes.lanes {
+        if liquid(l.id) {
+            liquids_left -= 1;
+            let u = if liquids_left == 0 {
+                std::mem::take(&mut left)
+            } else {
+                apportion(l.units, &left)
+            };
+            for (r, x) in left.iter_mut().zip(&u) {
+                *r -= x;
+            }
+            fracs.push(apportion(u128::from(l.frac), &vol));
+            units.push(u);
+        } else {
+            let w: &[u128] = if total > 0 { &vol } else { weights };
+            units.push(apportion(l.units, w));
+            fracs.push(apportion(u128::from(l.frac), w));
+        }
+    }
+    debug_assert!(left.iter().all(|&x| x == 0));
+    let mut out: Vec<Cell> = (0..n)
+        .map(|c| Cell {
+            parts: lanes
+                .lanes
+                .iter()
+                .enumerate()
+                .map(|(p, l)| Part {
+                    id: l.id,
+                    mass: units[p][c] * u128::from(table.get(l.id).mass_per_unit) + fracs[p][c],
+                })
+                .filter(|p| p.mass != 0)
+                .collect(),
+            energy: 0,
+        })
+        .collect();
+    let hc: Vec<u128> = out
+        .iter()
+        .map(|c| {
+            c.parts
+                .iter()
+                .map(|p| p.mass * u128::from(table.get(p.id).heat_capacity))
+                .sum()
+        })
+        .collect();
+    for (c, e) in out.iter_mut().zip(apportion(cell.energy, &hc)) {
+        c.energy = e;
+    }
+    out
+}
+
+/// The sum of contents: masses by substance add, energies add.
+pub fn add_contents(a: &Cell, b: &Cell) -> Cell {
+    let mut parts = a.parts.clone();
+    for p in &b.parts {
+        match parts.binary_search_by_key(&p.id, |x| x.id) {
+            Ok(i) => parts[i].mass += p.mass,
+            Err(i) => parts.insert(i, *p),
+        }
+    }
+    parts.retain(|p| p.mass != 0);
+    Cell {
+        parts,
+        energy: a.energy + b.energy,
+    }
+}
+
+/// The relation of a node's columns and each column's volume weight at the
+/// node's amount `v`: proportional to its exact volume below the node's
+/// exact level (not the level rounded to Q16), so a column's share puts its
+/// surface at that level to within one unit. Refuses a cover whose relation
+/// is not the node's (a partial cover, step 3c's boundary link) and a
+/// column that is not an open segment.
+fn region_weights(storage: &Storage, tiles: &TileSet, columns: &[(usize, usize, usize)], v: i128) -> Vec<u128> {
+    let area = i64::try_from(levels::unit(tiles.consts.level)).expect("a column area fits i64");
+    let mut floors = Vec::with_capacity(columns.len());
+    let mut seen = std::collections::HashSet::with_capacity(columns.len());
+    for &(i, j, k) in columns {
+        assert!(seen.insert((i, j, k)), "column ({i}, {j}, {k}) is listed twice");
+        assert_eq!(
+            tiles.cap(i, j, k),
+            i64::from(OPEN),
+            "column ({i}, {j}, {k}) of a node's region must be an open segment"
+        );
+        floors.push(tiles.floor(i, j, k));
+    }
+    let cover = Storage::from_cells(floors.iter().map(|&f| (f, area)));
+    assert!(
+        cover == *storage,
+        "a partial cover is refused: the columns' relation must be the node's (step 3b hands a node over whole)"
+    );
+    if v == 0 {
+        return vec![0; columns.len()];
+    }
+    // The piece holding `v`: the exact level is `z_k + (v - v_k) / a_k`, and
+    // a column of area `4^L` holds `4^L (level - floor)` below it, which is
+    // `4^L / a_k` times `(z_k - floor) a_k + v - v_k`. The weights sum to
+    // `n_k v`, `n_k` the columns under the piece.
+    let segs = storage.segs();
+    let s = segs[segs.partition_point(|s| s.v <= v).max(1) - 1];
+    floors
+        .iter()
+        .map(|&f| {
+            if f > s.z {
+                0
+            } else {
+                (i128::from(s.z - f) * i128::from(s.area) + v - s.v) as u128
+            }
+        })
         .collect()
 }
 
-/// A tile's outflow across a domain edge this step, into the node beyond:
-/// the faces' integer fluxes summed.
-pub fn edge_into_node(face_fluxes: &[i64]) -> i128 {
-    face_fluxes.iter().map(|&f| i128::from(f)).sum()
+/// Materialises node `n` into the columns of its region (segments of
+/// `tiles`), which must cover it whole and hold nothing. Every column gets
+/// the node's composition and temperature ([`split_contents`] by its volume
+/// at the node's exact level); the tiles are written through the set's edit
+/// API (their windows wake) in the class the contents need. The node keeps
+/// nothing and is marked materialised. The graph books what left it and the
+/// tile set what arrived, the same integers.
+///
+/// Refuses a partial cover, a column that holds anything, a node that is
+/// kinematic, fed by a source or has a link that is not at rest, and a
+/// table that is not the tile set's.
+pub fn materialise(g: &mut Graph, n: u32, tiles: &mut TileSet, columns: &[(usize, usize, usize)]) {
+    assert!(Arc::ptr_eq(g.table(), &tiles.table), "a world has one substance table");
+    let nu = n as usize;
+    let weights = region_weights(&g.storage[nu], tiles, columns, g.amount(nu));
+    for &(i, j, k) in columns {
+        assert!(
+            tiles.cell(i, j, k) == Cell::default(),
+            "column ({i}, {j}, {k}) already holds fluid"
+        );
+    }
+    let cell = g.hand_out(n);
+    let parts = split_contents(&cell, &tiles.table, &weights);
+    let writes: Vec<((usize, usize, usize), Cell)> = columns.iter().copied().zip(parts).collect();
+    let (vol, booked) = tiles.set_cells(&writes);
+    let (v, b) = g.cell_totals(&cell);
+    assert_eq!((vol, booked), (v, b), "a hand-over moves every quantity");
 }
 
-/// The level (Q16) a set of edge columns presents to a graph link as one
-/// node: the level of their summed relation at their summed amount.
-pub fn edge_level(columns: &[Cover], amounts: &[i64]) -> i64 {
-    let s = covered(columns);
-    s.level(amounts.iter().map(|&a| i128::from(a)).sum())
+/// Folds the columns of node `n`'s region back into it: what they hold adds
+/// to the node (masses by substance, the energy, base remainders and the
+/// energy under one unit included), whatever class their tiles became, and
+/// the columns are emptied, so their tiles hold nothing and sleep after one
+/// step. The columns must be at rest: every link touching them with no
+/// velocity, flux or remainder, so no kinetic energy is lost and the fold is
+/// exact. Refuses a node that is not materialised, a partial cover and
+/// columns that are not at rest.
+pub fn fold_back(g: &mut Graph, n: u32, tiles: &mut TileSet, columns: &[(usize, usize, usize)]) {
+    assert!(Arc::ptr_eq(g.table(), &tiles.table), "a world has one substance table");
+    let nu = n as usize;
+    assert!(g.is_materialised(nu), "node {n} is not materialised");
+    region_weights(&g.storage[nu], tiles, columns, 0);
+    assert!(
+        tiles.links_at_rest(columns),
+        "fold back needs the columns at rest: a link touching them moves or owes a remainder"
+    );
+    let mut cell = Cell::default();
+    let mut writes = Vec::with_capacity(columns.len());
+    for &(i, j, k) in columns {
+        cell = add_contents(&cell, &tiles.cell(i, j, k));
+        writes.push(((i, j, k), Cell::default()));
+    }
+    let (vol, booked) = tiles.set_cells(&writes);
+    let (v, b) = g.cell_totals(&cell);
+    assert_eq!(
+        (-vol, -booked.mass, -booked.energy),
+        (v, b.mass, b.energy),
+        "a hand-over moves every quantity"
+    );
+    g.hand_in(n, cell);
+}
+
+/// The world's ledger: the graph's and the tile set's together. A hand-over
+/// books the same integers on both sides with opposite signs, so the sum
+/// holds across it as each side's does across a step.
+pub fn ledger_holds(g: &Graph, tiles: &TileSet) -> bool {
+    let (a, b) = (&g.ledger, &tiles.ledger);
+    g.total() + tiles.total() == a.initial + a.boundary + a.converted + b.initial + b.boundary + b.converted
+        && g.mass() + tiles.mass() == a.mass_initial + a.mass_boundary + b.mass_initial + b.mass_boundary
+        && g.energy() + tiles.energy() == a.energy_initial + a.energy_boundary + b.energy_initial + b.energy_boundary
 }
