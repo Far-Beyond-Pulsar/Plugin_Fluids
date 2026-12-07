@@ -152,4 +152,108 @@ mod tests {
             assert_eq!(neg, q);
         }
     }
+
+    /// The 128-bit form of [`energy`]: the same rule, every value in
+    /// `i128`/`u128`.
+    fn energy_wide(eps: u64, v: i32, rho: u64, v_new: i32, enet: i128, gnet: i64, mixed_in: bool) -> (u64, u64) {
+        if !mixed_in && v_new > 0 {
+            let num = i128::from(rho) + i128::from(gnet);
+            if num >= 0 && num < i128::from(v_new) {
+                return (eps, num as u64);
+            }
+        }
+        let e = i128::from(eps) * i128::from(v) + i128::from(rho) + enet + i128::from(gnet);
+        assert!((0..=1i128 << 62).contains(&e));
+        if v_new > 0 {
+            ((e / i128::from(v_new)) as u64, (e % i128::from(v_new)) as u64)
+        } else {
+            (0, e as u64)
+        }
+    }
+
+    /// The step's energy in 64 bits (SUBSTANCES.md section 3) equals the
+    /// 128-bit form at and around `2^62`: a segment at the bound
+    /// (`eps V + rho = 2^62`), inflows from four sources each at the
+    /// bound (`enet` past 64 bits), outflows that bring `E'` back under
+    /// it, the volume flux product `eps F` for `|F| <= V`, and both kinds
+    /// of split (`eps` kept, divided).
+    #[test]
+    fn energy_in_64_bits_is_the_128_bit_value() {
+        const MAX: u64 = crate::energy::MAX_ELU as u64;
+        assert_eq!(MAX, 1 << 62);
+        let mut s = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = || {
+            s ^= s << 13;
+            s ^= s >> 7;
+            s ^= s << 17;
+            s
+        };
+        let mut checked = 0;
+        for i in 0..400_000u64 {
+            // A volume from 1 to i32::MAX, the edges included.
+            let v = match i % 5 {
+                0 => 1,
+                1 => i32::MAX,
+                _ => ((next() >> (33 + next() % 31)) as i32).max(1),
+            };
+            // eps at the bound for v, or below it; rho fills to the bound.
+            let eps_max = MAX / v as u64;
+            let eps = if i % 3 == 0 { eps_max } else { next() % (eps_max + 1) };
+            let rho = match i % 4 {
+                0 => MAX - eps * v as u64,
+                _ => next() % (MAX - eps * v as u64 + 1),
+            };
+            assert!(u128::from(eps) * v as u128 + u128::from(rho) <= u128::from(MAX));
+            // eps F for |F| <= V is the 128-bit product.
+            let f = next() % (v as u64 + 1);
+            assert_eq!(u128::from(eps * f), u128::from(eps) * u128::from(f));
+            // A net that keeps E' in [0, 2^62]: up to four sources at the
+            // bound in, then out again, so the sum passes 2^64 on the way.
+            let e0 = i128::from(eps) * i128::from(v) + i128::from(rho);
+            let target = match i % 6 {
+                0 => i128::from(MAX),
+                1 => 0,
+                2 => i128::from(MAX) - 1,
+                _ => i128::from(next() % (MAX + 1)),
+            };
+            let v_new = match i % 7 {
+                0 => 0,
+                1 => i32::MAX,
+                _ => (next() >> 33) as i32,
+            };
+            // The rho component's net: random, or one that leaves rho in
+            // [0, V') so an unmixed inflow keeps eps.
+            let gnet = if i % 8 == 3 {
+                (next() % v_new.max(1) as u64) as i64 - rho as i64
+            } else {
+                (next() as i64 >> (next() % 64)).clamp(-(1 << 40), 1 << 40)
+            };
+            let enet = target - e0 - i128::from(gnet);
+            let mixed_in = i % 2 == 0;
+            assert_eq!(
+                energy(eps, v, rho, v_new, enet, gnet, mixed_in),
+                energy_wide(eps, v, rho, v_new, enet, gnet, mixed_in),
+                "eps {eps} v {v} rho {rho} v' {v_new} enet {enet} gnet {gnet}"
+            );
+            checked += 1;
+        }
+        assert_eq!(checked, 400_000);
+    }
+
+    /// `E'` one past `2^62` is refused, as the 128-bit form refuses it.
+    #[test]
+    #[should_panic(expected = "a segment's energy left [0, 2^62] ELU")]
+    fn energy_past_2_62_is_refused() {
+        energy(1 << 32, 1 << 30, 0, 7, 1, 0, true);
+    }
+
+    /// Four sources at the bound bring an `enet` past 64 bits; the sum is
+    /// formed in 128 bits and refused, not wrapped into range.
+    #[test]
+    #[should_panic(expected = "a segment's energy left [0, 2^62] ELU")]
+    fn energy_net_past_64_bits_is_refused() {
+        let four = 4 * crate::energy::MAX_ELU as i128;
+        assert!(four > i128::from(u64::MAX));
+        energy(0, 1, 0, 1, four, 0, true);
+    }
 }

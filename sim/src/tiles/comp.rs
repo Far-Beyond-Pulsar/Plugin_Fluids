@@ -997,3 +997,217 @@ pub(super) fn hand_on(win: &mut Window) {
     }
     win.give = give;
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A xorshift stream for the row tests.
+    fn stream(seed: u64) -> impl FnMut() -> u64 {
+        let mut s = seed;
+        move || {
+            s ^= s << 13;
+            s ^= s >> 7;
+            s ^= s << 17;
+            s
+        }
+    }
+
+    /// [`lane_flux_row`] equals [`components::flux`] link by link on the
+    /// same inputs, and its hand-on record equals the record's test.
+    /// Pseudo-random rows with the edge values: zero and the largest
+    /// amounts, `phi` 0 and `2^30`, still, dry and moving links, empty
+    /// lanes, remainders of both signs, liquids that are the whole upwind
+    /// volume.
+    #[test]
+    fn lane_flux_row_is_the_link_flux() {
+        let mut next = stream(0x2545_f491_4f6c_dd1d);
+        const LEN: usize = 38;
+        for round in 0..20_000 {
+            let liquid = round % 2 == 0;
+            let mut sh = [Share::Still; LEN];
+            let (mut aa, mut bb, mut va, mut vb, mut lr) =
+                ([0i32; LEN], [0i32; LEN], [0i32; LEN], [0i32; LEN], [0i32; LEN]);
+            let (mut x0s, mut phis, mut vups, mut ups, mut keeps) =
+                ([0i64; LEN], [0u64; LEN], [0i32; LEN], [true; LEN], [true; LEN]);
+            for i in 0..LEN {
+                let amount = |next: &mut dyn FnMut() -> u64| -> i32 {
+                    match next() % 6 {
+                        0 => 0,
+                        1 => i32::MAX,
+                        2 => 1,
+                        _ => (next() >> (33 + next() % 31)) as i32,
+                    }
+                };
+                // Volumes, and the lane's amounts within them for a liquid.
+                va[i] = amount(&mut next);
+                vb[i] = amount(&mut next);
+                aa[i] = match next() % 4 {
+                    0 => va[i],
+                    1 => 0,
+                    _ => (next() % (va[i] as u64 + 1)) as i32,
+                };
+                bb[i] = match next() % 4 {
+                    0 => vb[i],
+                    1 => 0,
+                    _ => (next() % (vb[i] as u64 + 1)) as i32,
+                };
+                lr[i] = match next() % 4 {
+                    0 => 0,
+                    1 => (next() % (1 << 30)) as i32,
+                    2 => -((next() % (1 << 30)) as i32),
+                    _ => [1, -1, (1 << 30) - 1, 1 - (1 << 30)][(next() % 4) as usize],
+                };
+                sh[i] = match next() % 5 {
+                    0 => Share::Still,
+                    1 => Share::Dry,
+                    _ => {
+                        let up_a = next().is_multiple_of(2);
+                        let v = if up_a { va[i] } else { vb[i] };
+                        let x0 = ((next() % (u64::from(v as u32) << 30).max(1)) as i64).max(0);
+                        Share::Move {
+                            x0: if next().is_multiple_of(2) { x0 } else { -x0 },
+                            up_a,
+                        }
+                    }
+                };
+                (x0s[i], phis[i], vups[i], ups[i], keeps[i]) = match sh[i] {
+                    Share::Move { x0, up_a } => {
+                        let v = if up_a { va[i] } else { vb[i] };
+                        let phi = match next() % 4 {
+                            0 => 0,
+                            1 => 1 << 30,
+                            _ => next() % ((1 << 30) + 1),
+                        };
+                        (x0, phi, v, up_a, true)
+                    }
+                    Share::Still => (0, 0, 0, true, true),
+                    Share::Dry => (0, 0, 0, true, false),
+                };
+            }
+            let (mut lf, mut lfr) = ([0i32; LEN], [0i32; LEN]);
+            let any = lane_flux_row(
+                liquid,
+                (&aa, &bb),
+                (&x0s, &phis, &vups, &ups, &keeps),
+                &lr,
+                (&mut lf, &mut lfr),
+            );
+            let mut any_scalar = false;
+            for i in 0..LEN {
+                let (a_up, v_up) = match sh[i] {
+                    Share::Move { up_a: false, .. } => (bb[i], vb[i]),
+                    _ => (aa[i], va[i]),
+                };
+                let want = components::flux(sh[i], phis[i], a_up, v_up, liquid, aa[i] == 0 && bb[i] == 0, lr[i]);
+                assert_eq!((lf[i], lfr[i]), want, "link {i}: {:?}", sh[i]);
+                let r = lr[i];
+                any_scalar |= r != 0 && (if r > 0 { aa[i] } else { bb[i] }) == 0;
+            }
+            assert_eq!(any, any_scalar);
+        }
+    }
+
+    /// [`limit_rows`] on a window equals the link-by-link form: each lane
+    /// of each grid link touching the tile limited by [`kernel::limit`]
+    /// against its source's outflow (under and over its amount), the
+    /// volume flux the liquid lanes' sum, and the energy with it
+    /// `eps_src F` against the 128-bit product, with `eps V` at and around
+    /// `2^62`.
+    #[test]
+    fn limit_rows_is_the_link_limit() {
+        let mut next = stream(0x8b4f_2a11_93c7_d065);
+        let t = 8;
+        for round in 0..300 {
+            let mut win = Window::new(t);
+            let (w, h) = (win.w, HALO);
+            let n = w * w;
+            let pl = 1 + round % 4;
+            let np = pl + 1;
+            win.pal = (0..pl as u16).collect();
+            win.liq = (0..pl).map(|p| p == 0 || next().is_multiple_of(2)).collect();
+            let (ns_w, nl_w) = (win.v.len(), win.c.len());
+            win.la = vec![0; np * ns_w];
+            win.lo = vec![0; np * ns_w];
+            win.lf = vec![0; np * nl_w];
+            win.lfr = vec![0; np * nl_w];
+            win.eps = vec![0; ns_w];
+            for q in 0..n {
+                let v = (next() >> 34).max(1);
+                win.v[q] = v as i32;
+                let eps_max = (1u64 << 62) / v;
+                win.eps[q] = match next() % 3 {
+                    0 => eps_max,
+                    1 => 0,
+                    _ => next() % (eps_max + 1),
+                };
+                // The lanes' amounts sum to at most the volume, so a
+                // limited volume flux is at most the source's volume.
+                let share = v / np as u64;
+                for p in 0..np {
+                    let a = match next() % 4 {
+                        0 => 0,
+                        1 => share as i32,
+                        _ => (next() % (share + 1)) as i32,
+                    };
+                    win.la[p * ns_w + q] = a;
+                }
+            }
+            for l in 0..2 * n {
+                for p in 0..np {
+                    let f = (next() % (1 << 30)) as i32 >> (next() % 31);
+                    win.lf[p * nl_w + l] = if next().is_multiple_of(2) { f } else { -f };
+                    win.lfr[p * nl_w + l] = (next() % (1 << 30)) as i32 * if next().is_multiple_of(2) { 1 } else { -1 };
+                }
+            }
+            // Each segment's outflow from its four links, as D1 forms it, so
+            // a source's outflow is at least each of its outgoing fluxes and
+            // under or over its amount by the draw.
+            for p in 0..np {
+                for q in w + 1..n - w - 1 {
+                    let lf = &win.lf[p * nl_w..];
+                    win.lo[p * ns_w + q] = kernel::outflow(lf[q]).0
+                        + kernel::outflow(lf[q - 1]).1
+                        + kernel::outflow(lf[n + q]).0
+                        + kernel::outflow(lf[n + q - w]).1;
+                }
+            }
+            let (lf0, lfr0) = (win.lf.clone(), win.lfr.clone());
+            limit_rows::<false>(&mut win, (h - 1, h + t), (h, h + t));
+            limit_rows::<true>(&mut win, (h, h + t), (h - 1, h + t));
+            let mut links = vec![];
+            for y in h..h + t {
+                for x in h - 1..h + t {
+                    let q = y * w + x;
+                    links.push((q, q, q + 1));
+                }
+            }
+            for y in h - 1..h + t {
+                for x in h..h + t {
+                    let q = y * w + x;
+                    links.push((n + q, q, q + w));
+                }
+            }
+            for (l, a, b) in links {
+                let mut f = 0i32;
+                for p in 0..np {
+                    let li = p * nl_w + l;
+                    let want = kernel::limit(
+                        (lf0[li], lfr0[li]),
+                        (win.lo[p * ns_w + a], win.la[p * ns_w + a]),
+                        (win.lo[p * ns_w + b], win.la[p * ns_w + b]),
+                    );
+                    assert_eq!((win.lf[li], win.lfr[li]), want, "link {l} lane {p}");
+                    if p < pl && win.liq[p] {
+                        f += want.0;
+                    }
+                }
+                assert_eq!(win.ff[l], f);
+                let src = if f > 0 { win.eps[a] } else { win.eps[b] };
+                let e = i128::from(src) * i128::from(f.unsigned_abs()) * i128::from(f.signum());
+                assert!(e.unsigned_abs() <= 1 << 62);
+                assert_eq!(i128::from(win.fe[l]), e, "link {l}");
+            }
+        }
+    }
+}

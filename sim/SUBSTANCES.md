@@ -867,11 +867,7 @@ cycles a column-step):
   cost about 570 cycles in heat, about 30 ns more than the estimate's
   share.
 
-What would close the gap, none of which changes a result: the lane loop
-as lane-major rows over the grid (one lane's links at a time, row slices
-as in `dense_links`), and the hand-on only over links whose remainder's
-upwind segment emptied (a list built in phase C). The energy split is
-the exact form of a mixed inflow and stays.
+The gap was closed in round six (9.3).
 
 **Allocations.** A warm step allocates nothing. Every array the step uses
 is a window's, a tile's own (kept with its capacity when the class
@@ -929,6 +925,127 @@ rest rule and the share, so its latency adds to every moving link. The
 option on the table for the vector momentum round,
 `W = tau - tau^2 + tau^3` in Q32 while `tau < 2^-8`, needs no reciprocal
 there; that round decides the form, and this one does not change it.
+
+### 9.3 Round six: the energy in 64 bits, the givers' list, lanes as rows
+
+Three changes, none of which changes a result (every recorded state hash
+is unchanged):
+
+- **The energy in 64 bits** (3df614f). `eps F` is a 64-bit product, the
+  terms of `enet` are summed in 128 bits, and `E'` is split with one
+  64-bit division after its range check (section 3).
+- **The hand-on visits the givers phase C recorded** (0049b67), not every
+  window link and lane (5.3).
+- **Lanes as rows** (44c5f15). Phase C first computes a grid row's
+  per-link values every lane shares (momentum, `x0`, `phi`, the upwind
+  side and volume, whether the link keeps its remainders) into row
+  buffers of the window, then runs each lane over the row
+  (`lane_flux_row`, the flux of 5.2 without branches). D1 sums the
+  outflows over row slices; D2 limits each lane over a row and forms the
+  energy with the volume flux over it (`limit_rows`), then gathers each
+  tile segment's nets from its four links; E applies each lane a row at a
+  time (`kernel::apply_row`). Patches and general links keep the scalar
+  path. Each row form is held to its scalar form on the same inputs:
+  `tiles::comp::tests::lane_flux_row_is_the_link_flux` against
+  `components::flux`, `tiles::comp::tests::limit_rows_is_the_link_limit`
+  against `kernel::limit` and the 128-bit `eps F`, and
+  `kernel::tests::apply_row_is_apply` against `kernel::apply`; the energy
+  by `components::tests::energy_in_64_bits_is_the_128_bit_value` against
+  a 128-bit form at and around `2^62`.
+
+**Expected, written before measuring** (`expected-cost-round6.txt` in the
+baseline folder), from the split profile of 9.1, cycles a column-step:
+
+| Scene | Before | Energy | Hand-on | Rows | Expected |
+|---|---|---|---|---|---|
+| heat | 2010 | -50 | -90 | -420 | 1450 |
+| mixed 2 | 2604 | -10 | -120 | -638 | 1836 |
+| mixed 4 | 3747 | -10 | -190 | -1055 | 2492 |
+
+**A measurement that compared one build with itself.** The first cycle
+runs of this round showed the rows no faster than the hand-on alone. The
+script that builds each commit's copy extracted it with `git archive`,
+which gives the files their commit time, into a target directory the
+copies shared; when only the example was patched, cargo found the
+library's sources older than the library already there and kept it. The
+cycle builds of those runs held one library. The profile builds patch the
+library and were compiled, and they disagreed. The script now touches the
+copy and cleans the package before each build; every exe below was built
+that way.
+
+**Measured.** The stepping thread's cycles (`QueryThreadCycleTime`), steps
+20 to 70 of the throughput scenes, one pinned thread, five interleaved
+rounds of `fa40363` (`B`), 3df614f (`E`), 0049b67 (`H`) and 44c5f15 (`L`)
+(`r6c-cycles.txt`). The machine was at 33 to 100% load from other
+builds. Medians in cycles a column-step, and ratios paired by round:
+
+| Scene | B | E | H | L | E / B | H / E | L / H | L / B |
+|---|---|---|---|---|---|---|---|---|
+| waves (dense, unchanged) | 650 | 646 | 630 | 618 | 0.97 | 0.98 | 0.98 (0.90 to 1.08) | 0.93 |
+| heat | 2230 | 2107 | 2048 | 1480 | 0.97 | 0.97 | 0.72 (0.61 to 0.93) | 0.65 |
+| mixed 2 | 2647 | 2633 | 2491 | 1815 | 1.03 | 0.90 | 0.73 (0.63 to 0.99) | 0.67 |
+| mixed 4 | 3588 | 3523 | 2962 | 2291 | 0.98 | 0.89 | 0.70 (0.65 to 0.98) | 0.64 |
+
+The waves step is the same code in all four, so its spread (0.90 to 1.08)
+is the noise of a run. The rows are faster than the hand-on alone on every
+scene and in every round. Heat ends at 1480 cycles against 1450 expected,
+mixed 2 at 1815 against 1836, mixed 4 at 2291 against 2492. A Heat tile
+now costs 2.40 dense steps (1480 / 618 in the same run), against 3.43
+before (2230 / 650).
+
+**By phase.** Six interleaved rounds of the same three commits with the
+phase timers (`prof_patch2.py`, `prof_split.py`; `r6b-prof.txt`), medians
+in cycles a column-step. The timers add their own cost, so the totals run
+above the table above:
+
+| Phase | heat B | heat H | heat L | mixed 2 B | mixed 2 H | mixed 2 L | mixed 4 B | mixed 4 H | mixed 4 L |
+|---|---|---|---|---|---|---|---|---|---|
+| load, lane list | 166 | 168 | 130 | 190 | 179 | 135 | 229 | 178 | 123 |
+| gather | 187 | 189 | 172 | 331 | 322 | 288 | 480 | 401 | 339 |
+| friction | 85 | 92 | 83 | 104 | 103 | 93 | 133 | 116 | 104 |
+| A | 86 | 90 | 82 | 108 | 104 | 94 | 132 | 118 | 105 |
+| B and C, x links | 511 | 516 | 407 | 568 | 558 | 409 | 705 | 600 | 421 |
+| B and C, y links | 480 | 488 | 389 | 541 | 535 | 396 | 706 | 593 | 412 |
+| hand-on | 120 | 14 | 13 | 151 | 13 | 12 | 221 | 13 | 11 |
+| D1 | 41 | 41 | 30 | 54 | 52 | 36 | 82 | 69 | 46 |
+| D2 | 341 | 343 | 140 | 452 | 436 | 165 | 741 | 612 | 216 |
+| E | 292 | 293 | 168 | 348 | 339 | 186 | 514 | 422 | 200 |
+| whole tile step | 2388 | 2317 | 1685 | 2923 | 2716 | 1878 | 4022 | 3190 | 2039 |
+
+No phase grew from `H` to `L`; every paired difference of a phase the rows
+changed is below zero in every round. The hand-on fell by 107, 137 and 208 cycles (90, 120 and 190 expected) to
+11 to 14: in these scenes almost no link and lane can give.
+D2 fell most (200 to 380 cycles): the link-major form limited each link's
+lanes and scattered each lane's net to both ends; the rows limit a lane's
+row and gather each segment's nets from four row slices. The phase B and C
+part independent of the lanes is about 400 cycles an axis; each quantity
+now adds about 5 cycles an axis there, against about 28 before.
+
+**What vectorised.** From the assembly of `step_comp` (`--emit asm`, the
+release profile, and again with one codegen unit; the SSE2 baseline), loops
+mapped to source lines through their line records:
+
+- `lane_flux_row`, both axes: packed, two links a vector (`pmuludq` for
+  `a_up phi`, `pcmpeqd` and `pcmpgtd` with `pand` and `pandn` for the
+  selects), no calls and no bounds checks in the loop.
+- D1's outflow over a row, D2's gather of each lane's net, `apply_row`, and
+  the summary of the written links: packed.
+- The limit in `limit_rows`: scalar. `kernel::limit` divides when a source
+  gives more than it holds; the loop has no bounds checks.
+- The gather of `enet` (128-bit) and E's sum of the volume and the limited
+  test over the liquid lanes: scalar (SSE2 has no 64-bit compare). Fusing
+  that sum into the apply loop, or the energy pass of `limit_rows` into
+  the energy lane's limit loop, would save an estimated 1 to 3 cycles a
+  column-step, far below the run's noise, so neither was done.
+
+Moving the limit and energy loops of `limit_rows` into two functions of
+their own, for the tests, made the step about 5% slower (four rounds,
+paired 1.05 to 1.06 on every component scene, waves 0.98): the compiler
+laid out the limit loop differently. They stay in `limit_rows`, and the
+test runs `limit_rows` on a window instead.
+
+The flux computes both of its paths (the whole share and `a_up phi`) for
+every link; that is what lets it run two links a vector.
 
 ## 10. What this does not do
 
