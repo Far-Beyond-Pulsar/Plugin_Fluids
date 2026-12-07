@@ -30,7 +30,10 @@ rather than copying rules here.
 
 - Integer only: no float token in the library (`sim/tests/no_floats.rs`).
 - No dependency, no engine type.
-- A step's result does not depend on visiting order or thread count.
+- A step's result does not depend on visiting order or thread count, nor on
+  which tiles sleep: a sleeping tile holds what stepping it would give
+  (`sim/KERNEL.md` section 10). Every write between steps goes through
+  `TileSet::edit_tile`, which wakes the tile's window.
 - Tests assert properties derived from the scheme, with the derivation in the test's header.
 
 ## Key commands

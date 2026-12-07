@@ -28,7 +28,7 @@ is, exactly, in integers (`sim/SUBSTANCES.md`):
 | Module | What |
 |---|---|
 | `kernel` | The column kernel's phases for one link and one segment: heads, momentum with semi-implicit friction, share and carry, outflow, limit, apply |
-| `tiles` | The tile set: storage per tile class (empty, uniform, heat, mixed), the step (`step_dense` for one liquid at one energy, `step_comp` for components), class changes, the process pass, the contents API and the ledgers. Modules: `build` (columns into tiles, window graphs), `schedule` (the step over a tile list, threads, buffer swap), `step` (one tile: dense or component), `window`, `dense`, `comp`, `classes` (settle, Mixed form, process pass), `edit` (writes between steps), `read` (reads, totals, state hash) |
+| `tiles` | The tile set: storage per tile class (empty, uniform, heat, mixed), the step (`step_dense` for one liquid at one energy, `step_comp` for components), class changes, the process pass, the contents API and the ledgers. Modules: `build` (columns into tiles, window graphs), `schedule` (which tiles a step visits: exact skipping and the quiesce policy; the step over a tile list, threads, buffer swap), `step` (one tile: dense or component), `window`, `dense`, `comp`, `classes` (settle, Mixed form, process pass), `edit` (writes between steps, each waking its tile's window), `read` (reads, totals, state hash) |
 | `components` | Phases C to E for components: the fraction `phi`, a component's flux, a link's friction factor, a segment's energy |
 | `energy` | Energy as a component: energy level units, `eps V + rho` |
 | `lanes` | A segment's components as processes and sources see them |
@@ -40,7 +40,9 @@ is, exactly, in integers (`sim/SUBSTANCES.md`):
 
 Gates: `sim/tests/subst_*.rs` (classes, ledgers, processes, transport,
 validation, widths), `sim/tests/friction.rs`, and the kernel gates
-`gate*.rs`, `widths.rs`, `remainders.rs`, `state_hash.rs`. Cost per class:
+`gate*.rs`, `widths.rs`, `remainders.rs`, `state_hash.rs`, and sleep
+(`skip.rs`: skipping gives the same bits, rest costs no tile step, the
+wake bound, the quiesce policy). Cost per class:
 `cargo run --release --example throughput` (water, heat, mixed with 2 and
 4 components).
 

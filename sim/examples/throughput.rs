@@ -18,6 +18,12 @@
 //! - mixed 4: the waves with water, dye and brine in varying parts and a
 //!   carried gas (four components and the energy).
 //!
+//! Each scene runs twice: with every tile stepped (skipping off, the cost
+//! of a column-step) and with skipping on (KERNEL.md section 10), where the
+//! rate counts every column of the world, stepped or not, and the tile
+//! steps a step are reported. On the waves every tile changes every step,
+//! so the difference between the two is the cost of change detection.
+//!
 //! Pin the process to as many cores as threads when measuring.
 
 use fluids_sim::substance::{Phase, SubstanceRow, Table};
@@ -165,23 +171,28 @@ fn grid(scene: Scene) -> TileSet {
     TileSet::new(&GridSpec { nx: N, ny: N, columns }, k, &water())
 }
 
-fn measure(name: &str, mut c: TileSet, steps: u32, threads: usize) {
+fn measure(name: &str, mut c: TileSet, steps: u32, threads: usize, skip: bool) {
+    c.set_skipping(skip);
     let classes = c.class_counts();
     let sched = Schedule::Threads(threads);
     for _ in 0..20 {
         c.step_with(sched);
     }
+    let tiles0 = c.tile_steps();
     let t = Instant::now();
     for _ in 0..steps {
         c.step_with(sched);
     }
     let s = t.elapsed().as_secs_f64();
+    let per_step = (c.tile_steps() - tiles0) as f64 / f64::from(steps);
     assert!(c.ledger_holds());
     let links = c.links();
     let moving = links.iter().filter(|l| l.flux != 0).count();
     let rate = (N * N) as f64 * f64::from(steps) / s;
     println!(
-        "{name:8} {threads} thread(s): {} segments, {} links ({moving} moving), {steps} steps in {s:.3} s: {:.1} M column-steps/s ({:.1} ns a column-step); tile classes (empty, uniform, heat, mixed) {classes:?} at the start, {:?} at the end",
+        "{name:8} {} {threads} thread(s): {per_step:.1} of {} tiles a step, {} segments, {} links ({moving} moving), {steps} steps in {s:.3} s: {:.1} M column-steps/s ({:.1} ns a column-step); tile classes (empty, uniform, heat, mixed) {classes:?} at the start, {:?} at the end",
+        if skip { "skip" } else { "all " },
+        c.tiles.len(),
         c.n_segments(),
         links.len(),
         rate / 1e6,
@@ -197,12 +208,14 @@ fn main() {
         .collect();
     let threads = if threads.is_empty() { vec![1, 2, 4] } else { threads };
     for &n in &threads {
-        measure("moving", grid(Scene::Moving), 200, n);
-        measure("at rest", grid(Scene::Rest), 200, n);
-        measure("caves", grid(Scene::Caves), 200, n);
-        measure("waves", grid(Scene::Waves), 200, n);
-        measure("heat", components(1), 200, n);
-        measure("mixed 2", components(2), 200, n);
-        measure("mixed 4", components(4), 200, n);
+        for skip in [false, true] {
+            measure("moving", grid(Scene::Moving), 200, n, skip);
+            measure("at rest", grid(Scene::Rest), 200, n, skip);
+            measure("caves", grid(Scene::Caves), 200, n, skip);
+            measure("waves", grid(Scene::Waves), 200, n, skip);
+            measure("heat", components(1), 200, n, skip);
+            measure("mixed 2", components(2), 200, n, skip);
+            measure("mixed 4", components(4), 200, n, skip);
+        }
     }
 }

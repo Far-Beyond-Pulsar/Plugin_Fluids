@@ -562,9 +562,10 @@ contiguous runs, each with its own window, and swaps each tile's buffers
 when every tile is done. Any `n` gives the same bits (gate 5).
 
 **Per-tile summary.** Phase E records, for each tile, whether any flux moved
-and the largest `|c|` over its links (`TileSummary`), for step 3's sleep
-and step policy. A tile is at rest exactly when no flux moved and the
-largest `|c|` is zero.
+and the largest `|c|` over its links (`TileSummary`), for the step policy.
+A tile is at rest exactly when no flux moved and the largest `|c|` is
+zero. Which tiles a step visits does not read the summary alone: it
+compares the tile's two buffers (section 10).
 
 ## 9. Widths
 
@@ -658,11 +659,121 @@ kept. A hand-written four-lane form is possible because every product is
 `u32 x u32` (`vpmuludq`, four lanes of AVX2), and is the route to a higher
 rate a core; it is not built.
 
-## 10. What this kernel does not do (later steps)
+## 10. Sleep: exact skipping and the quiesce policy
 
-- **Sleep, levels, the hierarchy**: step 3. The tiles of section 8 are the
-  unit step 3 allocates, frees, puts to sleep and hands to threads; today
-  every tile is awake, and a tile set is one level.
+A tile that would not change is not stepped (`tiles::schedule`). That is
+exact: the result is the result of stepping every tile, bit for bit. A
+policy on top (off by default) ends the slow tail of section 3 early, and
+is not exact.
+
+**Why skipping is exact.** A tile's step is a pure function of its window:
+the state of the tile and of its eight neighbours before the step (the
+halo of section 8 reaches at most one tile, since `T >= H`), and the
+set's fixed inputs (floors, shapes, reservoirs, the level's constants,
+the table). Call a tile *changed* by a step when the step's output differs
+from its input in any bit (amounts, velocities, flux remainders, fluxes,
+the lanes, their remainders, the energy parts, the process remainders,
+the class, the base remainders), or a flux moved on a link it owns, or a
+reservoir booked something. The next step visits the union of the windows
+of the tiles the last step changed and of the tiles an edit touched since,
+in ascending order. Claim: every tile `T` left out holds `step(W(T))`,
+the state stepping it would give.
+
+- The set starts with the windows of the tiles that hold anything (a
+  nonzero value in any array, a class other than the fill's, a
+  reservoir). A tile left out then has a window that holds nothing, all
+  in the fill's class: every opening is dry, so every velocity, remainder
+  and flux stays zero (section 3), and the step maps it to itself.
+- Suppose `T` is left out of step `n + 1`. No tile of `W(T)` changed in
+  step `n` and none was touched, so `W(T)` before step `n + 1` is `W(T)`
+  before step `n`. If `T` was stepped in step `n`, it did not change, so
+  its state is `step(W(T))`. If it was not, it held `step(W(T))` before
+  step `n` by induction, and still does.
+
+Conservation needs one more thing. A link across the border of a stepped
+tile `N` and a skipped tile `Q` is computed by `N` and applied to `N`'s
+column only. Every input of that link lies in `Q`'s window, which did not
+change, and the link's owner did not move a flux in the last step (else
+it changed and `Q`, in its window, would be stepped). So `N` computes the
+zero flux `Q` would. Gate 5 of `tests/skip.rs` holds the total after every
+step through sleep, wake and edits.
+
+**What it costs.** Change detection compares the tile's new buffer with
+its old one (`TileState` equality, then the base remainders), which stops
+at the first difference: a few bytes for a tile that moves, 36 bytes a
+dense column (37 KiB a tile of 32) for one that does not, about 1 % of
+its step. It runs in the tile's thread. Building the next queue costs nine
+marks a changed tile and a sort of the queue. A step of a set with
+nothing awake visits no tile and no per-tile array.
+
+**Writers.** Every write between steps reaches a tile through
+`TileSet::edit_tile`, which queues the tile's window
+(`tests/skip.rs::every_edit_wakes_its_tile` applies each entry point to a
+sleeping set and compares the bits with a set that steps every tile). A
+change of the level's constants or of the table (public fields) is seen
+at the next step and queues every tile that holds anything.
+`set_skipping(false)` steps every tile, as before.
+
+**Order.** The queue is sorted, so the list is the same for any order of
+the previous step, and the result does not depend on the list's order
+anyway (section 8). `Schedule::Order` visits the queued tiles in its
+order; filtering it costs a pass over every tile, which is why it is a
+test schedule.
+
+**The wake bound.** A column's new state reads columns within `H = 3`
+(section 8), so after `k` steps the columns an edit changed lie within
+`3 k` of it, and the tiles of step `k` lie within one tile of the region
+within `3 (k - 1)`. A disturbance is then local in cost as in effect, and
+the tiles sleep again when the state rests, which section 3 bounds.
+
+**The quiesce policy** (`Quiesce { head, speed, steps }`, `None` by
+default; the crate ships no thresholds). Exact rest can take long: section
+3's tail decays as `1 / t` (gate 6's basins rest after 195,051 steps,
+seiches of a few units sloshing at under `5e-4` Courant from step 100,000
+on). A tile is *calm* after a step when every link it owns has a head
+difference after reconstruction (what phase B sees) under `head` delta and
+`|c|` under `speed`. A tile calm for `steps` consecutive steps of its own
+that changed in a step is *quiesced*: the velocities and last fluxes of
+the links it owns are set to zero, it counts as unchanged, and it sleeps.
+The counter belongs to the tile; a step that is not calm and an edit
+restart it, and quiescing does not, so a calm tile woken beside a moving
+one is quiesced again on the step it is woken.
+
+- **Deterministic.** Every decision reads the state after the step, all
+  tiles' decisions are taken before any tile is quiesced, and the act
+  writes only the quiesced tile's own links. So the result does not depend
+  on the order or the thread count.
+- **Remainders are kept.** A link's remainder is part of its ends' amounts
+  in transit (section 5), so setting it to zero would move both ends'
+  effective heads and kick the neighbours' velocities. Setting velocities
+  and fluxes to zero moves no head and only takes kinetic energy out
+  (fluxes only weight the advection, a convex combination). That is what
+  lets the time to sleep be bounded below (gate 6). The brief asked for
+  the remainders to be zeroed too; that is the reason they are not.
+  Amounts, lanes, energy and base remainders are never touched.
+- **A quiesced tile is stepped with its neighbours.** It holds a state its
+  window would change, so a neighbour that is stepped while it is not
+  would compute a nonzero flux on a link they share and apply it to its
+  own column alone. So a held tile (quiesced and not stepped since) is
+  queued whenever a tile it shares a link with is, transitively over held
+  tiles. That is island waking (Box2D, PhysX): an edit beside a quiesced
+  region wakes the region it is connected to through held tiles, for as
+  long as something beside it moves. Exact sleep has no such cost.
+
+What the policy gives up: the result with it on is not the result with it
+off; a quiesced tile may hold head differences under `head` and stops
+flows under `speed` (a slow drainage pauses and restarts at each wake);
+and its region wakes as an island.
+
+**Gates** (`tests/skip.rs`):
+
+GATES_TABLE
+
+## 11. What this kernel does not do (later steps)
+
+- **Definitions, levels, the hierarchy**: the rest of step 3. Tiles sleep
+  (section 10); they are not yet freed into a definition, and a tile set
+  is one level.
 - **Solids answering floors and ceilings**: step 4. The tests build segments
   by hand.
 - **Manning's depth dependence** (`C = h^(1/6) / n`): the law is Chezy
