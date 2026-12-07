@@ -51,17 +51,53 @@ pub(super) struct Window {
     pub(super) rec: Vec<(u64, i32)>,
     pub(super) enet: Vec<i128>,
     pub(super) emix: Vec<bool>,
-    /// Per link: amount in transit (Q16, the liquids' sum), phase C's
-    /// share, and its fraction `phi` (Q30).
+    /// Per lane: its substance's friction factor.
+    pub(super) lfric: Vec<u64>,
+    /// Window lane of each substance of the tile at neighbour slot `i`
+    /// (as [`Tile::nb`]): `map[map_at[i].0..map_at[i].0 + map_at[i].1]`.
+    pub(super) map: Vec<usize>,
+    pub(super) map_at: [(usize, usize); 9],
+    /// Per link: amount in transit (Q16, the liquids' sum) and phase C's
+    /// share.
     pub(super) tq: Vec<i32>,
     pub(super) sh: Vec<Share>,
-    pub(super) phi: Vec<u64>,
     /// Per link stepped in component mode: its endpoints and its
     /// neighbours along its axis (`BACK`, `FWD`), for the hand-on of
-    /// stranded remainders; `done` marks the links phase C ran on.
+    /// stranded remainders; `done` marks the links phase C ran on. The
+    /// dense part holds the grid's values by position, set once
+    /// ([`grid_link`]); a tile's patches and general links overwrite their
+    /// entries and the patches are restored after the hand-on.
     pub(super) ab: Vec<(u32, u32)>,
     pub(super) nbk: Vec<[u32; 2]>,
     pub(super) done: Vec<bool>,
+    /// The process pass's segment and its copy before the step (used on
+    /// the first window only).
+    pub(super) lanes: Lanes,
+    pub(super) before: Lanes,
+}
+
+/// A dense link slot's hand-on entries by position (`l < 2 W^2`): whether
+/// phase C runs on it in component mode (the regions of
+/// [`step_comp`](super::comp::step_comp)), its endpoints, and its
+/// neighbours back and forward along its axis, as [`slots_read`] gives
+/// them.
+pub(super) fn grid_link(l: usize, w: usize) -> (bool, (u32, u32), [u32; 2]) {
+    let n = w * w;
+    let (axis, q) = if l < n { (0u8, l) } else { (1u8, l - n) };
+    let (x, y) = (q % w, q / w);
+    let h = HALO;
+    let t = w - 2 * h;
+    let done = if axis == 0 {
+        (h - 1..h + t + 1).contains(&y) && (h - 2..h + t + 1).contains(&x)
+    } else {
+        (h - 2..h + t + 1).contains(&y) && (h - 1..h + t + 1).contains(&x)
+    };
+    let along = if axis == 0 { 1 } else { w };
+    if !done {
+        return (false, (q as u32, q as u32), [NONE; 2]);
+    }
+    let s = slots_read(q, axis, w);
+    (true, (q as u32, (q + along) as u32), [s[0], s[1]])
 }
 
 impl Window {
@@ -98,12 +134,16 @@ impl Window {
             rec: vec![],
             enet: vec![],
             emix: vec![],
+            lfric: vec![],
+            map: vec![],
+            map_at: [(0, 0); 9],
             tq: vec![],
             sh: vec![],
-            phi: vec![],
-            ab: vec![],
-            nbk: vec![],
-            done: vec![],
+            ab: (0..2 * n).map(|l| grid_link(l, w).1).collect(),
+            nbk: (0..2 * n).map(|l| grid_link(l, w).2).collect(),
+            done: (0..2 * n).map(|l| grid_link(l, w).0).collect(),
+            lanes: Lanes::default(),
+            before: Lanes::default(),
         }
     }
 
@@ -269,29 +309,6 @@ pub(super) fn load(tiles: &[Tile], tile: &Tile, t: usize, win: &mut Window) {
     // neighbour's (its own link is dry, and no phase reads its remainder).
     for &(slot, l) in &g.proxies {
         (win.c[slot as usize], win.f[slot as usize]) = (win.c[l as usize], win.f[l as usize]);
-    }
-}
-
-/// Calls `f(window position, source tile, tile-local column)` for every
-/// dense position of a tile's window (`NONE` outside every tile).
-pub(super) fn sources(tile: &Tile, t: usize, w: usize, mut f: impl FnMut(usize, u32, usize)) {
-    let h = HALO as isize;
-    let ti = t as isize;
-    let side = |g: isize| -> (usize, usize) {
-        if g < 0 {
-            (0, (g + ti) as usize)
-        } else if g >= ti {
-            (2, (g - ti) as usize)
-        } else {
-            (1, g as usize)
-        }
-    };
-    for wy in 0..w {
-        let (dy, ly) = side(wy as isize - h);
-        for wx in 0..w {
-            let (dx, lx) = side(wx as isize - h);
-            f(wy * w + wx, tile.nb[dx + 3 * dy], ly * t + lx);
-        }
     }
 }
 
