@@ -94,13 +94,30 @@ cargo test -p fluids_component -p fluids_plugin
 cargo test -p fluids_sim --release
 ```
 
-`fluids_sim` also builds alone in a clone of this repository (no ancestor declares a workspace):
+### `fluids_sim` alone, without Pulsar-Native
+
+The simulation's suite must run from a clone of this repository with no Pulsar-Native around it, and these
+exact commands must keep working (there is no CI here yet, so they are the check):
 
 ```bash
+git clone --no-checkout https://github.com/Far-Beyond-Pulsar/Plugin_Fluids
+cd Plugin_Fluids
+git sparse-checkout set --no-cone '/*' '!/Cargo.toml'
+git checkout <branch>
 cd sim
 cargo test --release
 cargo run --release --example throughput
 ```
+
+The sparse checkout leaves out the plugin's root manifest. `fluids_sim` has no `[workspace]` of its own,
+so cargo looks above `sim/` for a workspace root; it reads the root manifest, whose `workspace = true`
+dependencies resolve only inside Pulsar-Native, and stops with "failed to find a workspace root". The crate
+cannot declare its own `[workspace]` instead: Pulsar's workspace lists the plugin's root crate
+(`plugins/vendor/fluids`) as a member, cargo counts every crate under a member's directory as a member
+too (an `exclude` does not override that), and a member that is its own workspace root is the error
+"multiple workspace roots found". The root crate stays at the plugin's directory, because every Pulsar
+plugin's root crate is the package beside its `pulsar-plugin.toml`. `sim/Cargo.lock` is the lock of these
+standalone builds.
 
 ### `fluids_sim` modules
 

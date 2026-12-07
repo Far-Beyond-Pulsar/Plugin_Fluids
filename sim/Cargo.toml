@@ -6,9 +6,11 @@ description = "Exact integer fluid state and kernels (columns for liquids)."
 publish = false
 
 # No `[workspace]` here: inside a Pulsar-Native checkout this crate is a member
-# of Pulsar's workspace (`plugins/vendor/fluids/sim`). Alone (`cd sim && cargo
-# test`, in this repository without Pulsar-Native around it) it is its own
-# workspace root, as cargo finds no other above it.
+# of Pulsar's workspace (`plugins/vendor/fluids/sim`); it cannot be a workspace
+# root of its own there, because it sits under the plugin's root crate, a
+# member. Alone, in a clone of this repository that leaves out the root
+# `Cargo.toml` (README, "`fluids_sim` alone"), it is its own workspace root and
+# `Cargo.lock` here is its lock.
 
 [features]
 # Serialisation of the substance table's rows (`substance::Table` and its
