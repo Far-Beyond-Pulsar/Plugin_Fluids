@@ -123,7 +123,7 @@ standalone builds.
 
 | Module | What |
 |---|---|
-| `kernel` | The column kernel's phases for one link and one segment: heads, momentum with semi-implicit friction, share and carry, outflow, limit, apply |
+| `kernel` | The column kernel's phases for one link and one segment: heads, momentum with semi-implicit friction and the settle drag, share and carry, outflow, limit, apply |
 | `tiles` | The tile set: storage per tile class (empty, uniform, heat, mixed), the step (`step_dense` for one liquid at one energy, `step_comp` for components), class changes, the process pass, the contents API and the ledgers. Modules: `build` (columns into tiles, window graphs), `schedule` (which tiles a step visits: exact skipping; the step over a tile list, threads, buffer swap), `step` (one tile: dense or component), `window` (a tile's window and the gathers into it), `dense` (the one-liquid step), `comp` (the component step, by position), `classes` (settle, Mixed form, process pass), `edit` (writes between steps, each waking its tile's window), `read` (reads, totals, state hash) |
 | `components` | Phases C to E for components: the fraction `phi`, a component's flux, a link's friction factor, a segment's energy |
 | `energy` | Energy as a component: energy level units, `eps V + rho` |
@@ -131,13 +131,13 @@ standalone builds.
 | `cell` | The exchange form of a segment's contents (`Cell`, `Part`) and `Booked` |
 | `process` | Transitions, decay and reactions in one segment (`react`) |
 | `substance` | The substance table (rows, transitions, reactions), its validation and compiled form |
-| `levels`, `units` | Amounts across levels (split, join, refine by `apportion`, coarsen); the integer units and a level's step constants |
+| `levels`, `units` | Amounts across levels (split, join, refine by `apportion`, coarsen); the integer units, a level's step constants and the settle drag's settings (`Settle`) |
 | `fixed`, `wide` | Rounding shifts, reciprocals, wide comparisons; 256-bit intermediates |
 | `storage`, `graph` | A node's storage relation (level from amount); the graph tier: nodes that hold contents (masses by substance and energy, the amount derived from them), static, held or following a level function, joined by local inertial links that carry one fluid, stepped at power-of-two rates (`sim/GRAPH.md`) |
 | `drainage`, `handover`, `scaled` | The builder of a terrain's drainage graph and its edits; a whole node's contents into the columns of its region and back (materialise, fold back, exact) and `apportion`, the one largest-remainder rule; scaled integers and exact `a b / c` for the graph tier |
 
 Gates: `sim/tests/subst_*.rs` (classes, ledgers, processes, transport,
-validation, widths), `sim/tests/friction.rs`, and the kernel gates
+validation, widths), `sim/tests/friction.rs`, the settle drag `settle.rs`, and the kernel gates
 `gate*.rs`, `widths.rs`, `remainders.rs`, `state_hash.rs`; the component
 path's recorded hashes `state_hash_components.rs`, the hand-on across
 tile edges through general links `hand_on_general.rs`, a step without

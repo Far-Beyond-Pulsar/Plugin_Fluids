@@ -27,9 +27,9 @@
 
 mod common;
 use common::*;
-use fluids_sim::kernel::{LinkIn, Side, momentum_keep};
+use fluids_sim::kernel::{LinkIn, SERIES_LIMIT, Side, decrement, factor, factor_recip, factor_series, momentum_keep};
 use fluids_sim::units::{C_ONE, friction_factor};
-use fluids_sim::{GridSpec, LevelConsts, SegmentSpec, TileSet};
+use fluids_sim::{GridSpec, LevelConsts, SegmentSpec, Settle, TileSet};
 
 const CHEZY: u32 = 40;
 
@@ -43,10 +43,32 @@ fn physical(k: &LevelConsts, h2: i64, dp: i64) -> f64 {
     f64::from(CHEZY) * (h * s).sqrt() * dt(k) / dx(k.level)
 }
 
-/// The integer fixed point `sqrt(G' / kappa)` (Courant) and its bound:
+/// The relative error of the factor `W` the kernel forms for `tau` (both
+/// Q32) and of `tau` itself, as the bound's `path` sums them: `series`
+/// chooses the form. The reciprocal form: five normalisations (the friction
+/// factor's, `p`'s, the reciprocals of `2 h_bar` and `1 + tau`, `tau`'s own)
+/// of `3 x 2^-31` each, one count of `tau`, `tau`'s shift to the exponent of
+/// the reciprocal of `2^32 + tau`, one count of `W`. The series form: four
+/// normalisations (no reciprocal of `1 + tau`), one count of `tau`, and the
+/// series' `max(1 + t^2, t + 2^32 t^5) = 1 + t^2` counts of `W`
+/// (`t = tau / 2^32 < 2^-7`), which hold every truncation after `tau`.
+fn factor_path(tau_q32: f64, series: bool) -> f64 {
+    let w_q32 = tau_q32 / (1.0 + tau_q32 / 2f64.powi(32));
+    if series {
+        let t = tau_q32 / 2f64.powi(32);
+        4.0 * 3.0 * 2f64.powi(-31) + 1.0 / tau_q32 + (1.0 + t * t) / w_q32
+    } else {
+        let e = (2f64.powi(32) + tau_q32).log2().floor() + 1.0;
+        let norm = 2f64.powf(e - 32.0) / tau_q32;
+        5.0 * 3.0 * 2f64.powi(-31) + 1.0 / tau_q32 + norm + 1.0 / w_q32
+    }
+}
+
+/// The integer fixed point `sqrt(G' / kappa)` (Courant) and its bounds:
 /// `eps_c` from the integer path and the constants' rounding against the
-/// physical value.
-fn fixed_point(k: &LevelConsts, h2: i64, dp: i64, c: f64) -> (f64, f64, f64) {
+/// physical value, with the form the kernel uses at that `tau`; and the
+/// same bound with the reciprocal form (the bound before the series form).
+fn fixed_point(k: &LevelConsts, h2: i64, dp: i64, c: f64) -> (f64, f64, f64, f64) {
     let r = friction_factor(CHEZY);
     let (fm, fe) = k.kf(r);
     // kappa per Courant: Kf / h_bar with Kf = fm / 2^fe per delta.
@@ -55,17 +77,14 @@ fn fixed_point(k: &LevelConsts, h2: i64, dp: i64, c: f64) -> (f64, f64, f64) {
     let cs = (gp / kappa).sqrt();
     let ct = c * 2f64.powi(30);
     let tau_q32 = kappa * c * 2f64.powi(32);
-    let w_q32 = tau_q32 / (1.0 + kappa * c);
-    // tau shifted to the exponent of 2^32 + tau's reciprocal before W.
-    let e = (2f64.powi(32) + tau_q32).log2().floor() + 1.0;
-    let norm = 2f64.powf(e - 32.0) / tau_q32;
-    let path = 5.0 * 3.0 * 2f64.powi(-31) + 1.0 / tau_q32 + norm + 1.0 / w_q32 + 1.0 / ct + 2.0 / (gp * C_ONE as f64);
-    let eps_c = path / 2.0 + 2.0 / (c * C_ONE as f64);
+    let rest = 1.0 / ct + 2.0 / (gp * C_ONE as f64);
+    let eps = |series: bool| (factor_path(tau_q32, series) + rest) / 2.0 + 2.0 / (c * C_ONE as f64);
+    let eps_c = eps(tau_q32 < SERIES_LIMIT as f64);
     // The constants: g62 rounded to nearest, r floored, Kf normalised.
     let g_exact = G * 2f64.powi(48) / (225.0 * f64::from(k.substeps).powi(2));
     let r_exact = G * 2f64.powi(40) / f64::from(CHEZY * CHEZY);
     let consts = ((k.g62 as f64 - g_exact).abs() / g_exact + (r_exact - r as f64) / r_exact + 2f64.powi(-31)) / 2.0;
-    (cs, eps_c, eps_c + consts)
+    (cs, eps_c, eps_c + consts, eps(false) + consts)
 }
 
 #[test]
@@ -111,10 +130,11 @@ fn one_link_settles_at_the_normal_velocity() {
             steps += 1;
         }
         let c = l.c as f64 / C_ONE as f64;
-        let (cs, eps_c, eps) = fixed_point(&k, h2, dp, c);
+        let (cs, eps_c, eps, eps_old) = fixed_point(&k, h2, dp, c);
         let (dfix, dphys) = ((c - cs).abs() / cs, (c - want).abs() / want);
         eprintln!(
-            "friction L{level}: c = {c:.9e} Courant ({:.6} m/s) after {steps} steps; fixed point {cs:.9e} (off {dfix:.2e}, bound {eps_c:.2e}); physical C sqrt(h S) {want:.9e} (off {dphys:.2e}, bound {eps:.2e}){}",
+            "friction L{level}: tau {:.3e}; c = {c:.9e} Courant ({:.6} m/s) after {steps} steps; fixed point {cs:.9e} (off {dfix:.2e}, bound {eps_c:.2e}); physical C sqrt(h S) {want:.9e} (off {dphys:.2e}, bound {eps:.2e}, the reciprocal form's {eps_old:.2e}){}",
+            l.kf.0 as f64 / 2f64.powi(l.kf.1) / (h2 as f64 / 2.0) * c,
             c * dx(level) / dt(&k),
             if hi > 0.0 {
                 format!("; cycle over {} counts", hi - lo)
@@ -189,10 +209,150 @@ fn a_sloped_channel_keeps_the_normal_velocity() {
             }
         }
         let cfix = l.c as f64 / C_ONE as f64;
-        let (_, _, eps) = fixed_point(&k, h2, i64::from(dp), cfix);
+        let (_, _, eps, eps_old) = fixed_point(&k, h2, i64::from(dp), cfix);
         eprintln!(
-            "friction channel L{level}: {cols} columns, {steps} steps, interior within {worst:.2e} of C sqrt(h S) = {want:.6e} Courant (bound {eps:.2e})"
+            "friction channel L{level}: {cols} columns, {steps} steps, interior within {worst:.2e} of C sqrt(h S) = {want:.6e} Courant (bound {eps:.2e}, the reciprocal form's {eps_old:.2e})"
         );
         assert!(worst <= eps, "L{level}: {worst:e}, bound {eps:e}");
+        assert!(eps <= eps_old, "L{level}: the bound grew");
+    }
+}
+
+/// `floor(2^64 x / (2^32 + x))`: the exact factor `W = x / (1 + x)` (both
+/// Q32) in units of `2^-32` of a count, from below by under one unit.
+fn exact_w(x: u64) -> i128 {
+    ((u128::from(x) << 64) / ((1u128 << 32) + u128::from(x))) as i128
+}
+
+/// A xorshift sequence.
+fn xorshift(s: &mut u64) -> u64 {
+    *s ^= *s << 13;
+    *s ^= *s >> 7;
+    *s ^= *s << 17;
+    *s
+}
+
+/// Gate 3 of the momentum round: the two forms of `W = tau / (1 + tau)`
+/// (KERNEL.md section 7), against the exact quotient in 128 bits, in units
+/// of `2^-32` of a count (`d = 2^32 W - exact_w`, so `d - 1 < 2^32 (W -
+/// W_e) <= d`), `t = x / 2^32`:
+///
+/// - series (`x < 2^25`): `W - W_e` in `(-(t + 2^32 t^5), 1 + t^2)` counts;
+/// - reciprocal (`x < 2^32`): `W - W_e` in `(-(2 + 3 x / 2^31), 0]`;
+/// - so at one `x` under `T = 2^25` the series exceeds the reciprocal by
+///   an integer in `[0, 3]` (`3 + 2^-14 + 3 / 64` at `T`, minus `0.134`);
+/// - the decrement `ceil(mag W / 2^32)`, clamped to `[1, mag]`, is within
+///   `(-mag (t + 2^32 t^5) / 2^32, mag (1 + t^2) / 2^32 + 1)` counts of the
+///   exact `mag x / (2^32 + x)`, at least 1 and at most `mag`.
+///
+/// Every `x` within `2^20` of `T`, and a million pseudo-random `(mag, x)`.
+#[test]
+fn the_two_forms_of_the_factor_agree() {
+    let t = SERIES_LIMIT;
+    let (mut s_lo, mut s_hi, mut r_lo, mut d_hi) = (0i128, 0i128, 0i128, 0u64);
+    for x in t - (1 << 20)..t + (1 << 20) {
+        let e = exact_w(x);
+        let x128 = i128::from(x);
+        let r = i128::from(factor_recip(x)) << 32;
+        assert!(
+            r - e <= 0 && r - e > -((2i128 << 32) + 6 * x128),
+            "recip x {x}: {}",
+            r - e
+        );
+        r_lo = r_lo.min(r - e);
+        if x < t {
+            let sv = factor_series(x);
+            let d = (i128::from(sv) << 32) - e;
+            let x5 = (x128.pow(5) >> 96) + 1;
+            assert!(d > -(x128 + x5), "series x {x}: {d}");
+            assert!(d <= (1i128 << 32) + 1 + ((x128 * x128) >> 32), "series x {x}: {d}");
+            assert_eq!(factor(x), sv);
+            let diff = sv as i64 - factor_recip(x) as i64;
+            assert!((0..=3).contains(&diff), "x {x}: series - reciprocal {diff}");
+            d_hi = d_hi.max(diff as u64);
+            (s_lo, s_hi) = (s_lo.min(d), s_hi.max(d));
+        } else {
+            assert_eq!(factor(x), factor_recip(x));
+        }
+    }
+    let mut s = 0x9E37_79B9_7F4A_7C15u64;
+    let (mut m_lo, mut m_hi) = (0f64, 0f64);
+    for _ in 0..1_000_000 {
+        let x = xorshift(&mut s) % (t - 1) + 1;
+        let mag = xorshift(&mut s) >> (3 + xorshift(&mut s) % 61);
+        if mag == 0 {
+            continue;
+        }
+        let dec = decrement(mag, x);
+        assert!((1..=mag).contains(&dec), "mag {mag} x {x}: {dec}");
+        let (m, x128) = (u128::from(mag), u128::from(x));
+        let exact = ((m * x128) << 32) / ((1u128 << 32) + x128);
+        let dd = (i128::from(dec) << 32) - exact as i128;
+        let lo = ((m * x128) >> 32) + ((m * (x128.pow(5) >> 64)) >> 64) + 2;
+        let hi = m + ((m * x128 * x128) >> 64) + (1u128 << 32) + 2;
+        assert!(dd > -(lo as i128) && dd <= hi as i128, "mag {mag} x {x}: {dd}");
+        let units = (m >> 32).max(1) as f64;
+        m_lo = m_lo.min(dd as f64 / units / 2f64.powi(32));
+        m_hi = m_hi.max(dd as f64 / units / 2f64.powi(32));
+    }
+    let c = |v: i128| v as f64 / 2f64.powi(32);
+    eprintln!(
+        "factor forms: series - exact in [{:.4}, {:.4}] counts below 2^-7 (derived (-0.134, 1.0001)); reciprocal - exact down to {:.4} (derived above -2.05 at T); series - reciprocal at most {d_hi} counts (derived 3); decrement - exact in [{m_lo:.3e}, {m_hi:.3e}] counts a 2^32 of mag",
+        c(s_lo),
+        c(s_hi),
+        c(r_lo)
+    );
+}
+
+/// The law is odd in the velocity: the mirrored link (sides swapped, every
+/// velocity and flux negated) gives the negated velocity, bit for bit, with
+/// friction at the series and the reciprocal forms, and with the settle
+/// drag (KERNEL.md section 7) off and on (it reads `|c_old|` and compares
+/// `|c*|` with it). The head drives the link for 1,000 steps, is level for
+/// 4,000, then turns against it for 1,000. Level, the link coasts and
+/// friction slows it under the settle speed, where the drag acts (at level
+/// 8, Chezy's `c / (1 + kappa c t)` takes about 2,500 steps from 1.8 m/s to
+/// 30 mm/s); turned, the flow reverses. A reversal alone may not show the
+/// drag: at level 8 one step's head term is larger than the settle speed,
+/// so the reversing link is never both under it and decelerating.
+#[test]
+fn friction_is_mirror_symmetric() {
+    for ((level, n, h, s), drag) in CASES.into_iter().flat_map(|c| [(c, Settle::OFF), (c, settle(1 << 24))]) {
+        let k = LevelConsts::new(level, n).with_settle(drag);
+        let hd = i64::from(delta(h));
+        let dp = (s * dx(level) / DELTA).round() as i64;
+        let r = friction_factor(CHEZY);
+        let mut c = 0i64;
+        let mut dragged = 0;
+        for step in 0..6000 {
+            let (ha, hb) = match step {
+                0..1000 => (hd + dp, hd),
+                1000..5000 => (hd, hd),
+                _ => (hd, hd + dp),
+            };
+            let l = LinkIn {
+                zf: 0,
+                zc: i32::MAX,
+                a: Side::open(ha as i32, 0),
+                b: Side::open(hb as i32, 0),
+                c,
+                r: 0,
+                flux: 0,
+                nf: [0; 6],
+                nc: [0; 4],
+                kf: k.kf(r),
+            };
+            let m = LinkIn {
+                a: l.b,
+                b: l.a,
+                c: -c,
+                ..l
+            };
+            let (x, y) = (momentum_keep(&l, &k), momentum_keep(&m, &k));
+            assert_eq!((x.0, x.1), (-y.0, y.1), "L{level} {drag:?} step {step}");
+            dragged += usize::from(x != momentum_keep(&l, &LevelConsts::new(level, n)));
+            c = x.0;
+        }
+        assert_eq!(dragged > 0, drag != Settle::OFF, "L{level}: the drag must act when on");
     }
 }
