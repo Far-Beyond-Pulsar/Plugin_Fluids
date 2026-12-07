@@ -1,0 +1,114 @@
+# The substance table the Fluids plugin ships (`pulsar.fluids`), served
+# read-only at `plugins/Fluids/substances/default.substances.toml`.
+#
+# A project's table is every `*.substances.toml` file in the project, in path
+# order, compiled as one. To add substances, write a file of your own beside
+# your assets. To replace this one, copy it into the project, edit the copy and
+# turn off the plugin's project setting "Include the shipped substances"
+# (`include_shipped_substances`). The plugin's README describes the format.
+#
+# Ice is not shipped yet: the simulation has no solid phase yet, and as a
+# carried aerosol, ice would leave the liquid's volume, so a freezing pond
+# would lose its depth instead of floating on it.
+#
+# Every value is an integer in the authored units of the simulation
+# (`sim/SUBSTANCES.md` section 2): densities in g/m^3, heat capacities in
+# mJ/(kg K), energy contents in J/kg, temperatures in mK, diffusion in
+# mm^2/s, Chezy coefficients in m^(1/2)/s, aerosol units in mass quanta of
+# 2^-18 g. Each value names its source.
+#
+# Energy contents are relative to liquid water (0 J/kg). Each other energy
+# follows from a latent heat at its threshold, `L(T) = (h_to - h_from) +
+# (c_to - c_from) T`, rounded to the joule, so the latent heats the
+# transitions state agree with them to under 1 J/kg, which the table's
+# compiler checks.
+
+version = 1
+
+[[substances]]
+name = "water"
+phase = "liquid"
+# 999.975 kg/m^3, the density maximum at 3.98 C (Tanaka et al., Metrologia 38,
+# 2001).
+density_g_m3 = 999_975
+# Bed friction of natural earth channels, Chezy 30 to 90 (Chow, Open-Channel
+# Hydraulics, 1959); 40 for a clean earth bed.
+chezy = 40
+# Molecular self-diffusion is 2.3e-9 m^2/s (Holz et al., PCCP 2, 2000), under
+# one unit of mm^2/s.
+diffusion_mm2_s = 0
+# cp 4181.3 J/(kg K) at 25 C and 0.1 MPa (IAPWS-95, Wagner and Pruss, 2002).
+heat_capacity_mj_kg_k = 4_181_300
+# The reference of every energy content.
+energy_j_kg = 0
+tags = ["wet"]
+
+[[substances]]
+name = "water vapour"
+phase = "gas"
+# Ideal gas at the reference state (273.15 K, 101325 Pa), M = 18.015 g/mol:
+# 803.7 g/m^3.
+density_g_m3 = 804
+chezy = 0
+# Water vapour in air at 273.15 K and 101325 Pa: 2.178e-5 m^2/s (Massman,
+# Atmospheric Environment 32, 1998).
+diffusion_mm2_s = 22
+# Ideal-gas cp 33.596 J/(mol K) at 300 K (NIST-JANAF, Chase 1998) over
+# 18.015 g/mol: 1864.9 J/(kg K).
+heat_capacity_mj_kg_k = 1_865_000
+# Boiling at 373.124 K with L = 2,256,400 J/kg (IAPWS-95):
+# h = 2,256,400 + (4,181.3 - 1,865.0) x 373.124 = 3,120,667.1.
+energy_j_kg = 3_120_667
+
+[[substances]]
+name = "dry air"
+phase = "gas"
+# Ideal gas at the reference state, M = 28.9647 g/mol (US Standard Atmosphere,
+# 1976): 1292.3 g/m^3.
+density_g_m3 = 1_292
+chezy = 0
+# Oxygen in nitrogen at 273 K and 101325 Pa: 1.81e-5 m^2/s (Marrero and
+# Mason, J. Phys. Chem. Ref. Data 1, 1972).
+diffusion_mm2_s = 18
+# cp 1005 J/(kg K) at 300 K (Lemmon et al., J. Phys. Chem. Ref. Data 29, 2000).
+heat_capacity_mj_kg_k = 1_005_000
+energy_j_kg = 0
+tags = ["breathable"]
+
+[[substances]]
+name = "smoke"
+# Soot particles carried by the air.
+phase = "aerosol"
+# Black carbon material density, 1.8 g/cm^3 (Bond and Bergstrom, Aerosol
+# Science and Technology 40, 2006).
+density_g_m3 = 1_800_000
+# 256 mass quanta: 1 mg a unit; a 0.25 m cell resolves 0.1 mg/m^3 through
+# the mass under a unit (sim/SUBSTANCES.md 2.1).
+aerosol_unit_quanta = 256
+chezy = 0
+# Brownian diffusion of a 0.1 um particle in air is 6.8e-10 m^2/s (Hinds,
+# Aerosol Technology, 1999), under one unit of mm^2/s.
+diffusion_mm2_s = 0
+# Graphite, 0.709 J/(g K) at 298 K (CRC Handbook of Chemistry and Physics).
+heat_capacity_mj_kg_k = 709_000
+energy_j_kg = 0
+tags = ["toxic"]
+
+# Water's boiling and condensing at standard pressure. Saturation in air (humidity,
+# dew point) depends on the vapour's partial pressure: that is the air work of
+# phase f4, not a threshold row.
+
+[[transitions]]
+name = "boil"
+from = "water"
+to = "water vapour"
+# The normal boiling point on ITS-90, 99.974 C.
+when = { above = 373_124 }
+latent_j_kg = 2_256_400
+
+[[transitions]]
+name = "condense"
+from = "water vapour"
+to = "water"
+when = { below = 373_124 }
+latent_j_kg = -2_256_400

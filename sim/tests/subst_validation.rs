@@ -1,10 +1,11 @@
 //! Substance gate 6: table validation. Each class of bad row is refused,
-//! and the error names the row and the reason (SUBSTANCES.md section 8.3).
+//! and the error names the row and the reason (SUBSTANCES.md section 8.3),
+//! and references the rows it is about by kind and position (`RowRef`).
 //! Each case starts from the valid sample table and breaks one thing.
 
 mod common;
 use common::*;
-use fluids_sim::substance::{Decay, When};
+use fluids_sim::substance::{Decay, RowRef, When};
 use fluids_sim::{Compiled, Phase, Rate, Table};
 
 fn table() -> Table {
@@ -199,4 +200,76 @@ fn every_error_is_reported_at_once() {
     tb.substances[0].density_g_m3 = 0;
     let errs = tb.compile().unwrap_err();
     assert!(errs.len() >= 3, "{errs:?}");
+}
+
+/// The one error whose reason contains `why`, from a refused `tb`.
+fn error_on(tb: Table, why: &str) -> fluids_sim::TableError {
+    let errs = tb.compile().expect_err("the table should be refused");
+    let mut found = errs.into_iter().filter(|e| e.reason.contains(why));
+    let e = found.next().unwrap_or_else(|| panic!("no '{why}'"));
+    assert!(found.next().is_none(), "one error for '{why}'");
+    e
+}
+
+#[test]
+fn every_error_references_the_rows_it_is_about() {
+    // A row of each kind, by its position in its list.
+    let mut tb = table();
+    tb.substances[0].density_g_m3 = 0;
+    assert_eq!(error_on(tb, "density is zero").rows, [RowRef::Substance(0)]);
+    let mut tb = table();
+    tb.substances.push(row("", Phase::Gas, 1, 1, 0));
+    assert_eq!(error_on(tb, "empty name").rows, [RowRef::Substance(8)]);
+    let mut tb = table();
+    let i = sub(&mut tb, "smoke");
+    tb.substances[i].decay = Some(Decay {
+        rate: Rate(1 << 20),
+        into: Some("ash".into()),
+    });
+    assert_eq!(error_on(tb, "unknown substance 'ash'").rows, [RowRef::Decay(i)]);
+    let mut tb = table();
+    tb.transitions[1].rate = Some(Rate(0));
+    assert_eq!(error_on(tb, "rate is zero").rows, [RowRef::Transition(1)]);
+    let mut tb = table();
+    tb.reactions[0].products[0].1 = 3;
+    assert_eq!(error_on(tb, "mass does not balance").rows, [RowRef::Reaction(0)]);
+    let mut tb = table();
+    tb.substances[0].tags = (0..129).map(|i| format!("t{i}")).collect();
+    assert_eq!(error_on(tb, "distinct tags").rows, [RowRef::Table]);
+
+    // A name three rows share: one error naming all three, in table order.
+    let mut tb = table();
+    let water = tb.substances[0].clone();
+    tb.substances.push(water.clone());
+    tb.substances.insert(3, water);
+    let e = error_on(tb, "duplicate substance name");
+    assert_eq!(e.row, "water");
+    assert_eq!(
+        e.rows,
+        [RowRef::Substance(0), RowRef::Substance(3), RowRef::Substance(9)]
+    );
+    // Unnamed substances are each `empty name`, not a duplicate of each other.
+    let mut tb = table();
+    tb.substances.push(row("", Phase::Gas, 1, 1, 0));
+    tb.substances.push(row("", Phase::Gas, 1, 1, 0));
+    let errs = tb.compile().unwrap_err();
+    assert!(errs.iter().all(|e| e.reason == "empty name"), "{errs:?}");
+    assert_eq!(errs.len(), 2);
+
+    // A cycle: every process row on it.
+    let mut tb = table();
+    tb.transitions[1].when = When::Below(380_000);
+    assert_eq!(
+        error_on(tb, "cycle").rows,
+        [RowRef::Transition(0), RowRef::Transition(1)]
+    );
+    let mut tb = table();
+    let i = sub(&mut tb, "exhaust");
+    tb.substances[i].decay = Some(Decay {
+        rate: Rate(1 << 20),
+        into: Some("fuel".into()),
+    });
+    let errs = tb.compile().unwrap_err();
+    let cycle = errs.iter().find(|e| e.reason.contains("cycle")).expect("a cycle");
+    assert_eq!(cycle.rows, [RowRef::Decay(i), RowRef::Reaction(0)]);
 }
