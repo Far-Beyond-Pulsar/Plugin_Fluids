@@ -31,10 +31,16 @@
 //! `kappa = Kf / h_bar` (`Kf = r 2^(L - 28)` per delta of depth, `r` the
 //! substance's friction factor), so it removes
 //! `kappa c* |c_old| / (1 + kappa |c_old|)` a step. The kernel computes
-//! that from below by under `2^-13` of it while `|c_old| >= c_th` (the
-//! transport velocity's truncation, `2^30 c_th >= 2^14` counts here, and
-//! reciprocals from below within 3 counts in 2^30) and rounds the
-//! decrement up. The static rule (KERNEL.md section 5) zeroes a face
+//! that from below by at most a fraction `eps` of it while `|c_old| >=
+//! c_th` and rounds the decrement up. `eps` (`common::friction_shortfall`)
+//! is the sum of `tau`'s losses (four normalisations of `3 x 2^-31`, one
+//! count of its Q32, one count of the transport velocity) and the series
+//! factor's shortfall (`t + 2^32 t^5` counts of `W`). Near the threshold
+//! `tau` is small: in the basins `tau = kappa c_th` is about 21 counts of
+//! Q32, so `eps` is about 1/21 there; in the chamber about 1/250. (The
+//! bound before the series form took `eps = 2^-13` from the transport
+//! velocity alone, which left out `tau`'s own count and the reciprocal
+//! form's two counts of `W`.) The static rule (KERNEL.md section 5) zeroes a face
 //! whose heads are within its band and whose energy `h_bar c^2 / 2G` is
 //! under half the band, that is `|c| < c_th = sqrt(G band / h_bar)`.
 //! Both get worse as `h_bar` grows and the band shrinks, so over every link
@@ -45,23 +51,25 @@
 //!
 //! Friction alone takes a link's velocity amplitude `A` (the peak of an
 //! oscillation, or a steady speed, at most `C_MAX` = 1/2) down by
-//! `dA/dn <= -beta kappa A^2 / (1 + kappa / 2)`, with `beta = 1` for a
-//! steady flow and `beta = <|sin|^3> = 4 / (3 pi)` for a sinusoidal one. So
-//! `1 / A_n > beta kappa n / (1 + kappa / 2)` whatever the start: after
-//! `N = 3 pi (1 + kappa / 2) (1 + 2^-13) / (4 kappa c_th)` steps every
+//! `dA/dn <= -(1 - eps) beta kappa A^2 / (1 + kappa / 2)`, with `beta = 1`
+//! for a steady flow and `beta = <|sin|^3> = 4 / (3 pi)` for a sinusoidal
+//! one. So `1 / A_n > (1 - eps) beta kappa n / (1 + kappa / 2)` whatever
+//! the start: after
+//! `N = 3 pi (1 + kappa / 2) / (4 kappa c_th (1 - eps))` steps every
 //! amplitude is under `c_th`. The total energy (potential plus kinetic) is
 //! then under half the smallest band on every face, so no one-unit transfer
 //! lowers the potential and every face meets the static rule: the state is
 //! at rest by step `N`. Advection, the outflow limiter and the truncation of
 //! the transport velocity only take energy out, so they shorten the time
 //! and never lengthen it. The assertions use `N` from the run's constants.
-//! Against the explicit decrement this replaced (`kappa c^2`, at least one
-//! count), the bound gains the factor `(1 + kappa / 2)(1 + 2^-13)`, under
-//! `1 + 2^-9` here.
+//! Against the explicit decrement the semi-implicit law replaced (`kappa
+//! c^2`, at least one count), the bound gains the factor
+//! `(1 + kappa / 2) / (1 - eps)`, about 1.05 here.
 //!
 //! What the measured times show. Both scenes rest three to four orders of
-//! magnitude under `N` (chamber 11,657 of 3.97e7, basins 195,051 of 9.37e8;
-//! 19,056 and 198,665 with the explicit decrement this replaced),
+//! magnitude under `N` (chamber 12,114 of 3.99e7, basins 213,744 of
+//! 1.03e9; 11,657 and 195,051 with the reciprocal form of the factor alone,
+//! 19,056 and 198,665 with the explicit decrement),
 //! for two reasons the bound leaves out. It takes the worst link
 //! everywhere, while a link between full segments has a band of `2K` (`K`
 //! 9 and 45 here), so its `c_th` is `sqrt(K)` larger, and its opening is a

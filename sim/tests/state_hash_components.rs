@@ -2,7 +2,11 @@
 //! (`TileSet::state_hash`: classes, the kernel's arrays, base remainders,
 //! every lane and lane remainder, `eps`, `rho`, `erem`, energy and process
 //! remainders, the ledger) recorded at commit 240cff4, before the
-//! component step was restructured.
+//! component step was restructured, and recorded again when friction's
+//! factor took its series form (KERNEL.md section 7): every scene here has
+//! friction (the tables' liquids have Chezy 40 or 25) and every one moves
+//! links with `tau` under the series limit, so every hash changed then.
+//! The frictionless scenes of `state_hash.rs` did not change.
 //!
 //! Scenes: the throughput example's waves at 64 x 64 as Heat tiles and
 //! with 2 and 4 components (brine brings its own friction factor); gate
@@ -39,10 +43,10 @@ fn throughput_scenes_keep_their_bits() {
         200,
         50,
         &[
-            "cb557dc3c59d4d3b",
-            "0ff9b79191a4c6c9",
-            "912aa9810ea17a1d",
-            "e858ff7503d392b4",
+            "cc1e05707b622b0a",
+            "0544c809e67a8b5e",
+            "5429784c667e11be",
+            "9cceaaab251bbf2d",
         ],
     );
     check(
@@ -51,10 +55,10 @@ fn throughput_scenes_keep_their_bits() {
         200,
         50,
         &[
-            "c9e2ab082dc5a4c7",
-            "3e61bb1352489109",
-            "686d29f7788a2da5",
-            "3d6afdeaeb3a381b",
+            "63b81e03e4fcf2ec",
+            "ead5c228dbf62fc8",
+            "95e64ceb99410c77",
+            "d62a8b5671d40e7e",
         ],
     );
     check(
@@ -63,10 +67,10 @@ fn throughput_scenes_keep_their_bits() {
         200,
         50,
         &[
-            "98f0543f2621219c",
-            "1f782495e6f221ab",
-            "70f821d7eaded84a",
-            "f8e6b8222a9e8977",
+            "e31a89424cccbe96",
+            "80fe1d8998df0e3c",
+            "e23806296c988dce",
+            "d4ffcb9af2add64b",
         ],
     );
 }
@@ -78,14 +82,14 @@ fn gate5_mixed_keeps_its_bits() {
         gate5_mixed(LevelConsts::new(0, 2), 16),
         300,
         100,
-        &["90f793832e3c2a61", "f55b71bc4993a3d7", "0686397a4fb1daac"],
+        &["ea8b5db4d010d5c4", "b32e56516aafa078", "f743f6d86c083517"],
     );
     check(
         "gate 5 mixed l2",
         gate5_mixed(LevelConsts::new(2, 2), 7),
         300,
         100,
-        &["12df00ead1fb6d05", "e1bec526b53eb8dd", "cfbc60d30b5c45ce"],
+        &["015e480851943ae3", "a7ad25a9c62a2c1a", "d4ba554ecd0a29d7"],
     );
 }
 
@@ -97,10 +101,10 @@ fn friction_keeps_its_bits() {
         400,
         100,
         &[
-            "d84c011961d1a619",
-            "6c7716d014ce2f2f",
-            "adbcda6a86b335a9",
-            "f1d5c8d2b0d94134",
+            "2502cfaf8720c0a2",
+            "ea7c39fd4dae7602",
+            "6711d7e1b2ff6005",
+            "e9b4578aa53220b4",
         ],
     );
 }

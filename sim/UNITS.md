@@ -196,7 +196,8 @@ builds run the same gates.
 | Accumulator `c + adv - gravity` | `C_MAX`, 2^62 | under 2^63 | `i64` |
 | Friction `p = Kf_m c_t,old` | 2^32 x 2^29 | 2^61, then normalised to 32 bits | `u64` |
 | Friction `p_n y` (reciprocal of `2 h_bar`) | 2^32 x 2^31 | 2^63, then shifted to Q32 `tau`, saturating at 2^62 | `u64` |
-| Friction `W = tau_n y` (reciprocal of `2^32 + tau`) | 2^32 x 2^31 | 2^63, then `>> 30`: Q32, at most 2^32 | `u64` |
+| Friction `W`, series (`tau < 2^25`): `x q` three times | `x < 2^25`, `q <= x` | 2^50, then `>> 32` | `u64` |
+| Friction `W = tau_n y`, reciprocal of `2^32 + tau` (`tau >= 2^25`) | 2^32 x 2^31 | 2^63, then `>> 30`: Q32, at most 2^32 | `u64` |
 | Friction decrement `hi W + ceil(lo W / 2^32)` | `|c*| < 2^61` in halves 2^29, 2^32; `W <= 2^32` | under 2^64 | `u64` |
 | Component `phi` (`x0_n` times the reciprocal of `V`) | 2^32 x 2^31 | 2^63, then shifted to Q30, at most 2^30 | `u64` |
 | Component flux `a phi + r` | 2^31 x 2^30, 2^31 | under 2^62 | `i64` |
@@ -218,7 +219,7 @@ builds run the same gates.
 | Amount, totals | `i32` level units plus a base-unit remainder; `i128` base units | none; exact |
 | Depth | amount over the cell | none at the state's resolution (delta) |
 | Bed, floor, ceiling | `i32` delta | at most delta/2 when authored |
-| Velocity | Q62 Courant accumulator, Q30 transport | gravity rounded to 2^-63 a step with `G` to 6.8e-7 relative at most; advection weights under exact by at most 2^-28 relative, the update truncated toward zero; friction's factor `W` under exact by under 2^-27 relative plus a count each of `tau` and `W` in Q32, the decrement then rounded up (the steady velocity within 2.6e-6 relative at level 0, 2.8e-8 at level 8, 1e-8 at level 17: KERNEL.md section 7) |
+| Velocity | Q62 Courant accumulator, Q30 transport | gravity rounded to 2^-63 a step with `G` to 6.8e-7 relative at most; advection weights under exact by at most 2^-28 relative, the update truncated toward zero; friction's `tau` under exact by four normalisations and a count, its factor `W` within `(-0.134, 1.0001)` counts of the exact quotient by the series while `tau < 2^-7`, else under it by up to `2 + 3 tau / 2^31` counts by the reciprocal, the decrement then rounded up (the steady velocity within 1.3e-6 relative at level 0, 2.8e-8 at level 8, 1e-8 at level 17: KERNEL.md section 7) |
 | Amount in transit | Q16 | under 2^-17 of a unit a link |
 | Delivered flux | integer, with a Q30 remainder | under one unit at any time, against the exact time integral of `h c_t` |
 | Time | step count | none |

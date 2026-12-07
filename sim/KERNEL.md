@@ -298,17 +298,27 @@ spread of two equalised basins and reports it against this bound.
 
 **Every state comes to rest, by a bound.** No state moves for ever:
 semi-implicit Chezy friction (section 7) takes `kappa c* |c_old| / (1 +
-kappa |c_old|)` a step (`kappa = Kf / h_bar`), computed from below by under
-`2^-13` of it near the threshold and rounded up to at least one count while
-`c != 0`, and advection and the limiter only remove energy. Friction alone
-brings any amplitude under `c_th = sqrt(G band / h_bar)`, the static
-rule's threshold, within `N = 3 pi (1 + kappa / 2) (1 + 2^-13) / (4 kappa
-c_th)` steps whatever the start (an oscillation's amplitude obeys `dA/dn
-<= -(4 / 3 pi) kappa A^2 / (1 + kappa / 2)` with `A <= 1/2`), and then
-every face meets the rule. With the worst link (`h_bar` the deepest
-opening, band 2) this is the bound gate 6 asserts: 3.97e7 steps for its
-sealed chamber and 9.37e8 for its basins, against 11,657 and 195,051
-measured (19,056 and 198,665 with the explicit decrement this replaced).
+kappa |c_old|)` a step (`kappa = Kf / h_bar`), computed from below by at
+most a fraction `eps` of it and rounded up to at least one count while
+`c != 0`, and advection and the limiter only remove energy. `eps` at a
+speed `c` is `tau`'s loss (four normalisations of `3 x 2^-31`, one count
+of `tau`'s Q32, one count of `c_t`) plus the series factor's shortfall
+(`t + 2^32 t^5` counts of `W`, section 7), with `tau = kappa c`; it falls
+as `c` grows, so its value at the threshold holds above it. Near the
+threshold `tau` is a few counts: about 11 to 21 in gate 6's basins, so
+`eps` is 0.05 to 0.09 there. Friction alone brings any amplitude under
+`c_th = sqrt(G band / h_bar)`, the static rule's threshold, within
+`N = 3 pi (1 + kappa / 2) / (4 kappa c_th (1 - eps))` steps whatever the
+start (an oscillation's amplitude obeys `dA/dn <= -(1 - eps) (4 / 3 pi)
+kappa A^2 / (1 + kappa / 2)` with `A <= 1/2`), and then every face meets
+the rule. With the worst link (`h_bar` the deepest opening, band 2) this
+is the bound gate 6 asserts: 3.99e7 steps for its sealed chamber and
+1.03e9 for its basins, against 12,114 and 213,744 measured (11,657 and
+195,051 with the reciprocal form of the factor, 19,056 and 198,665 with
+the explicit decrement). The bound before the series form took `eps =
+2^-13` from `c_t`'s truncation alone and left out `tau`'s own count and
+the reciprocal form's counts of `W`, which near the threshold were 5 to
+20 % of the decrement; the measured times were far under either bound.
 The margin is the
 advection, which relaxes a face toward resting neighbours by
 `h_up / (2 h_bar)` of the difference a step (the chamber's last motion is a
@@ -431,26 +441,99 @@ exponential; both have the same fixed point, so the division is kept.
   shares; under 2^31), a `u64`;
 - shifted to Q32, saturating at 2^62.
 
-Then `W = tau / (2^32 + tau)` in Q32 from one more reciprocal, and the
+Then the factor `W = tau / (1 + tau)` in Q32 (`kernel::factor`), and the
 decrement is `ceil(|c*| W / 2^32)`, formed from the two 32-bit halves of
-`|c*|` (under 2^61), clamped to `[1, |c*|]`. Every product is at most 64
-bits. No friction acts while `c_old` is zero (`tau` is zero).
+`|c*|` (under 2^61), clamped to `[1, |c*|]` (`kernel::decrement`). Every
+product is at most 64 bits. No friction acts while `c_old` is zero (`tau`
+is zero); a `tau` under one count takes one count of `c`.
 
-**Error.** `tau` is under exact by the five 32-bit normalisations (`Kf`,
-`p`, the two reciprocals and `tau`'s own, each under `3 x 2^-31`
-relative), one count of `tau` and of `W` in Q32, two counts of `tau` from
-its shift to the exponent of the reciprocal of `2^32 + tau` while `tau` is
-under one, and one count of `c_t,old` (Q30). The decrement's rounding up
-adds two counts of `c`. `kappa c^2 = G'` halves each relative error in
-the steady velocity. The constants add half of `g62`'s rounding and of
-`r`'s. `tests/friction.rs` derives this bound from the run's integers and
+**The factor: two evaluations of one function.** `W` is formed one of two
+ways, chosen by the size of `tau` alone:
+
+- `tau < T = 2^-7` (Q32 `2^25`, `kernel::SERIES_LIMIT`): the alternating
+  series `W = tau - tau^2 + tau^3 - tau^4` in Horner form,
+  `q1 = x - x^2`, `q2 = x - x q1`, `W = x - x q2` with `x = tau` in Q32 and
+  each product `x q` (both under 2^25) truncated to Q32
+  (`kernel::factor_series`). Three products, no reciprocal.
+- `tau >= T`: `tau` normalised with `2^32 + tau` and multiplied by that
+  sum's reciprocal (`fixed::Recip`), as before (`kernel::factor_recip`).
+
+*Term count and `T`.* With `k` terms the first omitted term is
+`t^(k+1) / (1 + t)` (`t = tau`), under one count of Q32 while
+`t^(k+1) < 2^-32`: `t < 2^-10.7` for two terms, `2^-8` for three, `2^-6.4`
+for four, `2^-5.3` for five. `T` is the largest power of two under that.
+Each term costs one dependent multiply, a shift and a subtract (about 5
+cycles); the reciprocal it replaces costs about 70 cycles a link (section
+"Cost"). Four terms cost one multiply more than three and cover twice the
+`tau`. With `C = 40`, `tau = Kf |c| / h_bar` is about `2^(L - 13.3) u /
+(n h)` for a speed `u` in m/s over a depth `h` in m (`Kf = 2^(L + 4.65)`
+per delta): the friction test's links have `tau` = 1.8e-4 at level 0
+(0.5 m, 0.88 m/s), 2.3e-2 at level 8 (2 m, 1.8 m/s) and 1.6 at level 17
+(10 m, 1.36 m/s). So a typical moving link takes the series at levels 0 to
+about 6 (a 1 m/s flow in 1 m of water) and the reciprocal at coarse levels,
+where `tau` grows as `2^L`; slow flows take the series at every level.
+Four terms are built.
+
+*The series' error.* Write `Q1 = x - x^2 / 2^32`, `Q2 = x - t Q1` and
+`S = x - t Q2 = 2^32 (t - t^2 + t^3 - t^4)`. The first truncation puts
+`q1` in `[Q1, Q1 + 1)`; the second puts `q2 - Q2` in `(-t, 1)` (it removes
+`t (q1 - Q1) < t` and loses under one count); the third puts `W - S` in
+`(-t, 1 + t^2)`. The series' remainder is `S - W_exact = -2^32 t^5 / (1 +
+t)`, in `(-2^32 t^5, 0]`. So the series form lies within `(-(t + 2^32
+t^5), 1 + t^2)` counts of the exact quotient: under `-0.134` and `1.0001`
+counts below `T`, mostly above it. Measured over every `x` within 2^20 of
+`T`: -0.124 to 0.887 counts.
+
+*The reciprocal's error, and the two forms at `T`.* For `tau < 2^32` the
+reciprocal form normalises `2^32 + tau` and `tau` by one bit, which drops
+`tau`'s low bit from both (under one count of `W`), the reciprocal is
+within 3 counts in `2^31` from below (`3 tau / 2^31` counts of `W`), and
+the product is truncated (one count): it is never above the exact quotient
+and within `2 + 3 tau / 2^31` counts under it. At one `tau` under `T` the
+series exceeds the reciprocal by an integer from 0 to 3 counts (`3 + 2^-14
++ 3 / 64` at `T`, less the series' `-0.134`); measured at most 2. That is
+`9e-8` of `W` at `T`. `tests/friction.rs`
+(`the_two_forms_of_the_factor_agree`) checks both forms against the exact
+quotient in 128 bits over every `tau` within 2^20 of `T`, and the
+decrement against `|c*| tau / (1 + tau)` for a million pseudo-random
+`(|c*|, tau)` under `T`: within `(-|c*| (t + 2^32 t^5), |c*| (1 + t^2) +
+2^32)` in counts of `2^-32` of a count of `c`, at least one count and at
+most `|c*|`.
+
+**Properties.** The law's properties hold for either form and do not
+depend on how close `W` is: the decrement is formed from `|c*|` and
+clamped to `[1, |c*|]`, so friction only shrinks `|c|`, takes at least one
+count, and never reverses a flow; it is applied as `c* - sign(c*) dec`
+with the sign as a mask, not a branch, and every input is a magnitude, so
+a mirrored link steps to the negated velocity bit for bit
+(`friction_is_mirror_symmetric`); its fixed point is Chezy's within the
+bound below. The two forms meet at `T` without a gap larger than 3 counts,
+so the factor is not monotone in `tau` across `T` by at most 2 counts; the
+law needs no monotonicity there.
+
+**Error.** `tau` is under exact by its 32-bit normalisations (`Kf`, `p`,
+the reciprocal of `2 h_bar` and `tau`'s own, each under `3 x 2^-31`
+relative), one count of `tau` in Q32 and one count of `c_t,old` (Q30).
+With the series form `W` is then within `1 + t^2` counts of the quotient
+of that `tau`. With the reciprocal form it adds a fifth normalisation (the
+reciprocal of `1 + tau`), one count of `W` and two counts of `tau` from its
+shift to the exponent of the reciprocal of `2^32 + tau` while `tau` is
+under one. The decrement's rounding up adds two counts of `c`.
+`kappa c^2 = G'` halves each relative error in the steady velocity. The
+constants add half of `g62`'s rounding and of `r`'s. `tests/friction.rs`
+derives this bound from the run's integers with the form the run uses and
 measures, against `C sqrt(h S)`:
 
-| Level | Case | One link from rest | Bound | Sloped channel, tile step | Bound |
-|---|---|---|---|---|---|
-| 0 | 0.5 m, S = 1e-3 | 1.16e-6 | 2.59e-6 | 1.81e-6 | 2.59e-6 |
-| 8 | 2 m, S = 1e-3 | 1.18e-8 | 2.75e-8 | 1.26e-8 | 2.75e-8 |
-| 17 | 10 m, S = 1e-4 | 5.18e-9 | 9.17e-9 | 6.80e-9 | 1.03e-8 |
+| Level | Case | Form | One link from rest | Bound | Sloped channel, tile step | Bound | Bound, reciprocal form |
+|---|---|---|---|---|---|---|---|
+| 0 | 0.5 m, S = 1e-3 | series | 1.39e-7 | 1.30e-6 | 5.18e-7 | 1.30e-6 | 2.59e-6 |
+| 8 | 2 m, S = 1e-3 | reciprocal | 1.18e-8 | 2.75e-8 | 1.26e-8 | 2.75e-8 | 2.75e-8 |
+| 17 | 10 m, S = 1e-4 | reciprocal | 5.18e-9 | 9.17e-9 | 6.80e-9 | 1.03e-8 | 1.03e-8 |
+
+At level 0 the series halved the bound (2.59e-6 to 1.30e-6: `tau`'s two
+shift counts and the reciprocal's count of `W` are gone) and the
+measured errors fell from 1.16e-6 and 1.81e-6. Levels 8 and 17 use the
+reciprocal and are unchanged, bit for bit.
 
 Level 0's bound is the loosest: `tau` there is 1.8e-4 a step, so its Q32
 count is 7.7e5. The channel test starts every link at the integer fixed
@@ -463,12 +546,12 @@ contents.
 **Rest.** Section 3 derives the step by which every state rests under this
 form; gate 6 asserts it.
 
-**Cost.** The form adds one reciprocal (of `2^32 + tau`) and two products
-to each moving link; the reciprocal of `2 h_bar` is shared with
-advection. On one thread the waves scene (every link moving) went from
-123.5 to 152.6 ns a column-step against the explicit law (paired median
-1.23); at rest and in the caves it is unchanged, and at four threads the
-difference is inside the noise (`SUBSTANCES.md` section 9).
+**Cost.** The semi-implicit form with the reciprocal of `2^32 + tau` took
+the waves scene (every link moving) from 123.5 to 152.6 ns a column-step
+against the explicit law; the reciprocal was 140 of friction's 230 cycles
+a column (`SUBSTANCES.md` section 9.2). The series form replaces it with
+three dependent multiplies wherever `tau < T`. The reciprocal of `2 h_bar`
+is shared with advection. Measured: `SUBSTANCES.md` section 9.3.
 
 ## 8. Tiles
 
@@ -632,8 +715,10 @@ relative. The update `sum w_k trunc((c_k - c) / 2^32)` is Q32 times Q30
 (dissipative).
 
 **Friction.** Section 7: `Kf_m c_t,old` (`u32 x u29`) normalised to 32
-bits, times the reciprocal of `2 h_bar` (`u32 x u31`); `W` from the
-reciprocal of `2^32 + tau` (`u32 x u31`); the decrement from the two
+bits, times the reciprocal of `2 h_bar` (`u32 x u31`); `W` from the series
+while `tau < 2^25` in Q32 (three products of `tau` by a value at most
+`tau`, `u25 x u25`, under 2^50) or from the reciprocal of `2^32 + tau`
+(`u32 x u31`); the decrement from the two
 halves of `|c*|` against `W` (`u32 x u33` at most, under 2^64). The
 decrement is rounded up and clamped to `[1, |c*|]`, so friction never
 reverses a flow.
@@ -753,7 +838,7 @@ the tiles sleep again when the state rests, which section 3 bounds.
 
 **The slow tail.** Friction is Chezy's, quadratic, so an oscillation's
 amplitude decays as `1 / n` (section 3) and a basin can slosh by a few
-units for a long time: gate 1's two basins rest exactly after 195,051
+units for a long time: gate 6's two basins rest exactly after 213,744
 steps, with seiches of 10 to 20 units under `5e-4` Courant from step
 100,000. Every tile of such a body stays awake until then. Step 3a built a
 policy to end that tail by scheduling (`Quiesce { head, speed, steps }`:
@@ -801,7 +886,7 @@ a pure function of the state before the step, so skipping stays exact.
 
 | Gate | Expected (derived) | Measured (release) |
 |---|---|---|
-| 1. Same bits, skipping on and off | equal state hashes every step (section 10's induction); the basins asleep at exact rest | equal for gate 5's one-liquid and mixed scenes, the dam break, the slosh and the basins (196,000 steps), tiles of 4, 7 and 32, four schedules each; tile steps 35-70 % of all in the dam break, 91.6 / 97.1 / 99.5 % in the basins |
+| 1. Same bits, skipping on and off | equal state hashes every step (section 10's induction); the basins asleep at exact rest | equal for gate 5's one-liquid and mixed scenes, the dam break, the slosh and the basins (to exact rest and on: 196,000 steps, 214,700 since the series factor), tiles of 4, 7 and 32, four schedules each; tile steps 35-70 % of all in the dam break, 85.1 / 89.3 / 99.6 % in the basins (to 214,700 steps; 91.6 / 97.1 / 99.5 % to 196,000 before the series factor) |
 | 2. Rest costs nothing | one step of every tile that holds anything, then 0 | every scene (Heat tiles included): one step each, then 0 tile steps for 10,000 steps |
 | 3. Cost follows what is awake | a translated scene steps the translated tiles | the same translated tiles for all 67 steps |
 | 4. Wake bound, sleep again | tiles of step `k` within one tile of `3 (k - 1)` columns; asleep by section 3's bound | bound held every step; asleep after 4,511 steps (bound 171,859,241); at most 39 of 48 tiles |

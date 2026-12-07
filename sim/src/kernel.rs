@@ -232,8 +232,10 @@ pub fn momentum_keep(l: &LinkIn, k: &LevelConsts) -> (i64, bool) {
     let old = transport(c0).unsigned_abs();
     if l.kf.0 != 0 && c1 != 0 && old != 0 {
         let rh = rh.unwrap_or_else(|| Recip::of(h2 as u64));
-        let dec = friction(c1.unsigned_abs(), old, rh, l.kf) as i64;
-        c1 = if c1 > 0 { c1 - dec } else { c1 + dec };
+        let dec = decrement(c1.unsigned_abs(), tau(old, rh, l.kf)) as i64;
+        // c1 - sign(c1) dec, with no branch on the sign.
+        let s = c1 >> 63;
+        c1 -= (dec ^ s) - s;
     }
 
     // Static rule (KERNEL.md section 5): when no one-unit transfer across
@@ -248,23 +250,20 @@ pub fn momentum_keep(l: &LinkIn, k: &LevelConsts) -> (i64, bool) {
     (c1, true)
 }
 
-/// The semi-implicit Chezy decrement (Bates, Horritt and Fewtrell 2010):
-/// `c' = c / (1 + tau)` with `tau = kappa |c_old|`, `kappa = Kf / h_bar`,
-/// so the decrement of `|c| = mag` (Q62) is `mag tau / (1 + tau)`.
-/// `old` is `|c_old|` as a transport velocity (Q30), `rh` the reciprocal
-/// of `h2 = 2 h_bar`. With `c_t = c 2^30`, `tau` in Q32 is
-/// `8 Kf c_t / h2`; the factor `W = tau / (1 + tau)` in Q32 comes from one
-/// more reciprocal. Every product is at most 64 bits (KERNEL.md section
-/// 9); every truncation is from below and the decrement is rounded up, at
-/// least one count and never past zero.
+/// The friction term `tau = kappa |c_old|` of the semi-implicit Chezy law
+/// (Bates, Horritt and Fewtrell 2010), `kappa = Kf / h_bar`, in Q32,
+/// saturating at 2^62. `old` is `|c_old|` as a transport velocity (Q30),
+/// `rh` the reciprocal of `h2 = 2 h_bar`. With `c_t = c 2^30`, `tau` in Q32
+/// is `8 Kf c_t / h2`. Every product is at most 64 bits (KERNEL.md section
+/// 9) and every truncation is from below.
 #[inline(always)]
-fn friction(mag: u64, old: u64, rh: Recip, (fm, fe): (u64, i32)) -> u64 {
+fn tau(old: u64, rh: Recip, (fm, fe): (u64, i32)) -> u64 {
     let p = fm * old; // < 2^32 x 2^29
     let es = (64 - p.leading_zeros()).saturating_sub(32);
     let q = (p >> es) * rh.m; // < 2^32 x 2^31
     // tau = 8 (p / 2^fe) (rh.m / 2^(62 + rh.e)) = q 2^(es + 3 - 62 - fe - rh.e).
     let s = 59 + fe + rh.e - es as i32;
-    let tau = if s <= 0 {
+    if s <= 0 {
         if (q.leading_zeros() as i32) < 2 - s {
             1u64 << 62
         } else {
@@ -274,18 +273,65 @@ fn friction(mag: u64, old: u64, rh: Recip, (fm, fe): (u64, i32)) -> u64 {
         0
     } else {
         q >> s
-    };
-    if tau == 0 {
+    }
+}
+
+/// The decrement of `|c| = mag` (Q62) under `c' = c / (1 + x)`, `x` in
+/// Q32: `ceil(mag W / 2^32)` with `W = x / (1 + x)` ([`factor`]), formed
+/// from the two 32-bit halves of `mag` (under 2^61), clamped to `[1, mag]`:
+/// at least one count and never past zero. `x = 0` (a `tau` under one
+/// count) takes one count.
+#[inline(always)]
+pub fn decrement(mag: u64, x: u64) -> u64 {
+    if x == 0 {
         return 1;
     }
-    // W = tau / (2^32 + tau) in Q32, at most 2^32: tau normalised with
-    // the denominator, as the advection weights are.
-    let r = Recip::of((1u64 << 32) + tau);
-    let w = (r.norm(tau) * r.m) >> 30;
-    // ceil(mag W / 2^32) in two halves: mag < 2^61.
+    let w = factor(x);
     let (hi, lo) = (mag >> 32, mag & 0xFFFF_FFFF);
     let dec = hi * w + ((lo * w + 0xFFFF_FFFF) >> 32);
     dec.clamp(1, mag)
+}
+
+/// `x` (Q32) under which [`factor`] uses the series: `2^-7`. The series
+/// `x - x^2 + x^3 - x^4` omits `x^5 / (1 + x)`, under one count of Q32
+/// exactly while `x < 2^-6.4`; `2^-7` is the largest power of two below
+/// (KERNEL.md section 7).
+pub const SERIES_LIMIT: u64 = 1 << 25;
+
+/// `W = x / (1 + x)` in Q32 for `x` in Q32, `0 < x <= 2^63 - 2^33`: the
+/// series while `x < SERIES_LIMIT`, the reciprocal at and above it. Two
+/// evaluations of one function, each within its derived error (KERNEL.md
+/// section 7).
+#[inline(always)]
+pub fn factor(x: u64) -> u64 {
+    if x < SERIES_LIMIT {
+        factor_series(x)
+    } else {
+        factor_recip(x)
+    }
+}
+
+/// `W = x / (1 + x)` from the alternating series in Horner form,
+/// `x (1 - x (1 - x (1 - x)))`, as three products of `x` (under 2^25) by a
+/// value under 2^25, each truncated: within `(-(t + 2^32 t^5), 1 + t^2)`
+/// counts of the exact quotient, `t = x / 2^32` (KERNEL.md section 7).
+/// `x < SERIES_LIMIT`.
+#[inline(always)]
+pub fn factor_series(x: u64) -> u64 {
+    debug_assert!(x < SERIES_LIMIT);
+    let q = x - ((x * x) >> 32);
+    let q = x - ((x * q) >> 32);
+    x - ((x * q) >> 32)
+}
+
+/// `W = x / (1 + x)` from the reciprocal of `2^32 + x`, `x` normalised
+/// with the denominator as the advection weights are: at most 2^32 and
+/// never above the exact quotient. Below 2^32 it is within `2 + 3 x /
+/// 2^31` counts of it (KERNEL.md section 7).
+#[inline(always)]
+pub fn factor_recip(x: u64) -> u64 {
+    let r = Recip::of((1u64 << 32) + x);
+    (r.norm(x) * r.m) >> 30
 }
 
 /// `h_bar c^2 < G band`: the face's kinetic energy (`h_bar c^2 / 2G` in g

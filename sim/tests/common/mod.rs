@@ -515,9 +515,11 @@ pub fn basins(t: usize) -> (TileSet, (usize, usize, usize)) {
 
 /// The step by which every link is at rest (gate 6's header, KERNEL.md
 /// section 3):
-/// `N = 3 pi (1 + kappa / 2) (1 + 2^-13) / (4 kappa c_th)`,
+/// `N = 3 pi (1 + kappa / 2) / (4 kappa c_th (1 - eps))`,
 /// `kappa = Kf / h_max`, `c_th = sqrt(2 G / h_max)`, `h_max` the deepest
-/// opening in delta, `Kf` the water row's.
+/// opening in delta, `Kf` the water row's, and `eps` the most the kernel's
+/// decrement falls short of the exact one at `|c_old| = c_th`
+/// ([`friction_shortfall`]).
 pub fn rest_bound(k: &LevelConsts, h_max: i64) -> u64 {
     let r = water(40).table.get(0).friction;
     let kf = r as f64 * 2f64.powi(k.level as i32 - 28);
@@ -525,5 +527,26 @@ pub fn rest_bound(k: &LevelConsts, h_max: i64) -> u64 {
     let h = h_max as f64;
     let kappa = kf / h;
     let c_th = (2.0 * g / h).sqrt();
-    (3.0 * std::f64::consts::PI * (1.0 + kappa / 2.0) * (1.0 + 2f64.powi(-13)) / (4.0 * kappa * c_th)).ceil() as u64
+    let eps = friction_shortfall(kappa, c_th);
+    (3.0 * std::f64::consts::PI * (1.0 + kappa / 2.0) / (4.0 * kappa * c_th * (1.0 - eps))).ceil() as u64
+}
+
+/// The relative amount by which the kernel's friction decrement can fall
+/// short of the exact `kappa c* |c_old| / (1 + kappa |c_old|)` at
+/// `|c_old| = c` (KERNEL.md section 3): `tau = kappa c` is formed from
+/// below by four normalisations (`3 x 2^-31` each), one count of its own
+/// Q32 and one count of the transport velocity (`2^-30`); the series form
+/// of `W` is under the exact quotient by at most `t + 2^32 t^5` counts
+/// (`t` = `tau`). The decrement is then rounded up. `tau` here is under
+/// the series limit (asserted), and `eps` falls as `c` grows, so its
+/// value at the rest threshold holds for every larger amplitude.
+pub fn friction_shortfall(kappa: f64, c: f64) -> f64 {
+    let t = kappa * c;
+    let tau = t * 2f64.powi(32);
+    assert!(
+        tau < fluids_sim::kernel::SERIES_LIMIT as f64,
+        "tau {tau} past the series form"
+    );
+    let w = tau / (1.0 + t);
+    4.0 * 3.0 * 2f64.powi(-31) + 1.0 / tau + 1.0 / (c * 2f64.powi(30)) + (t + 2f64.powi(32) * t.powi(5)) / w
 }

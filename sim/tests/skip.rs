@@ -154,9 +154,9 @@ fn skipping_gives_the_same_bits() {
             Box::new(move |t| channel_t(LevelConsts::new(0, 1), 128, t, |x| 2.0 + 0.01 * (pi * x / 32.0).cos())),
             steps(3000),
         ),
-        // To exact rest (195,051 steps) and on, so the tail where tiles
+        // To exact rest (213,744 steps) and on, so the tail where tiles
         // sleep and wake is covered.
-        ("two basins", Box::new(|t| basins(t).0), steps(196_000)),
+        ("two basins", Box::new(|t| basins(t).0), steps(214_700)),
     ];
     for (name, make, n) in &scenes {
         for t in [4usize, 7, 32] {
