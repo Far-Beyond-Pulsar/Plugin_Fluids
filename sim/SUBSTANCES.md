@@ -958,49 +958,84 @@ The machine was busy: the load beside the runs was 11 to 70 %, and one
 build's own rounds spread by up to 25 %.
 - Waves: the saving shows in every round. It is about half of what was
   expected: 54 cycles a column-step, about 27 a moving link, where 55
-  were expected. The baseline's waves here are 540 cycles, not section
-  9.2's 677 (`C`), so the reciprocal's share measured there does not
-  carry over whole to this baseline.
+  were expected.
 - Moving and Heat: their medians are near the expected ratio, but the
   ranges cross 1. The rounds do not resolve the saving there.
 
+**Why half.** The expectation took section 9.2's 140 cycles for the
+reciprocal and about 30 for the series. Neither held on this baseline. A
+scratch build of 098fcf7 whose factor returns `x` (`R`, no factor at
+all, timing only) separates the two, and a counting build gives the
+share of links on each path:
+- Every factor in the moving, waves and Heat scenes took the series: 0
+  of 131.8 million in the waves on the reciprocal path, the largest `x`
+  5.6e-5 (2.5e-4 in the moving scene), far under the limit `2^-7`. So
+  no link of the waves paid the reciprocal in 098fcf7.
+- Five interleaved pinned rounds of `A` (79de7bb), `B` (098fcf7) and `R`
+  (`ab-momentum-p2b-cycles.txt`, the load beside the runs 6 to 79 %),
+  medians in cycles a column-step and the paired difference's median
+  (range):
+
+| Scene | `A` | `B` | `R` | `A - R`, the reciprocal | `B - R`, the series | `A - B` |
+|---|---|---|---|---|---|---|
+| moving | 266 | 255 | 225 | 23 (10 to 45) | 8 (1 to 37) | 11 (2 to 32) |
+| waves | 473 | 442 | 345 | 82 (59 to 128) | 40 (2 to 97) | 41 (31 to 64) |
+| Heat | 1175 | 1021 | 887 | 120 (85 to 307) | 44 (34 to 134) | 74 (41 to 173) |
+
+- The reciprocal path costs 82 cycles a column-step in the waves now,
+  not 140. Section 9.2's 140 was `C - R` on the build after components,
+  whose waves took 677 cycles. Commits since (exact tile skipping, the
+  component step's rounds) shortened the rest of the step to 540 (473
+  here). The difference shows that less of the reciprocal's latency is
+  exposed on this build; which other work now overlaps it was not traced
+  (no asm or profile was read). The 140 was that build's figure, not a
+  fixed cost of the form.
+- The series costs about 40 a column-step, 20 a link: three dependent
+  multiply, shift and subtract steps (about 15 cycles of latency) and the
+  compare with the limit, nearly all on the link's chain from the new
+  velocity to the rest rule and the share.
+- So the saving is `82 - 40` = 42 in this run (31 to 64 over its rounds),
+  and the earlier run's 54 lies in that range. Nothing in it is a defect:
+  the expectation used a stale figure for the reciprocal and a low one
+  for the series. No change follows.
+
 ### 9.4 What the settle drag costs
 
-The momentum round's second part (155e709) adds the settle drag (KERNEL.md
-section 7).
+The momentum round's second part (35a76e7) adds the settle drag (KERNEL.md
+section 7): `Lambda` while `0 < |c_old| < u_s` and the link is not driven.
 
-Expected before measuring (`expected-cost-momentum-p2.txt`):
-- Off: one compare and one select a link, about 4 cycles a column-step,
-  so about 1.01 against part 1 (098fcf7).
-- On, at 30 mm/s and a quarter a second: `Lambda` stays under the series
-  limit at level 0, so no link changes form. It adds one add a link, and
-  a factor and decrement for each link whose old velocity is 0 and whose
-  new one is not. About 1.01 against off.
+Expected before measuring (`expected-cost-momentum-p2b.txt`):
+- Off: the speed compare is false (`settle_ct` 0); with the driven test
+  and the select, at most 3 to 5 cycles a link, so 1.01 to 1.02 against
+  part 1 (098fcf7), under the rounds' noise.
+- On, at 30 mm/s and a quarter a second: `Lambda` is under the series
+  limit at level 0, so no link changes form. It adds the add on the
+  dragged links. A link leaving rest takes no drag, so no factor is added
+  there. About 1.00 to 1.01 against off.
 
-The on build evolves a different state (its slow links slow down), so its
-ratio is a cost estimate, not an A/B of one state. The moving-link counts
-at the end show this: 521,685 in the waves against 521,807.
+The on build evolves a different state (its decelerating slow links slow
+down), so its ratio is a cost estimate, not an A/B of one state: 521,941
+links move at the end of the waves against 521,807.
 
-Three builds ran in five interleaved pinned rounds, counting the stepping
-thread's cycles at one thread (`ab-momentum-p2-cycles.txt`). Each library
-was rebuilt from its own tree after `cargo clean -p fluids_sim`, and the
-three exes differ. Medians in cycles a column-step, with the paired
-ratio's median and range over rounds:
+The same five rounds as section 9.3 (`ab-momentum-p2b-cycles.txt`). Each
+library was rebuilt from its own tree after `cargo clean -p fluids_sim`,
+and every exe differs from the others (md5). Medians in cycles a
+column-step, and the paired ratio's median (range):
 
 | Scene | 098fcf7 | off | on | off / 098fcf7 | on / off |
 |---|---|---|---|---|---|
-| moving | 291 | 256 | 313 | 0.864 (0.804-1.427) | 1.000 (0.916-1.358) |
-| waves | 462 | 447 | 519 | 0.945 (0.809-1.158) | 1.043 (1.028-1.163) |
-| Heat | 1229 | 1238 | 1121 | 0.999 (0.887-1.135) | 1.021 (0.889-1.090) |
+| moving | 255 | 228 | 274 | 1.013 (0.861-1.096) | 0.981 (0.945-1.588) |
+| waves | 442 | 453 | 463 | 1.018 (0.860-1.390) | 0.998 (0.916-1.236) |
+| Heat | 1021 | 1116 | 1118 | 0.984 (0.906-1.424) | 0.977 (0.887-1.038) |
 
-The load beside the runs was 8 to 96 %, worse than in 9.3.
-- Off: every range crosses 1. The off build moves the same links as part
-  1 (the same counts), and its cost is not resolved from part 1's: under
-  the rounds' noise, as expected.
-- On, waves: above off in every round, by 1.028 to 1.163 (median 1.043,
-  about 20 cycles a column-step), more than the 1.01 expected. The
-  difference was not traced.
-- On, moving and Heat: not resolved.
+- Off and on: every median is within the expectation and every range
+  crosses 1. The rounds do not resolve the drag's cost, which is what a
+  few cycles a link predicts.
+- The first law (155e709) measured on at 1.043 of off in the waves (1.028
+  to 1.163). That law also took the drag, so a factor and a decrement,
+  on every link leaving rest, and dragged driven links. The present
+  condition removes both, and the excess is not seen here. It was not
+  traced further, since the law it belonged to is gone.
 
 ## 10. What this does not do
 
