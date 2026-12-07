@@ -11,6 +11,7 @@
 //! Every function here is pure and exact: the sum of base units over the
 //! segments a hand-over touches is the same before and after.
 
+use crate::handover::apportion;
 use crate::units::MAX_LEVEL;
 
 /// Base units in one level unit of `level`: 4^L.
@@ -56,33 +57,15 @@ pub fn coarsen(children: [(i32, u64); 4], level: u32) -> (i32, u64) {
 ///
 /// Each child gets `floor(S w_i / W)` base units of the parent's `S`; the
 /// few units left (fewer than four) go one each to the children with the
-/// largest fractional shares, ties to the lower index. So the children's
-/// amounts sum to `S` exactly and each is within one base unit of its
-/// proportional share. Step 3 chooses the weights (the children's storage
-/// at the parent's level).
+/// largest fractional shares, ties to the lower index
+/// ([`apportion`], the one rule a conserved integer is shared by).
+/// So the children's amounts sum to `S` exactly and each is within one base
+/// unit of its proportional share. Step 3 chooses the weights (the
+/// children's storage at the parent's level).
 pub fn refine(parent: (i32, u64), level: u32, weights: [u32; 4]) -> [(i32, u64); 4] {
     let s = join(parent.0, parent.1, level + 1);
-    let w = if weights.iter().all(|&x| x == 0) {
-        [1; 4]
-    } else {
-        weights
-    };
-    let total: i128 = w.iter().map(|&x| i128::from(x)).sum();
-    let mut share = [0i128; 4];
-    let mut frac = [0i128; 4];
-    for i in 0..4 {
-        // S < 2^66 and w < 2^32: the product fits an i128.
-        let p = s * i128::from(w[i]);
-        share[i] = p / total;
-        frac[i] = p % total;
-    }
-    let left = s - share.iter().sum::<i128>();
-    let mut order = [0usize, 1, 2, 3];
-    order.sort_by(|&a, &b| frac[b].cmp(&frac[a]).then(a.cmp(&b)));
-    for &i in order.iter().take(left as usize) {
-        share[i] += 1;
-    }
-    share.map(|a| split(a, level))
+    let share = apportion(s as u128, &weights.map(u128::from));
+    std::array::from_fn(|i| split(share[i] as i128, level))
 }
 
 #[cfg(test)]

@@ -3,6 +3,7 @@
 //! one side enters the other.
 
 use crate::storage::{LEVEL_SHIFT, Storage};
+use crate::wide::mul_div;
 
 /// One column covering part of a node: its floor (delta) and plan area
 /// (units per delta; `4^L` at column level `L`).
@@ -42,30 +43,33 @@ pub fn materialise(node_amount: i128, storage: &Storage, columns: &[Cover]) -> M
     let rest = storage
         .sub(&covered(columns))
         .expect("the columns must cover a part of the node's region");
-    let mut fracs = Vec::with_capacity(columns.len());
-    let amounts: Vec<i64> = columns
+    // Each column's exact share at the level, Q16.
+    let exact: Vec<u128> = columns
         .iter()
-        .map(|c| {
-            let x = (eta - (i128::from(c.floor) << LEVEL_SHIFT)).max(0) * i128::from(c.area);
-            fracs.push(x & ((1 << LEVEL_SHIFT) - 1));
-            i64::try_from(x >> LEVEL_SHIFT).expect("a column amount fits i64 (UNITS.md)")
-        })
+        .map(|c| ((eta - (i128::from(c.floor) << LEVEL_SHIFT)).max(0) * i128::from(c.area)) as u128)
+        .collect();
+    let mut amounts: Vec<i64> = exact
+        .iter()
+        .map(|&x| i64::try_from(x >> LEVEL_SHIFT).expect("a column amount fits i64 (UNITS.md)"))
         .collect();
     let taken: i128 = amounts.iter().map(|&a| i128::from(a)).sum();
     assert!(taken <= node_amount);
-    let mut out = Materialised {
+    if rest.is_empty() && node_amount > 0 {
+        // A whole cover: the node's amount by the exact shares.
+        for (a, x) in amounts.iter_mut().zip(apportion(node_amount as u128, &exact)) {
+            *a = x as i64;
+        }
+        return Materialised {
+            amounts,
+            node_amount: 0,
+            node_storage: rest,
+        };
+    }
+    Materialised {
         amounts,
         node_amount: node_amount - taken,
         node_storage: rest,
-    };
-    if out.node_storage.is_empty() && out.node_amount > 0 {
-        let extra = largest_remainder(out.node_amount, &fracs);
-        for (a, e) in out.amounts.iter_mut().zip(extra) {
-            *a += e as i64;
-        }
-        out.node_amount = 0;
     }
-    out
 }
 
 /// Returns the columns to the node: amounts add, relations add. A round
@@ -76,55 +80,47 @@ pub fn fold_back(node_amount: i128, storage: &Storage, columns: &[Cover], amount
     (node_amount + sum, storage.add(&covered(columns)))
 }
 
-/// Splits `total` units by weights: each gets `floor(total w / W)`, the
-/// remainder one unit each by largest dropped fraction, ties to the lower
-/// index. The parts sum to `total` exactly.
-pub fn split_by_weight(total: i64, weights: &[u64]) -> Vec<i64> {
-    let sum: u128 = weights.iter().map(|&w| u128::from(w)).sum();
-    if weights.is_empty() {
-        assert_eq!(total, 0);
+/// Splits `total` by `weights` (Hamilton's rule, largest remainder): each
+/// part gets `floor(total w_i / W)`, `W` the sum of the weights, and the
+/// units left, fewer than the parts with a nonzero fraction, go one each to
+/// the largest fractions, ties to the lower index. With every weight zero
+/// the weights count as equal. The parts sum to `total` exactly, each is
+/// within one unit of its exact share, and a part whose exact share is an
+/// integer gets exactly it. Products are 256-bit, so the result is exact
+/// for any `u128` total and weights whose sum fits `u128`.
+///
+/// The one rule by which a conserved integer is shared: refinement between
+/// levels (`levels::refine`), a node's amount over the columns that cover
+/// it ([`materialise`]) and a reach's flux over the faces of a tile edge
+/// ([`reach_into_edge`]).
+pub fn apportion(total: u128, weights: &[u128]) -> Vec<u128> {
+    let n = weights.len();
+    if n == 0 {
+        assert_eq!(total, 0, "a total apportioned over no parts");
         return vec![];
     }
-    let neg = total < 0;
-    let t = u128::from(total.unsigned_abs());
-    let (base, fr): (Vec<u128>, Vec<i128>) = if sum == 0 {
-        // No weight: equal shares.
-        let n = weights.len() as u128;
-        (vec![t / n; weights.len()], vec![0; weights.len()])
-    } else {
-        weights
-            .iter()
-            .map(|&w| {
-                let x = t * u128::from(w);
-                (x / sum, (x % sum) as i128)
-            })
-            .unzip()
-    };
-    let left = t - base.iter().sum::<u128>();
-    let extra = largest_remainder(left as i128, &fr);
-    base.iter()
-        .zip(extra)
-        .map(|(&b, e)| {
-            let v = (b + e as u128) as i64;
-            if neg { -v } else { v }
-        })
-        .collect()
-}
-
-/// `left` units, one each to the largest fractions first (ties to the lower
-/// index), cycling if `left` exceeds the count.
-fn largest_remainder(left: i128, fracs: &[i128]) -> Vec<i128> {
-    let n = fracs.len();
-    let mut out = vec![0i128; n];
-    if n == 0 || left <= 0 {
-        return out;
+    let sum = weights
+        .iter()
+        .try_fold(0u128, |s, &w| s.checked_add(w))
+        .expect("the weights' sum fits u128");
+    let weight = |i: usize| if sum == 0 { 1 } else { weights[i] };
+    let den = if sum == 0 { n as u128 } else { sum };
+    let mut out = Vec::with_capacity(n);
+    let mut frac = Vec::with_capacity(n);
+    for i in 0..n {
+        let (q, r) = mul_div(total, weight(i), den);
+        out.push(q);
+        frac.push(r);
     }
-    let mut order: Vec<usize> = (0..n).collect();
-    order.sort_by(|&i, &j| fracs[j].cmp(&fracs[i]).then(i.cmp(&j)));
-    let each = left / n as i128;
-    let rem = (left % n as i128) as usize;
-    for (rank, &i) in order.iter().enumerate() {
-        out[i] = each + i128::from(rank < rem);
+    // The fractions are `r / den`: fewer than `n` units are left, and only
+    // parts with a nonzero fraction receive one.
+    let left = total - out.iter().sum::<u128>();
+    if left > 0 {
+        let mut order: Vec<usize> = (0..n).collect();
+        order.sort_by(|&i, &j| frac[j].cmp(&frac[i]).then(i.cmp(&j)));
+        for &i in order.iter().take(left as usize) {
+            out[i] += 1;
+        }
     }
     out
 }
@@ -133,7 +129,11 @@ fn largest_remainder(left: i128, fracs: &[i128]) -> Vec<i128> {
 /// shared by each edge face's conveyance weight (`flow depth x face
 /// width`, the tile's to give).
 pub fn reach_into_edge(flux: i64, weights: &[u64]) -> Vec<i64> {
-    split_by_weight(flux, weights)
+    let w: Vec<u128> = weights.iter().map(|&x| u128::from(x)).collect();
+    apportion(u128::from(flux.unsigned_abs()), &w)
+        .into_iter()
+        .map(|x| if flux < 0 { -(x as i64) } else { x as i64 })
+        .collect()
 }
 
 /// A tile's outflow across a domain edge this step, into the node beyond:
