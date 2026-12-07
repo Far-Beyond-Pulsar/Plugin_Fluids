@@ -646,7 +646,11 @@ heads are already within their band.
 transit term `frac c_t >> 16` under 2^47 (`i64`). The integer flux is at
 most 2^30 + 2 and the remainder under 2^30 (`i32` each). Outflow sums are
 `i64`, the limiter's `F V / O` is under 2^62 and divides only on the steps
-it acts, and `apply` refuses an amount past `i32`.
+it acts, and `apply` refuses an amount past `i32`. `kernel::apply_row` is
+`apply` over a row of segments, with the refusal tested once on the row's
+largest new amount, so its loop has no exit and vectorises (the component
+step applies each lane a row at a time with it); `kernel::tests::
+apply_row_is_apply` holds it to `apply`, the refusal included.
 
 **What stays wide.** Only what is built once a level (`g62`, `Kf`, the
 slot stiffness, in `u128`) and the ledgers and hand-overs (`i128` base
