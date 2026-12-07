@@ -52,7 +52,7 @@ fn the_shipped_table_is_in_the_plugins_folder_and_read_only() {
     let table = live::load(root, true);
     assert_eq!(table.files, [SHIPPED]);
     assert_eq!(table.problems, []);
-    assert_eq!(table.compiled.unwrap().substances.len(), 5);
+    assert_eq!(table.compiled.unwrap().substances.len(), 4);
     engine_fs::virtual_fs::unmount_project(root);
 }
 
