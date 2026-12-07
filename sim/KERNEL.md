@@ -778,15 +778,21 @@ one again:
 - The cause of all four: a quiesced state is not a fixed point of the step,
   so it can be held only by forcing.
 
-The decision: the slow tail is a property of the friction law, not of
-scheduling. A linear drag term (the linear bottom friction of tidal
-models) in the semi-implicit form, `c' = c* / (1 + kappa |c_old| +
-lambda)`, makes small motion decay exponentially, per link and
-deterministically, down to the kernel's own rest rule. The rested state is
-then an exact fixed point, and exact skipping puts it to sleep with no
-threshold, island or held set, while a far field under the rest band
-stays asleep beside a moving region. That term is the kernel's, a later
-step.
+The decision (not built; the kernel's, a later step): the slow tail is a
+property of the friction law, not of scheduling, and it ends with a settle
+drag. The momentum update becomes `c' = c* / (1 + kappa |c_old| +
+lambda)`, with `lambda` nonzero only while the link's speed is under a
+settle speed (the speed a presenter cannot show); the speed and the rate
+are settings of the set, off by default in this crate and chosen by the
+plugin's service. It is not linear friction at every speed: a linear term
+strong enough to settle a lake in seconds would exceed Chezy's rate at
+river speeds and slow rivers. Flows above the settle speed are untouched;
+seeps under it are slowed, and the docs will say so. Small motion then
+decays exponentially, per link, down to the kernel's own rest rule, so a
+rested state is an exact fixed point and exact skipping puts it to sleep
+with no threshold, island or held set, while a far field under the rest
+band stays asleep beside a moving region. The drag is local to a link and
+a pure function of the state before the step, so skipping stays exact.
 
 **Gates** (`tests/skip.rs`):
 
