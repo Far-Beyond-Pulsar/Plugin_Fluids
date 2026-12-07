@@ -4,8 +4,9 @@
 Pulsar-Native vendors this repository at `plugins/vendor/fluids`. The crates
 (`fluids_plugin` at the root, `fluids_component` in `component/`, `fluids_sim`
 in `sim/`) are members of Pulsar-Native's workspace; `fluids_sim` also builds
-alone in a clone of this repository. `README.md` describes what each owns and
-the substance table's format.
+alone in a clone of this repository that leaves out the root `Cargo.toml`
+(README, "`fluids_sim` alone"). `README.md` describes what each owns and the
+substance table's format.
 
 ## Required for every agent
 
@@ -61,6 +62,7 @@ rather than copying rules here.
 # in a Pulsar-Native checkout
 cargo test -p fluids_component -p fluids_plugin
 cargo test -p fluids_sim --release
-# in a clone of this repository
+# in a clone of this repository, root manifest left out (README, "`fluids_sim` alone")
+git sparse-checkout set --no-cone '/*' '!/Cargo.toml'
 cd sim && cargo test --release
 ```
