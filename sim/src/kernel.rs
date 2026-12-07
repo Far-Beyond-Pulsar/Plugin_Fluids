@@ -436,4 +436,54 @@ mod tests {
             assert_eq!(gravity(1, &k), -gravity(-1, &k));
         }
     }
+
+    /// [`apply_row`] equals [`apply`] on every element of a row, and
+    /// refuses exactly the rows where `apply` refuses an element: rows of
+    /// zero and largest amounts with nets that land on, under and one past
+    /// `i32::MAX`.
+    #[test]
+    fn apply_row_is_apply() {
+        let mut s = 0xdead_beef_cafe_f00du64;
+        let mut next = || {
+            s ^= s << 13;
+            s ^= s >> 7;
+            s ^= s << 17;
+            s
+        };
+        for round in 0..8_000 {
+            let len = 1 + (next() % 40) as usize;
+            let mut v = vec![0i32; len];
+            let mut net = vec![0i64; len];
+            for i in 0..len {
+                v[i] = match next() % 4 {
+                    0 => 0,
+                    1 => i32::MAX,
+                    _ => (next() >> 33) as i32,
+                };
+                let room = i64::from(i32::MAX) - i64::from(v[i]);
+                net[i] = match next() % 5 {
+                    0 => room,
+                    1 => -i64::from(v[i]),
+                    2 => -((next() % (u64::from(v[i] as u32) + 1)) as i64),
+                    _ => (next() % (room as u64 + 1)) as i64,
+                };
+            }
+            // One row in sixty-four has an element one past the largest amount.
+            if round % 64 == 0 {
+                let i = (next() % len as u64) as usize;
+                net[i] = i64::from(i32::MAX) - i64::from(v[i]) + 1;
+            }
+            let scalar =
+                std::panic::catch_unwind(|| v.iter().zip(&net).map(|(&a, &n)| apply(a, n)).collect::<Vec<_>>());
+            let mut out = vec![0i32; len];
+            let row = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| apply_row(&v, &net, &mut out)));
+            match scalar {
+                Ok(want) => {
+                    assert!(row.is_ok());
+                    assert_eq!(out, want);
+                }
+                Err(_) => assert!(row.is_err() && round % 64 == 0),
+            }
+        }
+    }
 }

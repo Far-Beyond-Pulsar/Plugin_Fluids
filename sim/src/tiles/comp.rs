@@ -908,22 +908,59 @@ fn limit_rows<const Y: bool>(win: &mut Window, (x0, x1): (usize, usize), (y0, y1
             );
             let base = p * nl_w + own + q0;
             let (fr, rr) = (run_mut(lf, base, len), run_mut(lfr, base, len));
-            for i in 0..len {
-                let (f, r) = kernel::limit((fr[i], rr[i]), (loa[i], laa[i]), (lob[i], lab[i]));
-                fr[i] = f;
-                rr[i] = r;
-                if liquid {
-                    ffr[i] += f;
-                }
-            }
+            limit_lane_row(liquid, (laa, lab), (loa, lob), (fr, rr), ffr);
         }
-        let (ea, eb) = (run(eps, q0, len), run(eps, b0, len));
-        let fer = run_mut(fe, own + q0, len);
-        for i in 0..len {
-            let f = ffr[i];
-            let e = (if f > 0 { ea[i] } else { eb[i] } * u64::from(f.unsigned_abs())) as i64;
-            fer[i] = if f < 0 { -e } else { e };
+        energy_row(
+            &*ffr,
+            (run(eps, q0, len), run(eps, b0, len)),
+            run_mut(fe, own + q0, len),
+        );
+    }
+}
+
+/// One lane's limit over a row of grid links ([`kernel::limit`] for each):
+/// `la*`, `lo*` the lane's amounts and outflows at the links' ends, `fr`,
+/// `rr` its raw fluxes and remainders, limited in place; a liquid lane's
+/// limited fluxes are added to the row's volume flux `ffr`.
+#[inline(always)]
+fn limit_lane_row(
+    liquid: bool,
+    (laa, lab): (&[i32], &[i32]),
+    (loa, lob): (&[i64], &[i64]),
+    (fr, rr): (&mut [i32], &mut [i32]),
+    ffr: &mut [i32],
+) {
+    let len = fr.len();
+    let (laa, lab, loa, lob, rr, ffr) = (
+        &laa[..len],
+        &lab[..len],
+        &loa[..len],
+        &lob[..len],
+        &mut rr[..len],
+        &mut ffr[..len],
+    );
+    for i in 0..len {
+        let (f, r) = kernel::limit((fr[i], rr[i]), (loa[i], laa[i]), (lob[i], lab[i]));
+        fr[i] = f;
+        rr[i] = r;
+        if liquid {
+            ffr[i] += f;
         }
+    }
+}
+
+/// The energy a row of grid links moves with its volume flux `ff`:
+/// `fe = eps_src F`, signed as the flux, the source being `a` (`ea`) when
+/// the flux is positive and `b` (`eb`) otherwise. A 64-bit product, as
+/// `|F| <= V_src` and `eps V <= 2^62` (SUBSTANCES.md section 3).
+#[inline(always)]
+fn energy_row(ff: &[i32], (ea, eb): (&[u64], &[u64]), fe: &mut [i64]) {
+    let len = fe.len();
+    let (ff, ea, eb) = (&ff[..len], &ea[..len], &eb[..len]);
+    for i in 0..len {
+        let f = ff[i];
+        let e = (if f > 0 { ea[i] } else { eb[i] } * u64::from(f.unsigned_abs())) as i64;
+        fe[i] = if f < 0 { -e } else { e };
     }
 }
 
@@ -996,4 +1033,169 @@ pub(super) fn hand_on(win: &mut Window) {
         (win.lf[i], win.lfr[i]) = kernel::carry((i64::from(win.lf[i]) << R_SHIFT) + i64::from(win.lfr[i]), r);
     }
     win.give = give;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A xorshift stream for the row tests.
+    fn stream(seed: u64) -> impl FnMut() -> u64 {
+        let mut s = seed;
+        move || {
+            s ^= s << 13;
+            s ^= s >> 7;
+            s ^= s << 17;
+            s
+        }
+    }
+
+    /// The row forms of phase C and D2 equal their scalar forms on the same
+    /// inputs: [`lane_flux_row`] against [`components::flux`] (and the
+    /// hand-on record against its test), [`limit_lane_row`] against
+    /// [`kernel::limit`] with the volume sum, [`energy_row`] against the
+    /// 128-bit product. Pseudo-random rows with the edge values: zero and
+    /// the largest amounts, `phi` 0 and `2^30`, still, dry and moving
+    /// links, empty lanes, remainders of both signs, liquids that are the
+    /// whole upwind volume.
+    #[test]
+    fn row_forms_equal_their_scalar_forms() {
+        let mut next = stream(0x2545_f491_4f6c_dd1d);
+        const LEN: usize = 38;
+        for round in 0..20_000 {
+            let liquid = round % 2 == 0;
+            let mut sh = [Share::Still; LEN];
+            let (mut aa, mut bb, mut va, mut vb, mut lr) =
+                ([0i32; LEN], [0i32; LEN], [0i32; LEN], [0i32; LEN], [0i32; LEN]);
+            let (mut x0s, mut phis, mut vups, mut ups, mut keeps) =
+                ([0i64; LEN], [0u64; LEN], [0i32; LEN], [true; LEN], [true; LEN]);
+            for i in 0..LEN {
+                let amount = |next: &mut dyn FnMut() -> u64| -> i32 {
+                    match next() % 6 {
+                        0 => 0,
+                        1 => i32::MAX,
+                        2 => 1,
+                        _ => (next() >> (33 + next() % 31)) as i32,
+                    }
+                };
+                // Volumes, and the lane's amounts within them for a liquid.
+                va[i] = amount(&mut next);
+                vb[i] = amount(&mut next);
+                aa[i] = match next() % 4 {
+                    0 => va[i],
+                    1 => 0,
+                    _ => (next() % (va[i] as u64 + 1)) as i32,
+                };
+                bb[i] = match next() % 4 {
+                    0 => vb[i],
+                    1 => 0,
+                    _ => (next() % (vb[i] as u64 + 1)) as i32,
+                };
+                lr[i] = match next() % 4 {
+                    0 => 0,
+                    1 => (next() % (1 << 30)) as i32,
+                    2 => -((next() % (1 << 30)) as i32),
+                    _ => [1, -1, (1 << 30) - 1, 1 - (1 << 30)][(next() % 4) as usize],
+                };
+                sh[i] = match next() % 5 {
+                    0 => Share::Still,
+                    1 => Share::Dry,
+                    _ => {
+                        let up_a = next() % 2 == 0;
+                        let v = if up_a { va[i] } else { vb[i] };
+                        let x0 = ((next() % (u64::from(v as u32) << 30).max(1)) as i64).max(0);
+                        Share::Move {
+                            x0: if next() % 2 == 0 { x0 } else { -x0 },
+                            up_a,
+                        }
+                    }
+                };
+                (x0s[i], phis[i], vups[i], ups[i], keeps[i]) = match sh[i] {
+                    Share::Move { x0, up_a } => {
+                        let v = if up_a { va[i] } else { vb[i] };
+                        let phi = match next() % 4 {
+                            0 => 0,
+                            1 => 1 << 30,
+                            _ => next() % ((1 << 30) + 1),
+                        };
+                        (x0, phi, v, up_a, true)
+                    }
+                    Share::Still => (0, 0, 0, true, true),
+                    Share::Dry => (0, 0, 0, true, false),
+                };
+            }
+            let (mut lf, mut lfr) = ([0i32; LEN], [0i32; LEN]);
+            let any = lane_flux_row(
+                liquid,
+                (&aa, &bb),
+                (&x0s, &phis, &vups, &ups, &keeps),
+                &lr,
+                (&mut lf, &mut lfr),
+            );
+            let mut any_scalar = false;
+            for i in 0..LEN {
+                let (a_up, v_up) = match sh[i] {
+                    Share::Move { up_a: false, .. } => (bb[i], vb[i]),
+                    _ => (aa[i], va[i]),
+                };
+                let want = components::flux(sh[i], phis[i], a_up, v_up, liquid, aa[i] == 0 && bb[i] == 0, lr[i]);
+                assert_eq!((lf[i], lfr[i]), want, "link {i}: {:?}", sh[i]);
+                let r = lr[i];
+                any_scalar |= r != 0 && (if r > 0 { aa[i] } else { bb[i] }) == 0;
+            }
+            assert_eq!(any, any_scalar);
+
+            // D2: the limit against each end's outflow, which may be under,
+            // at or over the amount.
+            let (mut loa, mut lob) = ([0i64; LEN], [0i64; LEN]);
+            for i in 0..LEN {
+                for (o, a) in [(&mut loa[i], aa[i]), (&mut lob[i], bb[i])] {
+                    *o = match next() % 4 {
+                        0 => i64::from(a),
+                        1 => i64::from(a) + 1 + (next() % (1 << 33)) as i64,
+                        _ => (next() % (u64::from(a as u32) + 1)) as i64,
+                    };
+                }
+            }
+            let mut ff = [0i32; LEN];
+            for i in 0..LEN {
+                ff[i] = (next() % 4) as i32 - 3;
+            }
+            let ff0 = ff;
+            let (mut fr, mut rr) = (lf, lfr);
+            limit_lane_row(liquid, (&aa, &bb), (&loa, &lob), (&mut fr, &mut rr), &mut ff);
+            for i in 0..LEN {
+                let want = kernel::limit((lf[i], lfr[i]), (loa[i], aa[i]), (lob[i], bb[i]));
+                assert_eq!((fr[i], rr[i]), want);
+                assert_eq!(ff[i], ff0[i] + if liquid { want.0 } else { 0 });
+            }
+
+            // The energy with the volume flux, at and around eps V = 2^62.
+            let (mut ea, mut eb, mut ffe) = ([0u64; LEN], [0u64; LEN], [0i32; LEN]);
+            for i in 0..LEN {
+                let v = (next() >> 33).max(1);
+                let eps_max = (1u64 << 62) / v;
+                ea[i] = if next() % 2 == 0 {
+                    eps_max
+                } else {
+                    next() % (eps_max + 1)
+                };
+                eb[i] = if next() % 2 == 0 {
+                    eps_max
+                } else {
+                    next() % (eps_max + 1)
+                };
+                let f = (next() % (v + 1)) as i32;
+                ffe[i] = if next() % 2 == 0 { f } else { -f };
+            }
+            let mut fe = [0i64; LEN];
+            energy_row(&ffe, (&ea, &eb), &mut fe);
+            for i in 0..LEN {
+                let f = ffe[i];
+                let src = if f > 0 { ea[i] } else { eb[i] };
+                let want = i128::from(src) * i128::from(f.unsigned_abs()) * i128::from(f.signum());
+                assert_eq!(i128::from(fe[i]), want);
+            }
+        }
+    }
 }
