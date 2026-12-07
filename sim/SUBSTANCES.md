@@ -930,6 +930,40 @@ option on the table for the vector momentum round,
 `W = tau - tau^2 + tau^3` in Q32 while `tau < 2^-8`, needs no reciprocal
 there; that round decides the form, and this one does not change it.
 
+### 9.3 What the series form of the factor saves
+
+The momentum round's first part (098fcf7) forms `W` from the series
+`x - x^2 + x^3 - x^4` while `tau < 2^-7` (KERNEL.md section 7). In the
+waves, every moving link is under the limit (`tau` about 6e-5).
+Expected before measuring (`expected-cost-momentum-p1.txt`):
+- The series removes the reciprocal's 140 cycles a column (section 9.2)
+  and adds about 15 a link, about 110 a column-step.
+- Waves: about 0.84 of the baseline.
+- Heat: about 0.95.
+- Moving: about 0.95.
+
+The baseline is 79de7bb, the commit before. Each build ran only the
+moving, waves and Heat scenes, with skipping off. The runs counted the
+stepping thread's cycles at one thread, in five interleaved pinned rounds
+(`ab-momentum-p1-cycles.txt`). Medians in cycles a column-step, with the
+range over rounds, and the paired ratio `new / baseline`:
+
+| Scene | 79de7bb | 098fcf7 | Ratio, median (range) | Saved, median (range) |
+|---|---|---|---|---|
+| moving | 310 (249-345) | 305 (238-319) | 0.955 (0.838-1.028) | 12 (-9 to 48) |
+| waves | 540 (453-564) | 473 (388-497) | 0.881 (0.839-0.908) | 54 (50 to 91) |
+| Heat | 1243 (1006-1291) | 1135 (996-1209) | 0.936 (0.840-1.052) | 82 (-52 to 189) |
+
+The machine was busy: the load beside the runs was 11 to 70 %, and one
+build's own rounds spread by up to 25 %.
+- Waves: the saving shows in every round. It is about half of what was
+  expected: 54 cycles a column-step, about 27 a moving link, where 55
+  were expected. The baseline's waves here are 540 cycles, not section
+  9.2's 677 (`C`), so the reciprocal's share measured there does not
+  carry over whole to this baseline.
+- Moving and Heat: their medians are near the expected ratio, but the
+  ranges cross 1. The rounds do not resolve the saving there.
+
 ## 10. What this does not do
 
 - **Diffusion** (5.8).
