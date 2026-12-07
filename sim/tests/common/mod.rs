@@ -4,9 +4,9 @@
 
 use std::sync::Arc;
 
-use fluids_sim::substance::{Phase, SubstanceRow, Table};
-use fluids_sim::units::HEIGHT_SHIFT;
-use fluids_sim::{Fluid, GridSpec, LevelConsts, SegmentSpec, TileSet};
+use fluids_sim::substance::{Decay, Phase, Rate, ReactionRow, SubstanceId, SubstanceRow, Table, TransitionRow, When};
+use fluids_sim::units::{C_MAX, HEIGHT_SHIFT, OPEN};
+use fluids_sim::{Cell, Fluid, GridSpec, LevelConsts, Part, SegmentSpec, TileSet};
 
 pub const G: f64 = 9.80665;
 pub const DELTA: f64 = 1.0 / (1u64 << HEIGHT_SHIFT) as f64;
@@ -70,11 +70,14 @@ pub fn step(c: &mut TileSet) {
     c.step();
     assert!(
         c.ledger_holds(),
-        "ledger broken at step {}: total {} vs initial {} + boundary {}",
+        "ledger broken at step {}: volume {} against {}, mass {} against {}, energy {} against {}",
         c.steps,
         c.total(),
-        c.ledger.initial,
-        c.ledger.boundary
+        c.ledger.initial + c.ledger.boundary + c.ledger.converted,
+        c.mass(),
+        c.ledger.mass_initial + c.ledger.mass_boundary,
+        c.energy(),
+        c.ledger.energy_initial + c.ledger.energy_boundary
     );
 }
 
@@ -114,4 +117,176 @@ pub fn snapshot(c: &TileSet) -> (Vec<i64>, Vec<i64>, Vec<i64>, Vec<i64>) {
 /// Every link's velocity and flux are zero.
 pub fn at_rest(c: &TileSet) -> bool {
     c.links().iter().all(|l| l.c == 0 && l.flux == 0)
+}
+
+/// A substance row (test data: the library names no substance), Chezy 40.
+pub fn row(name: &str, phase: Phase, density: u32, c: u32, energy: i64) -> SubstanceRow {
+    SubstanceRow {
+        name: name.into(),
+        phase,
+        density_g_m3: density,
+        aerosol_unit_quanta: 0,
+        chezy: 40,
+        diffusion_mm2_s: 0,
+        heat_capacity_mj_kg_k: c,
+        energy_j_kg: energy,
+        decay: None,
+        optics: vec![],
+        tags: vec![],
+    }
+}
+
+/// Vapour's energy content so that water boils at 373.15 K with a latent
+/// heat of 2,257,000 J/kg: `h_v = L - (c_v - c_l) T`, to the nearest J/kg.
+pub const H_VAPOUR: i64 = 2_257_000 + (4_186_000 - 2_010_000) * 373_150 / 1_000_000;
+pub const BOIL_MK: u32 = 373_150;
+
+/// water, dye (a liquid tracer), brine (a denser, rougher liquid), vapour
+/// (boils above 373.15 K, condenses below it), fuel, oxygen, exhaust
+/// (gases), smoke (an aerosol that decays into nothing).
+pub fn sample_table() -> Table {
+    let mut water = row("water", Phase::Liquid, 1_000_000, 4_186_000, 0);
+    water.tags = vec!["wet".into()];
+    let mut dye = row("dye", Phase::Liquid, 1_000_000, 4_186_000, 0);
+    dye.tags = vec!["wet".into(), "toxic".into()];
+    let mut brine = row("brine", Phase::Liquid, 1_200_000, 3_300_000, 0);
+    brine.chezy = 25;
+    let vapour = row("vapour", Phase::Gas, 804, 2_010_000, H_VAPOUR);
+    let mut fuel = row("fuel", Phase::Gas, 717, 2_220_000, 50_000_000);
+    fuel.tags = vec!["flammable".into()];
+    let mut oxygen = row("oxygen", Phase::Gas, 1429, 918_000, 0);
+    oxygen.tags = vec!["breathable".into()];
+    let exhaust = row("exhaust", Phase::Gas, 1977, 844_000, 0);
+    let mut smoke = row("smoke", Phase::Aerosol, 1_800_000, 1_000_000, 0);
+    smoke.aerosol_unit_quanta = 256;
+    smoke.decay = Some(Decay {
+        rate: Rate(1 << 20), // 1/16 a second
+        into: None,
+    });
+    smoke.tags = vec!["toxic".into()];
+    Table {
+        substances: vec![water, dye, brine, vapour, fuel, oxygen, exhaust, smoke],
+        transitions: vec![
+            TransitionRow {
+                name: "boil".into(),
+                from: "water".into(),
+                to: "vapour".into(),
+                when: When::Above(BOIL_MK),
+                rate: None,
+                latent_j_kg: Some(2_257_000),
+            },
+            TransitionRow {
+                name: "condense".into(),
+                from: "vapour".into(),
+                to: "water".into(),
+                when: When::Below(BOIL_MK),
+                rate: Some(Rate(1 << 22)),
+                latent_j_kg: None,
+            },
+        ],
+        reactions: vec![ReactionRow {
+            name: "burn".into(),
+            reactants: vec![("fuel".into(), 1), ("oxygen".into(), 4)],
+            products: vec![("exhaust".into(), 4), ("smoke".into(), 1)],
+            rate: Rate(1 << 23), // 1/2 a second
+            min_temperature_mk: Some(340_000),
+            requires_tag: None,
+            energy_j_kg: Some(10_000_000),
+        }],
+    }
+}
+
+/// A set's fluid from a table: filled with `fill` at `t_mk`.
+pub fn fluid_of(table: &Table, fill: &str, t_mk: u32) -> Fluid {
+    let c = table.compile().expect("a valid table");
+    let fill = c.id(fill).unwrap();
+    Fluid {
+        table: Arc::new(c),
+        fill,
+        temperature_mk: t_mk,
+    }
+}
+
+/// Gate 5's scene: dense and general columns, caves, a reservoir edge,
+/// thin films, ledges, and every 13th wet open segment kicked outward at
+/// the clamp, in tiles of `t`.
+pub fn gate5_scene(k: LevelConsts, fluid: &Fluid, t: usize) -> TileSet {
+    let (nx, ny) = (40usize, 32usize);
+    let mut columns = Vec::new();
+    for j in 0..ny {
+        for i in 0..nx {
+            let bed = delta(0.2 * hash01(i as u64, j as u64, 3) + if (i / 5 + j / 4) % 6 == 0 { 0.9 } else { 0.0 });
+            let level = if i < nx / 3 { delta(1.2) } else { delta(0.3) };
+            let wet = |floor: i32| (i64::from(level - floor)).max(0);
+            if i % 9 == 4 && j % 9 == 4 && i > nx / 2 {
+                columns.push(vec![SegmentSpec::open(delta(2.0), amount_for_depth(0.3))]);
+            } else if i == nx - 1 {
+                columns.push(vec![SegmentSpec {
+                    floor: bed,
+                    ceiling: None,
+                    amount: wet(bed),
+                    fixed: true,
+                }]);
+            } else if (i * 7 + j * 3) % 11 == 0 {
+                let ceiling = bed + delta(0.4);
+                columns.push(vec![
+                    SegmentSpec {
+                        floor: bed,
+                        ceiling: Some(ceiling),
+                        amount: wet(bed).min(i64::from(ceiling - bed)),
+                        fixed: false,
+                    },
+                    SegmentSpec::open(ceiling + delta(0.1), wet(ceiling + delta(0.1))),
+                ]);
+            } else {
+                let a = wet(bed);
+                columns.push(vec![SegmentSpec::open(
+                    bed,
+                    if a == 0 && (i + j) % 3 == 0 { 2 } else { a },
+                )]);
+            }
+        }
+    }
+    let mut c = TileSet::with_tile(&GridSpec { nx, ny, columns }, k, fluid, t);
+    let links = c.links();
+    for &s in c.segment_ids().iter().step_by(13) {
+        let (i, j, kk) = s;
+        if c.amount(i, j, kk) == 0 || c.cap(i, j, kk) != i64::from(OPEN) {
+            continue;
+        }
+        for l in &links {
+            if l.a == s {
+                c.set_velocity(l.id, C_MAX);
+            } else if l.b == s {
+                c.set_velocity(l.id, -C_MAX);
+            }
+        }
+    }
+    c
+}
+
+/// Every segment's contents in the canonical order.
+pub fn cells(c: &TileSet) -> Vec<Cell> {
+    c.segment_ids().iter().map(|&(i, j, k)| c.cell(i, j, k)).collect()
+}
+
+/// Mass quanta of `id` in a cell.
+pub fn mass_in(cell: &Cell, id: SubstanceId) -> u128 {
+    cell.parts.iter().find(|p| p.id == id).map_or(0, |p| p.mass)
+}
+
+/// Mass quanta of `id` in the set.
+pub fn mass_of(c: &TileSet, id: SubstanceId) -> u128 {
+    cells(c).iter().map(|x| mass_in(x, id)).sum()
+}
+
+/// A cell of the given `(substance, mass)` parts and energy.
+pub fn cell_of(parts: &[(SubstanceId, u128)], energy: u128) -> Cell {
+    let mut parts: Vec<Part> = parts
+        .iter()
+        .filter(|p| p.1 > 0)
+        .map(|&(id, mass)| Part { id, mass })
+        .collect();
+    parts.sort_by_key(|p| p.id);
+    Cell { parts, energy }
 }

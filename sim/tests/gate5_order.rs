@@ -26,6 +26,7 @@ mod common;
 use common::*;
 use fluids_sim::{GridSpec, LevelConsts, LinkView, Schedule, SegmentSpec, TileSet};
 
+
 const NX: usize = 40;
 const NY: usize = 32;
 
@@ -204,4 +205,93 @@ fn every_tile_size_order_and_thread_count_gives_the_same_bits() {
             "tiles of {t}: flow must cross tile edges and corners"
         );
     }
+}
+
+/// Gate 5's scene with components (SUBSTANCES.md section 5): the sample
+/// table's water filling it at 20 C; a dye block, a brine block and a warm
+/// patch on the flowing side; fuel and oxygen in water at 360 K (they burn,
+/// making exhaust and smoke, which decays into nothing); water at 99.9 C
+/// heated past boiling (vapour), condensing again as it mixes. Every class
+/// occurs and tiles change class while the run lasts.
+fn mixed(t: usize) -> TileSet {
+    let tb = sample_table();
+    let f = fluid_of(&tb, "water", 293_150);
+    let id = |n: &str| f.table.id(n).unwrap();
+    let mut c = gate5_scene(LevelConsts::new(0, 2), &f, t);
+    for (i, j, s) in c.segment_ids() {
+        let x = c.cell(i, j, s);
+        if x.parts.is_empty() {
+            continue;
+        }
+        let m = x.parts[0].mass;
+        if (2..8).contains(&i) && (3..9).contains(&j) {
+            c.set_cell(i, j, s, &cell_of(&[(id("water"), m / 2), (id("dye"), m / 2)], x.energy));
+        } else if (5..11).contains(&i) && (18..26).contains(&j) {
+            c.set_cell(i, j, s, &cell_of(&[(id("water"), m / 3), (id("brine"), m)], x.energy * 2));
+        } else if (9..14).contains(&i) && (10..16).contains(&j) {
+            c.set_temperature(i, j, s, 330_000);
+        } else if (16..20).contains(&i) && (20..24).contains(&j) {
+            c.add_mass(i, j, s, id("fuel"), m / 5000, 360_000);
+            c.add_mass(i, j, s, id("oxygen"), m / 1000, 360_000);
+            c.set_temperature(i, j, s, 360_000);
+        } else if (24..27).contains(&i) && (2..6).contains(&j) {
+            c.set_temperature(i, j, s, 373_000);
+            c.add_energy(i, j, s, 1 << 40);
+        }
+    }
+    c
+}
+
+#[test]
+fn components_are_order_independent() {
+    let sizes = [4usize, 7, 16, 32, 40];
+    let mut runs: Vec<(String, TileSet, Option<Vec<u32>>, usize)> = vec![];
+    for &t in &sizes {
+        let n = NX.div_ceil(t) * NY.div_ceil(t);
+        runs.push((format!("tile {t}"), mixed(t), None, 1));
+        if t == 7 {
+            runs.push((format!("tile {t}, reversed"), mixed(t), Some((0..n as u32).rev().collect()), 1));
+            runs.push((format!("tile {t}, shuffled"), mixed(t), Some(shuffled(n, 5)), 1));
+            runs.push((format!("tile {t}, 3 threads"), mixed(t), None, 3));
+        }
+    }
+    let mut reference = mixed(16);
+    let tb = reference.table.clone();
+    let mut seen = [0usize; 4];
+    let mut changes = 0usize;
+    let mut last = reference.class_counts();
+    for _ in 0..300 {
+        step(&mut reference);
+        let (want, want_cells) = (snapshot(&reference), cells(&reference));
+        for (name, c, order, threads) in runs.iter_mut() {
+            match order {
+                Some(o) => c.step_with(Schedule::Order(o)),
+                None => c.step_with(Schedule::Threads(*threads)),
+            }
+            assert!(c.ledger_holds(), "{name}");
+            assert_eq!(snapshot(c), want, "{name} differs at step {}", c.steps);
+            assert_eq!(cells(c), want_cells, "{name}'s contents differ at step {}", c.steps);
+            assert_eq!(c.ledger, reference.ledger, "{name}");
+            let k = c.class_counts();
+            for (s, x) in seen.iter_mut().zip([k.0, k.1, k.2, k.3]) {
+                *s = (*s).max(x);
+            }
+        }
+        let k = reference.class_counts();
+        changes += usize::from(k != last);
+        last = k;
+    }
+    let made = |n: &str| mass_of(&reference, tb.id(n).unwrap());
+    eprintln!(
+        "gate 5 components: {} runs x 300 steps bit-identical (cells too); classes at most in any run (empty, uniform, heat, mixed) {seen:?}, the reference's counts changed on {changes} steps; \
+         exhaust {} smoke {} vapour {} quanta at the end; {} component bytes",
+        runs.len() + 1,
+        made("exhaust"),
+        made("smoke"),
+        made("vapour"),
+        reference.component_bytes()
+    );
+    assert!(seen[1] > 0 && seen[2] > 0 && seen[3] > 0, "every class must occur");
+    assert!(changes > 0, "tiles must change class");
+    assert!(made("exhaust") > 0 && made("vapour") > 0 && made("smoke") > 0, "the processes must run");
 }

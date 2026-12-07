@@ -1248,23 +1248,26 @@ fn step_comp(
 
     // D2: every lane limited against its own amount, on the links touching
     // the tile; the volume flux is the liquids' sum.
-    let mut touching: Vec<(usize, usize, usize)> = Vec::with_capacity(2 * (t + 1) * t + g.lim.len());
+    // Each link: (index, endpoints, endpoints restricted to the tile, else
+    // the sink). The limit reads the true endpoints, the net the tile's.
+    let mut touching: Vec<(usize, (usize, usize), (usize, usize))> = Vec::with_capacity(2 * (t + 1) * t + g.lim.len());
     for y in h..h + t {
         for x in h - 1..h + t {
             let q = y * w + x;
-            touching.push((q, q, q + 1));
+            touching.push((q, (q, q + 1), (q, q + 1)));
         }
     }
     for y in h - 1..h + t {
         for x in h..h + t {
             let q = y * w + x;
-            touching.push((n + q, q, q + w));
+            touching.push((n + q, (q, q + w), (q, q + w)));
         }
     }
     for (i, (a, b)) in &g.lim {
-        touching.push((2 * n + *i as usize, *a as usize, *b as usize));
+        let (ta, tb) = g.link_ab[*i as usize];
+        touching.push((2 * n + *i as usize, (ta as usize, tb as usize), (*a as usize, *b as usize)));
     }
-    for &(l, a, b) in &touching {
+    for &(l, (a, b), (ra, rb)) in &touching {
         let mut f = 0i32;
         for p in 0..np {
             let (li, ai, bi) = (p * nl_w + l, p * ns_w + a, p * ns_w + b);
@@ -1276,17 +1279,17 @@ fn step_comp(
             if p < pl && win.liq[p] {
                 f += win.lf[li];
             }
-            win.ln[ai] -= i64::from(win.lf[li]);
-            win.ln[bi] += i64::from(win.lf[li]);
+            win.ln[p * ns_w + ra] -= i64::from(win.lf[li]);
+            win.ln[p * ns_w + rb] += i64::from(win.lf[li]);
         }
         win.ff[l] = f;
         // Energy with the volume, at the source's eps.
         if f != 0 {
-            let (src, dst) = if f > 0 { (a, b) } else { (b, a) };
+            let ((src, dst), (rs, rd)) = if f > 0 { ((a, b), (ra, rb)) } else { ((b, a), (rb, ra)) };
             let e = i128::from(win.eps[src]) * i128::from(f.unsigned_abs());
-            win.enet[src] -= e;
-            win.enet[dst] += e;
-            win.emix[dst] |= win.eps[src] != win.eps[dst];
+            win.enet[rs] -= e;
+            win.enet[rd] += e;
+            win.emix[rd] |= win.eps[src] != win.eps[dst];
         }
     }
 
@@ -2545,10 +2548,11 @@ impl TileSet {
                     let (tb, qb) = self.locate(ii, jj);
                     if tile.floor[q] != WALL && self.tiles[tb].floor[qb] != WALL {
                         let st = &tile.state;
+                        let t2 = self.tile * self.tile;
                         let (c, r, flux) = if axis == 0 {
-                            (st.cx[q], st.rx[q], st.fx[q])
+                            (st.cx[q], self.link_rem(tile, q, st.rx[q]), st.fx[q])
                         } else {
-                            (st.cy[q], st.ry[q], st.fy[q])
+                            (st.cy[q], self.link_rem(tile, t2 + q, st.ry[q]), st.fy[q])
                         };
                         v.push(LinkView {
                             id: LinkId::Dense {
@@ -2560,7 +2564,7 @@ impl TileSet {
                             b: (ii, jj, 0),
                             axis,
                             c,
-                            r: r.into(),
+                            r,
                             flux: flux.into(),
                         });
                     }
@@ -2579,7 +2583,7 @@ impl TileSet {
                             b: (ii, jj, l.kb as usize),
                             axis,
                             c: tile.state.gc[g],
-                            r: tile.state.gr[g].into(),
+                            r: self.link_rem(tile, 2 * self.tile * self.tile + g, tile.state.gr[g]),
                             flux: tile.state.gf[g].into(),
                         });
                     }
@@ -2587,6 +2591,21 @@ impl TileSet {
             }
         }
         v
+    }
+
+    /// A link's volume remainder (Q30): the kernel's own on a single
+    /// substance tile, the liquid lanes' sum on a mixed one (as [`Self::seg`]
+    /// sums segment remainders).
+    fn link_rem(&self, tile: &Tile, ll: usize, own: i32) -> i64 {
+        if tile.state.class != Class::Mixed {
+            return own.into();
+        }
+        let (_, nl_t) = counts(tile, self.tile);
+        let c = &tile.state.comp;
+        (0..c.pal.len())
+            .filter(|&p| self.table.get(c.pal[p]).phase == Phase::Liquid)
+            .map(|p| i64::from(c.lr[p * nl_t + ll]))
+            .sum()
     }
 
     pub fn n_links(&self) -> usize {
