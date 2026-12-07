@@ -531,7 +531,10 @@ and no phase reads its remainder, so the proxy changes nothing else. A dense
 link that would read a slot holding something other than its chosen
 neighbour is a patch: it is computed again with its neighbours given
 explicitly. In the throughput example's caves (a cave every fourth
-column), no patches remain.
+column), no patches remain. The component step (`SUBSTANCES.md` section
+5) uses the same scheme: its grid links run by position over the same
+ranges (`tiles::comp`), and its patches and general links run again with
+their neighbours given explicitly.
 
 **Tile size.** The window holds, per column, the floor, head, amount,
 transit, capacity and slot stiffness (4 bytes each), the outflow and the

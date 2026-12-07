@@ -329,6 +329,54 @@ remainders is kept, and the mass-weighted position advances by `phi` a
 step to within the remainders on the links its upwind segments feed
 (5.7).
 
+**The hand-on follows the axis.** The receiver is the next link along the
+same axis (`nbk`, the link's advection neighbour), never a link that turns.
+Where the flow turns, the next link along the axis does not move out of
+the downwind segment the same way, so a remainder there has no receiver.
+It stays on its link, and it clears under the third rule once both ends
+hold none of the component. What is lost is progress of less than one
+unit, never mass: the units themselves have already crossed.
+
+**Which windows see a hand-on.** A hand-on on link `l` into link `m` out of
+the downwind segment `d` changes a value the tile writes only if `d` is
+within one column of the tile: `m`'s flux changes `d` and the segment
+past `m`, and `l`'s new remainder is written only for links the tile owns.
+Every link touching such a segment is computed in the window. For grid
+links the window's ranges are x links at `x` in `[H - 2, H + T]` and y
+links at `y` in `[H - 1, H + T]` (and the transpose); patches lie inside
+those ranges and are computed again with their neighbours given
+explicitly; a general link runs when the smaller distance of its two ends
+to the tile is at most 1. So `l`, `m` and the test that `m` names `l` as
+its neighbour back see the same old state in every window that writes `d`,
+whatever the tile size. `tests/hand_on_general.rs` checks it: dilute dye
+carried through cave segments (general links) across tile edges gives
+the same bits with tiles of 4, 7 and 32 columns over 1500 steps.
+
+**A dilute substance around a bend.** Take a tracer of `A` units in a flow
+that turns once. Each link where the tail crosses and where the next link
+along the axis does not carry it on keeps a remainder `r < 1` unit, and
+that progress is lost when the link clears. A remainder `r` on a link is
+`r` units of the component one cell short of where they would have been.
+So the bend shifts the mass-weighted position back by at most `n / A`
+cells, where `n` is the number of such links the tail crosses (one per
+streamline that turns, at most the width of the tail in cells). This is a
+real lag. It is bounded for one bend and does not grow with time while the
+flow runs straight. It adds up over bends: a tracer in a vortex loses up
+to `n / A` cells a turn, so over many turns it trails the water that
+carries it. For a dense component (`A` large) it is negligible; for a
+trace of a few units it is a fraction of a cell a bend.
+
+The rule that removes it, proposed and not built: when the next link along
+the axis is not a receiver, hand the remainder to the outgoing link of `d`
+that moves the most of that component this step, on any axis, ties broken
+by the canonical link order. That link is moving the component out of
+`d`, so it is never a giver in the same step, and carry is a sum, so the
+result still does not depend on the order of the links. The window would
+need `d`'s outgoing links on both axes, which lie inside the ranges above
+for `d` within one column of the tile, so the halo does not grow. Then
+only a remainder whose downwind segment moves none of the component out
+clears, and that is the component coming to rest.
+
 ### 5.4 Friction of a mixture
 
 A substance's Chezy coefficient gives its friction factor `r = floor(2^40
@@ -637,7 +685,7 @@ the caves it costs what it did. Where every link moves (waves, and the
 moving front) one thread is slower by a paired median of 16 to 23%, and
 every waves round was slower: that is the semi-implicit friction, which
 forms the reciprocal of `1 + tau` on each moving link where the explicit
-law it replaced had none. At four threads, where the step waits on memory,
+law it replaced had none (9.2 measures it). At four threads, where the step waits on memory,
 the difference is inside the noise. No other single-liquid work changed.
 
 A component's cost a link, the step's time over the links (523,264) and
@@ -678,11 +726,180 @@ write grow with the lanes, as they must. Each tile's window is
 D2 does 1.41 times the tile's work; the dense path pays the same. What
 would cut the component path most is a dense form of `comp_link` (the
 kernel's positional neighbours, the lanes in the inner loop) and gathering
-only the lanes a tile's window holds; neither changes a result.
+only the lanes a tile's window holds; neither changes a result. Both are
+built now (9.1); the numbers above are the before column.
+
+### 9.1 The component step by position (23a6652)
+
+Phases B and C of the component step now run over the grid links by
+position (`tiles::comp::comp_links`, the same ranges as `dense_links`),
+with patches and general links computed again through `comp_link`. The
+gather copies each source tile's lane rows in runs, only for the lanes
+the window holds. Every recorded state hash is unchanged
+(`tests/state_hash_components.rs`, recorded at 240cff4 before the change).
+
+**Expected, written before measuring**
+(`expected-cost-53d6b9e.txt` in the baseline folder). From the profile
+above: the single-liquid waves cost 124.5 ns, and each added quantity
+cost about 51 ns (the mixed 2 to mixed 4 differences, halved: gather
+6.5, friction 2.3, A 1.8, B and C 14.0, D1 1.6, D2 15.5, E 7.9, the lane
+list 1.4). With about 15 ns fixed for a component window, the expected
+costs were 124.5 + 51 x quantities + 15: heat about 240 ns, mixed 2
+about 290 and mixed 4 about 395.
+
+**Measured.** The machine stayed at 60 to 100% load from another build for
+the whole session, so no quiet run was possible. Two measurements were
+made, both interleaved and pinned:
+
+- Wall time, five rounds of the kept 240cff4 build (`B`,
+  `throughput-new-f159faf.exe`) against this one (`C`)
+  (`ab-cost-53d6b9e.txt`). Medians in ns a column-step, and `C / B`
+  paired by round:
+
+| Scene | Threads | Before (`B`) | After (`C`) | After / before, paired |
+|---|---|---|---|---|
+| heat | 1 | 1434.0 (900.3 to 1661.5) | 1172.3 (608.3 to 1229.7) | 0.77 (0.42 to 0.84) |
+| mixed 2 | 1 | 1767.4 (900.3 to 1942.8) | 1496.6 (510.8 to 1556.9) | 0.83 (0.57 to 0.94) |
+| mixed 4 | 1 | 2420.7 (1121.9 to 2586.6) | 2116.4 (1278.9 to 2200.8) | 0.91 (0.82 to 1.14) |
+| heat | 4 | 294.0 (254.7 to 506.0) | 230.2 (188.7 to 292.3) | 0.84 (0.57 to 0.90) |
+| mixed 2 | 4 | 334.4 (301.2 to 638.1) | 318.7 (246.8 to 393.2) | 0.82 (0.53 to 1.17) |
+| mixed 4 | 4 | 482.5 (430.2 to 651.9) | 432.5 (313.8 to 588.6) | 0.75 (0.72 to 1.01) |
+
+- The thread's own CPU cycles (`QueryThreadCycleTime`), which do not count
+  time the thread is switched out, per phase, three rounds of the 240cff4
+  step (`O`) and this one (`N`) with the same timers (`prof_patch2.py`,
+  `prof_cycles.py`; `prof-cycles.txt`). Medians in cycles a column-step:
+
+| Phase | heat O | heat N | mixed 2 O | mixed 2 N | mixed 4 O | mixed 4 N |
+|---|---|---|---|---|---|---|
+| window load, lane list | 197 | 152 | 230 | 167 | 258 | 198 |
+| gather the lanes | 346 | 176 | 536 | 311 | 622 | 429 |
+| friction of the contents | 87 | 81 | 110 | 97 | 135 | 120 |
+| A | 79 | 81 | 101 | 98 | 119 | 119 |
+| B and C, hand-on | 1189 | 1012 | 1390 | 1143 | 1573 | 1385 |
+| D1 | 40 | 40 | 54 | 52 | 75 | 75 |
+| D2 | 280 | 320 | 403 | 414 | 598 | 625 |
+| E | 271 | 273 | 332 | 318 | 437 | 440 |
+| settle | 27 | 21 | 25 | 19 | 26 | 20 |
+| whole tile step | 2543 | 2184 | 3240 | 2646 | 3837 | 3436 |
+| after / before | | 0.86 | | 0.82 | | 0.90 |
+
+The single-liquid waves took 660 (O) and 596 (N) cycles in the same runs.
+Both measurements agree: the step is 10 to 25% cheaper, not the 37% (heat)
+to 32% (mixed 4) the estimate gave. Applying each phase's cycle ratio to
+the quiet profile above gives heat about 330 ns, mixed 2 about 400 and
+mixed 4 about 520, against 240, 290 and 395 expected.
+
+**The gap, by profile.** A finer timer split phase B and C and timed the
+dense step's phases (`prof_split.py`, `prof-split.txt`, three rounds,
+cycles a column-step):
+
+| Part | dense waves | heat | mixed 2 | mixed 4 |
+|---|---|---|---|---|
+| load and A | 112 | | | |
+| grid links, B and C | 501 | 844 | 997 | 1303 |
+| patches and general links | 15 | 13 | 14 | 15 |
+| hand-on | | 101 | 133 | 204 |
+
+- **B and C grid links.** The gather halved as expected, but the grid
+  links cost `501 + 153 x quantities` cycles (844, 997, 1303 for 2, 3 and
+  5): the positional form removed the index tables (the part independent
+  of the lanes is now 538 cycles against the dense 501, which carries the
+  link friction and `phi`), but each quantity's flux costs 153 cycles a
+  column, about 26 ns at the dense step's rate, against the 14 ns the old
+  differences gave: 12 ns a quantity above the estimate, the largest
+  part of the gap. The lane loop does three amount reads, a branch on `Share`,
+  the liquid test and the empty test, and two writes per link and lane,
+  through indexed slices with bounds checks; the dense loop reads row
+  slices with none. It still does one link's lanes in the inner loop
+  rather than one lane's links, so nothing in it vectorises.
+- **The hand-on** sweeps every window link and lane once more: 101 to 204
+  cycles, 17 to 35 ns, which the estimate left out.
+- **D2 and E** did not change in this round and stay at their old cost,
+  which the estimate split per quantity only. Each moving link also
+  multiplies the source's `eps` by the volume flux in 128 bits, and each
+  segment whose inflow came at another `eps` splits its energy with a
+  128-bit division (`components::energy`). In the heat scene every
+  segment has its own temperature, so every segment divides: D2 and E
+  cost about 570 cycles in heat, about 30 ns more than the estimate's
+  share.
+
+What would close the gap, none of which changes a result: the lane loop
+as lane-major rows over the grid (one lane's links at a time, row slices
+as in `dense_links`), and the hand-on only over links whose remainder's
+upwind segment emptied (a list built in phase C). The energy split is
+the exact form of a mixed inflow and stays.
+
+**Allocations.** A warm step allocates nothing. Every array the step uses
+is a window's, a tile's own (kept with its capacity when the class
+changes: `Comp::clear`, `settle` compacting in place, `to_mixed` refilling
+in place) or the set's per-tile work (`Work` in `tiles::schedule`), all
+reused from step to step; `settle` writes the stranded remainders into
+the tile result's reused buffer instead of returning a new one.
+`tests/allocations.rs` counts every allocation and reallocation on the
+stepping thread with a counting global allocator:
+
+- the waves at 64 x 64 in tiles of 32 as the dense step, as Heat tiles and
+  with 2 and 4 components: zero over 20 warm steps, each;
+- gate 5's mixed scene at level 2 (class changes, reservoirs, caves,
+  burning, vapour, decay): steps 4 to 23 make 12 allocations in all (at
+  most 3 in one step), and steps 424 to 443 make none.
+
+The one case that allocates is a lane list growing: a substance entering
+a tile, or a process remainder appearing in a segment, for the first
+time. The capacity then stays, so the count falls to zero once a scene
+has run.
+
+### 9.2 What the semi-implicit friction costs
+
+The waves were 16 to 23% slower at one thread after components (the
+table above). To find out how much of that is friction, the kernel before
+components (9598ba8, `A`) and this build (`C`) were each built with a
+switch that runs the same moving and waves scenes without friction
+(`F` and `G`: no Chezy factor in 9598ba8, water at Chezy 0 here). Each
+run counts the stepping thread's CPU cycles, five interleaved pinned
+rounds (`ab-friction-cycles.txt`; wall time was too noisy on this
+machine, `ab-friction.txt`). Medians in cycles a column-step, ratios
+paired by round:
+
+| Scene | `A` | `F` | `C` | `G` | `A / F` | `C / G` | `G / F` | `C / A` |
+|---|---|---|---|---|---|---|---|---|
+| moving | 320 | 319 | 342 | 357 | 1.09 | 0.97 | 1.06 | 1.04 |
+| waves | 502 | 415 | 628 | 472 | 1.18 | 1.31 | 1.11 | 1.20 |
+
+In the moving scene few links move (89,549 of 523,264) and friction does
+not show. In the waves every link moves. The explicit law cost 87 cycles
+a column, the semi-implicit one 156. Without friction the two builds are
+within 11% of each other (paired 0.95 to 1.26), inside the spread of this
+machine. So most of the waves' difference is the friction.
+
+To split the friction, a scratch build replaced only the factor
+`W = tau / (1 + tau)` by `W = tau` (timing only: it is not the same
+result), so that it forms `tau` and the decrement but no reciprocal
+(`R`; `ab-friction-recip.txt`, three rounds):
+
+| Scene | no friction (`G`) | no reciprocal (`R`) | as built (`C`) |
+|---|---|---|---|
+| waves | 453 | 524 | 636 |
+
+The reciprocal of `1 + tau` costs 112 of the 183 cycles friction adds to
+a column, about 56 a moving link; forming `tau` and the decrement costs
+71, close to what the whole explicit law cost (87). The reciprocal is a
+table read and two Newton steps, four dependent multiplies, and it sits
+in each link's chain from the new velocity to the rest rule and the
+share, so its latency adds to every moving link. The option on the table
+for the vector momentum round, `W = tau - tau^2 + tau^3` in Q32 while
+`tau < 2^-8`, needs no reciprocal there; that round decides the form,
+and this one does not change it.
 
 ## 10. What this does not do
 
 - **Diffusion** (5.8).
+- **A hand-on around a bend.** The hand-on follows the axis (5.3). A
+  remainder where the flow turns stays on its link and clears when both
+  ends hold none of the component: progress under one unit is lost, never
+  mass. A trace of `A` units lags by at most `n / A` cells a bend, and the
+  lag adds up over turns. The rule that removes it is in 5.3.
 - **Density-driven flow** (oil over water, a salt wedge). A segment is
   fully mixed. Each lane knows its density, so a segment's mean density
   and its buoyancy terms are a sum over lanes when the kernel takes them
