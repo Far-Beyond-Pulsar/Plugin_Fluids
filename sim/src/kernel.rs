@@ -390,6 +390,23 @@ pub fn apply(v: i32, net: i64) -> i32 {
     n as i32
 }
 
+/// [`apply`] over a row: `out[i] = apply(v[i], net[i])`, with the refusal
+/// tested once on the row's largest new amount, so the loop has no exit
+/// and the compiler can vectorise it. The same values and the same
+/// refusal as [`apply`].
+#[inline(always)]
+pub fn apply_row(v: &[i32], net: &[i64], out: &mut [i32]) {
+    let len = out.len();
+    let (v, net) = (&v[..len], &net[..len]);
+    let mut hi = i64::MIN;
+    for i in 0..len {
+        let n = i64::from(v[i]) + net[i];
+        hi = hi.max(n);
+        out[i] = n as i32;
+    }
+    assert!(hi <= i64::from(i32::MAX), "an amount passed 2^31 level units");
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

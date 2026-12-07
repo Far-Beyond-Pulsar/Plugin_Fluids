@@ -33,6 +33,13 @@ fn seg_in(win: &mut Window, src: &Tile, t: usize, map: &[usize], ls: usize, s: u
     match st.class {
         Class::Empty => {}
         Class::Uniform { eps, .. } => {
+            // Heat and Mixed segments were split under 2^62 ELU; a Uniform
+            // tile keeps one eps while edits change its amounts, so its
+            // segments are checked as they enter (SUBSTANCES.md section 3).
+            assert!(
+                u128::from(eps) * win.v[s] as u128 <= energy::MAX_ELU,
+                "a segment's energy passed 2^62 ELU"
+            );
             win.la[map[0] * ns_w + s] = win.v[s];
             win.eps[s] = eps;
         }
@@ -79,8 +86,10 @@ fn link_in(win: &mut Window, src: &Tile, t: usize, map: &[usize], ll: usize, l: 
 /// The step of a window with components (SUBSTANCES.md section 5): the
 /// kernel's phases with every amount a sum of lanes, through
 /// [`components`]. Grid links are found by position, as in the dense
-/// step, with the lanes in the inner loop; patches and general links go
-/// through their index tables. Written in the Mixed form with the
+/// step, and each lane's flux, outflow, limit and apply run over a row's
+/// slices, one lane at a time (lane-major), with the values the lanes
+/// share computed once a link; patches and general links go through
+/// their index tables, link by link. Written in the Mixed form with the
 /// window's lanes, then settled to the tile's class. Every array it uses
 /// is the window's or the tile's own, reused from step to step.
 #[allow(clippy::too_many_arguments)]
@@ -163,6 +172,9 @@ pub(super) fn step_comp(
     win.nbk.resize(nl_w, [NONE; 2]);
     win.done.truncate(2 * n);
     win.done.resize(nl_w, false);
+    // At most one entry a link and lane: sized once, as the lanes are.
+    win.give.clear();
+    win.give.reserve(np * nl_w);
 
     // Gather the lanes. A Uniform or Heat tile's liquid is the kernel's
     // amount and link remainder, already in the window.
@@ -289,16 +301,25 @@ pub(super) fn step_comp(
         (win.done[l], win.ab[l], win.nbk[l]) = (d, ab, nbk);
     }
 
-    // D1: every lane's outflow from the segments within 1 of the tile.
+    // D1: every lane's outflow from the segments within 1 of the tile, a
+    // row of one lane at a time.
     for p in 0..np {
         let (lf, lo) = (&win.lf[p * nl_w..(p + 1) * nl_w], &mut win.lo[p * ns_w..(p + 1) * ns_w]);
+        let len = t + 2;
         for y in h - 1..h + t + 1 {
-            for x in h - 1..h + t + 1 {
-                let q = y * w + x;
-                lo[q] = kernel::outflow(lf[q]).0
-                    + kernel::outflow(lf[q - 1]).1
-                    + kernel::outflow(lf[n + q]).0
-                    + kernel::outflow(lf[n + q - w]).1;
+            let q0 = y * w + h - 1;
+            let (fe, fw, fnn, fs) = (
+                run(lf, q0, len),
+                run(lf, q0 - 1, len),
+                run(lf, n + q0, len),
+                run(lf, n + q0 - w, len),
+            );
+            let o = run_mut(lo, q0, len);
+            for i in 0..len {
+                o[i] = kernel::outflow(fe[i]).0
+                    + kernel::outflow(fw[i]).1
+                    + kernel::outflow(fnn[i]).0
+                    + kernel::outflow(fs[i]).1;
             }
         }
         for (i, _, (a, b)) in &g.raw {
@@ -309,13 +330,64 @@ pub(super) fn step_comp(
     }
 
     // D2: every lane limited against its own amount, on the links touching
-    // the tile; the volume flux is the liquids' sum. The limit reads the
-    // true endpoints `(a, b)`, the net the endpoints restricted to the tile
-    // (else the sink) `(ra, rb)`.
-    let mut limit_link = |l: usize, (a, b): (usize, usize), (ra, rb): (usize, usize)| {
+    // the tile; the volume flux is the liquids' sum. Grid links a row of
+    // one lane at a time; then each tile segment's nets (every lane, and
+    // the energy with the volume) gathered from its four grid links; then
+    // the general links, which add to the nets of their endpoints
+    // restricted to the tile (else the sink).
+    limit_rows::<false>(win, (h - 1, h + t), (h, h + t));
+    limit_rows::<true>(win, (h, h + t), (h - 1, h + t));
+    for ly in 0..t {
+        let q0 = (ly + h) * w + h;
+        for p in 0..np {
+            let (lf, ln) = (&win.lf[p * nl_w..(p + 1) * nl_w], &mut win.ln[p * ns_w..(p + 1) * ns_w]);
+            let (fw, fe, fs, fnn) = (
+                run(lf, q0 - 1, t),
+                run(lf, q0, t),
+                run(lf, n + q0 - w, t),
+                run(lf, n + q0, t),
+            );
+            let o = run_mut(ln, q0, t);
+            for i in 0..t {
+                o[i] = i64::from(fw[i]) - i64::from(fe[i]) + i64::from(fs[i]) - i64::from(fnn[i]);
+            }
+        }
+        let (ew, ee, es, en) = (
+            run(&win.fe, q0 - 1, t),
+            run(&win.fe, q0, t),
+            run(&win.fe, n + q0 - w, t),
+            run(&win.fe, n + q0, t),
+        );
+        let (fw, fe, fs, fnn) = (
+            run(&win.ff, q0 - 1, t),
+            run(&win.ff, q0, t),
+            run(&win.ff, n + q0 - w, t),
+            run(&win.ff, n + q0, t),
+        );
+        let (pw, pc, pe, ps, pn) = (
+            run(&win.eps, q0 - 1, t),
+            run(&win.eps, q0, t),
+            run(&win.eps, q0 + 1, t),
+            run(&win.eps, q0 - w, t),
+            run(&win.eps, q0 + w, t),
+        );
+        let (enet, emix) = (run_mut(&mut win.enet, q0, t), run_mut(&mut win.emix, q0, t));
+        for i in 0..t {
+            enet[i] = i128::from(ew[i]) - i128::from(ee[i]) + i128::from(es[i]) - i128::from(en[i]);
+            emix[i] = (fw[i] > 0) & (pw[i] != pc[i])
+                | (fe[i] < 0) & (pe[i] != pc[i])
+                | (fs[i] > 0) & (ps[i] != pc[i])
+                | (fnn[i] < 0) & (pn[i] != pc[i]);
+        }
+    }
+    for &(i, (a, b)) in &g.lim {
+        let l = 2 * n + i as usize;
+        let (ta, tb) = g.link_ab[i as usize];
+        let (ta, tb) = (ta as usize, tb as usize);
+        let (ra, rb) = (a as usize, b as usize);
         let mut f = 0i32;
         for p in 0..np {
-            let (li, ai, bi) = (p * nl_w + l, p * ns_w + a, p * ns_w + b);
+            let (li, ai, bi) = (p * nl_w + l, p * ns_w + ta, p * ns_w + tb);
             (win.lf[li], win.lfr[li]) = kernel::limit(
                 (win.lf[li], win.lfr[li]),
                 (win.lo[ai], win.la[ai]),
@@ -328,30 +400,19 @@ pub(super) fn step_comp(
             win.ln[p * ns_w + rb] += i64::from(win.lf[li]);
         }
         win.ff[l] = f;
-        // Energy with the volume, at the source's eps.
+        // Energy with the volume, at the source's eps (SUBSTANCES.md
+        // section 3: a 64-bit product, summed in 128 bits).
         if f != 0 {
-            let ((src, dst), (rs, rd)) = if f > 0 { ((a, b), (ra, rb)) } else { ((b, a), (rb, ra)) };
-            let e = i128::from(win.eps[src]) * i128::from(f.unsigned_abs());
+            let ((src, dst), (rs, rd)) = if f > 0 {
+                ((ta, tb), (ra, rb))
+            } else {
+                ((tb, ta), (rb, ra))
+            };
+            let e = i128::from(win.eps[src] * u64::from(f.unsigned_abs()));
             win.enet[rs] -= e;
             win.enet[rd] += e;
             win.emix[rd] |= win.eps[src] != win.eps[dst];
         }
-    };
-    for y in h..h + t {
-        for x in h - 1..h + t {
-            let q = y * w + x;
-            limit_link(q, (q, q + 1), (q, q + 1));
-        }
-    }
-    for y in h - 1..h + t {
-        for x in h..h + t {
-            let q = y * w + x;
-            limit_link(n + q, (q, q + w), (q, q + w));
-        }
-    }
-    for &(i, (a, b)) in &g.lim {
-        let (ta, tb) = g.link_ab[i as usize];
-        limit_link(2 * n + i as usize, (ta as usize, tb as usize), (a as usize, b as usize));
     }
 
     // E: apply every lane and the energy, and write the tile in the Mixed
@@ -414,18 +475,34 @@ pub(super) fn step_comp(
         }
     }
     *summary = TileSummary::default();
-    let mut apply = |s: usize, ls: usize, res: &mut TileResult| -> i32 {
-        let mut v_new = 0i64;
-        let mut limited = false;
-        for p in 0..pl {
-            let a = kernel::apply(win.la[p * ns_w + s], win.ln[p * ns_w + s]);
-            debug_assert!(a >= 0);
-            c.a[p * ns_t + ls] = a;
-            if win.liq[p] {
-                v_new += i64::from(a);
-                limited |= win.lo[p * ns_w + s] > i64::from(win.la[p * ns_w + s]);
+    // Every lane applied a row at a time; the volume and whether a liquid
+    // was limited summed per segment over the lanes.
+    let (vacc, lim) = (&mut win.vacc[..t * t], &mut win.lim[..t * t]);
+    vacc.fill(0);
+    lim.fill(false);
+    for p in 0..pl {
+        let liquid = win.liq[p];
+        let (la, ln, lo) = (
+            &win.la[p * ns_w..(p + 1) * ns_w],
+            &win.ln[p * ns_w..(p + 1) * ns_w],
+            &win.lo[p * ns_w..(p + 1) * ns_w],
+        );
+        for ly in 0..t {
+            let (q0, lq0) = ((ly + h) * w + h, ly * t);
+            let (a0, n0, o0) = (run(la, q0, t), run(ln, q0, t), run(lo, q0, t));
+            let ca = run_mut(&mut c.a, p * ns_t + lq0, t);
+            kernel::apply_row(a0, n0, ca);
+            debug_assert!(ca.iter().all(|&a| a >= 0));
+            if liquid {
+                let (va, li) = (run_mut(vacc, lq0, t), run_mut(lim, lq0, t));
+                for i in 0..t {
+                    va[i] += i64::from(ca[i]);
+                    li[i] |= o0[i] > i64::from(a0[i]);
+                }
             }
         }
+    }
+    let mut seg_energy = |s: usize, ls: usize, v_new: i64, limited: bool, res: &mut TileResult| -> i32 {
         let v_new = kernel::apply(0, v_new);
         res.limited += u64::from(limited);
         let (eps, rho) = components::energy(
@@ -447,31 +524,53 @@ pub(super) fn step_comp(
                 out.v[lq] = 0;
                 continue;
             }
-            out.v[lq] = apply(q, lq, res);
+            out.v[lq] = seg_energy(q, lq, vacc[lq], lim[lq], res);
         }
     }
     for &(wi, li) in &g.own_segs {
-        out.gv[li as usize] = apply(n + wi as usize, t * t + li as usize, res);
+        let (s, ls) = (n + wi as usize, t * t + li as usize);
+        let (mut v_new, mut limited) = (0i64, false);
+        for p in 0..pl {
+            let a = kernel::apply(win.la[p * ns_w + s], win.ln[p * ns_w + s]);
+            debug_assert!(a >= 0);
+            c.a[p * ns_t + ls] = a;
+            if win.liq[p] {
+                v_new += i64::from(a);
+                limited |= win.lo[p * ns_w + s] > i64::from(win.la[p * ns_w + s]);
+            }
+        }
+        out.gv[li as usize] = seg_energy(s, ls, v_new, limited, res);
     }
-    let mut link_out = |l: usize, ll: usize, out_c: &mut i64, out_f: &mut i32| {
-        *out_c = win.nc[l];
-        *out_f = win.ff[l];
+    // The tile's links: velocity and volume flux, and every lane's
+    // remainder, a row at a time.
+    for ly in 0..t {
+        let (q0, lq0) = ((ly + h) * w + h, ly * t);
+        for (axis, (oc, of)) in [(&mut out.cx, &mut out.fx), (&mut out.cy, &mut out.fy)]
+            .into_iter()
+            .enumerate()
+        {
+            let (l0, ll0) = (axis * n + q0, axis * t * t + lq0);
+            let (ncr, ffr) = (run(&win.nc, l0, t), run(&win.ff, l0, t));
+            run_mut(oc, lq0, t).copy_from_slice(ncr);
+            run_mut(of, lq0, t).copy_from_slice(ffr);
+            for i in 0..t {
+                summarise(summary, ncr[i], ffr[i]);
+            }
+            for p in 0..pl {
+                run_mut(&mut c.lr, p * nl_t + ll0, t).copy_from_slice(run(&win.lfr, p * nl_w + l0, t));
+            }
+            run_mut(&mut c.er, ll0, t).copy_from_slice(run(&win.lfr, pl * nl_w + l0, t));
+        }
+    }
+    for &(wi, li) in &g.own_links {
+        let (l, li) = (2 * n + wi as usize, li as usize);
+        let ll = 2 * t * t + li;
+        (out.gc[li], out.gf[li]) = (win.nc[l], win.ff[l]);
         for p in 0..pl {
             c.lr[p * nl_t + ll] = win.lfr[p * nl_w + l];
         }
         c.er[ll] = win.lfr[pl * nl_w + l];
         summarise(summary, win.nc[l], win.ff[l]);
-    };
-    for ly in 0..t {
-        for lx in 0..t {
-            let (q, lq) = ((ly + h) * w + lx + h, ly * t + lx);
-            link_out(q, lq, &mut out.cx[lq], &mut out.fx[lq]);
-            link_out(n + q, t * t + lq, &mut out.cy[lq], &mut out.fy[lq]);
-        }
-    }
-    for &(wi, li) in &g.own_links {
-        let li = li as usize;
-        link_out(2 * n + wi as usize, 2 * t * t + li, &mut out.gc[li], &mut out.gf[li]);
     }
     out.rx.fill(0);
     out.ry.fill(0);
@@ -542,22 +641,33 @@ pub(super) fn comp_link(win: &mut Window, k: &LevelConsts, l: usize, ab: (u32, u
     win.done[l] = true;
     let pl = win.pal.len();
     let v_up = win.v[up];
+    // A patch is a grid link, recorded as a possible giver by
+    // `comp_links`; only general links are recorded here.
+    let record = l >= 2 * (win.w * win.w);
     for p in 0..=pl {
         let (aa, bb) = (win.la[p * ns_w + a], win.la[p * ns_w + b]);
         let liquid = p < pl && win.liq[p];
         let a_up = win.la[p * ns_w + up];
         let li = p * nl_w + l;
-        (win.lf[li], win.lfr[li]) = components::flux(sh, phi, a_up, v_up, liquid, aa == 0 && bb == 0, win.lr[li]);
+        let r = win.lr[li];
+        (win.lf[li], win.lfr[li]) = components::flux(sh, phi, a_up, v_up, liquid, aa == 0 && bb == 0, r);
+        if record && r != 0 && (if r > 0 { aa } else { bb }) == 0 {
+            win.give.push((l as u32, p as u32));
+        }
     }
 }
 
 /// Phases B and C of the grid links of one axis over `[x0, x1) x [y0, y1)`
-/// of the window, inputs found by position as in [`dense_links`]: the
-/// velocity, the share and `phi`, and every lane's raw flux. A dense
+/// of the window, inputs found by position as in [`dense_links`]. A dense
 /// position is an open segment (no ceiling), so its side is
 /// [`Side::open`]. The same arithmetic as [`comp_link`] on the slots
 /// [`slots_read`] names; a tile's patches are recomputed through
 /// [`comp_link`] after.
+///
+/// A row at a time: first each link's velocity, share and `phi` (one
+/// link's chain of dependent operations), into the row buffers; then each
+/// lane's raw flux over the row ([`lane_flux_row`]), and the row's
+/// possible givers of a hand-on.
 #[inline(always)]
 fn comp_links<const Y: bool>(win: &mut Window, k: &LevelConsts, (x0, x1): (usize, usize), (y0, y1): (usize, usize)) {
     let w = win.w;
@@ -583,66 +693,236 @@ fn comp_links<const Y: bool>(win: &mut Window, k: &LevelConsts, (x0, x1): (usize
         fric,
         rec,
         sh,
+        give,
+        rx0,
+        rphi,
+        rvup,
+        rup,
+        rkeep,
+        ..
+    } = win;
+    let len = x1 - x0;
+    let (c_al, r_al, f_al) = (&c[own..own + n], &r[own..own + n], &f[own..own + n]);
+    let f_cr = &f[other..other + n];
+    for y in y0..y1 {
+        // Link q joins a = q and b = q + along.
+        let q0 = y * w + x0;
+        let b0 = q0 + along;
+        let (fla, flb, hda, hdb, ta, tb, va, vb, fra, frb) = (
+            run(fl, q0, len),
+            run(fl, b0, len),
+            run(hd, q0, len),
+            run(hd, b0, len),
+            run(t, q0, len),
+            run(t, b0, len),
+            run(v, q0, len),
+            run(v, b0, len),
+            run(fric, q0, len),
+            run(fric, b0, len),
+        );
+        let (f_back, f_own, f_fwd) = (run(f_al, q0 - along, len), run(f_al, q0, len), run(f_al, b0, len));
+        let (f_alo, f_blo, f_ahi, f_bhi) = (
+            run(f_cr, q0 - cross, len),
+            run(f_cr, b0 - cross, len),
+            run(f_cr, q0, len),
+            run(f_cr, b0, len),
+        );
+        let (c_back, c_own, c_fwd, c_down, c_up) = (
+            run(c_al, q0 - along, len),
+            run(c_al, q0, len),
+            run(c_al, b0, len),
+            run(c_al, q0 - cross, len),
+            run(c_al, q0 + cross, len),
+        );
+        let r_own = run(r_al, q0, len);
+        let (ncr, shr) = (run_mut(nc, own + q0, len), run_mut(sh, own + q0, len));
+        let (x0r, phr, vur, upr, kpr) = (
+            &mut rx0[..len],
+            &mut rphi[..len],
+            &mut rvup[..len],
+            &mut rup[..len],
+            &mut rkeep[..len],
+        );
+        for i in 0..len {
+            let zf = fla[i].max(flb[i]);
+            let sa = Side::open(hda[i], ta[i]);
+            let sb = Side::open(hdb[i], tb[i]);
+            let mut nf = [0; 6];
+            nf[NF_BACK] = f_back[i];
+            nf[NF_FWD] = f_fwd[i];
+            nf[NF_A_LO] = f_alo[i];
+            nf[NF_A_HI] = f_ahi[i];
+            nf[NF_B_LO] = f_blo[i];
+            nf[NF_B_HI] = f_bhi[i];
+            let mut ncv = [0; 4];
+            ncv[NC_BACK] = c_back[i];
+            ncv[NC_FWD] = c_fwd[i];
+            ncv[NC_DOWN] = c_down[i];
+            ncv[NC_UP] = c_up[i];
+            let kf = k.kf(components::link_friction((fra[i], va[i]), (frb[i], vb[i])));
+            let inp = LinkIn {
+                zf,
+                zc: OPEN,
+                a: sa,
+                b: sb,
+                c: c_own[i],
+                r: r_own[i],
+                flux: f_own[i],
+                nf,
+                nc: ncv,
+                kf,
+            };
+            let (cn, keep) = kernel::momentum_keep(&inp, k);
+            ncr[i] = cn;
+            let s = if keep {
+                kernel::share(zf, OPEN, &sa, &sb, cn)
+            } else {
+                Share::Dry
+            };
+            shr[i] = s;
+            (x0r[i], phr[i], vur[i], upr[i], kpr[i]) = match s {
+                Share::Move { x0, up_a } => {
+                    let u = if up_a { q0 + i } else { b0 + i };
+                    (x0, components::phi(x0, v[u], cn, &mut rec[u]), v[u], up_a, true)
+                }
+                Share::Still => (0, 0, 0, true, true),
+                Share::Dry => (0, 0, 0, true, false),
+            };
+        }
+        for p in 0..=pl {
+            let liquid = p < pl && liq[p];
+            let la_p = &la[p * ns_w..(p + 1) * ns_w];
+            let (aa, bb) = (run(la_p, q0, len), run(la_p, b0, len));
+            let base = p * nl_w + own + q0;
+            let lr_s = run(lr, base, len);
+            let (lf_s, lfr_s) = (run_mut(lf, base, len), run_mut(lfr, base, len));
+            let any = lane_flux_row(
+                liquid,
+                (aa, bb),
+                (&*x0r, &*phr, &*vur, &*upr, &*kpr),
+                lr_s,
+                (lf_s, lfr_s),
+            );
+            if any {
+                for i in 0..len {
+                    let r = lr_s[i];
+                    if r != 0 && (if r > 0 { aa[i] } else { bb[i] }) == 0 {
+                        give.push(((own + q0 + i) as u32, p as u32));
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// A grid row's per-link values every lane reads in phase C (the row
+/// buffers of [`Window`]): `x0`, `phi`, the upwind volume, whether the
+/// upwind end is `a`, whether the link keeps its remainders.
+type RowShare<'a> = (&'a [i64], &'a [u64], &'a [i32], &'a [bool], &'a [bool]);
+
+/// One lane's raw flux and remainder over a row of grid links
+/// ([`components::flux`] without branches): `aa`, `bb` the lane's amounts
+/// at the links' ends, the row buffers of [`comp_links`], the old
+/// remainders `lr`. A still link has `x0 = phi = 0`, so it moves nothing
+/// and keeps its remainder; a dry link, or a lane neither end holds,
+/// moves nothing and clears it. Returns whether any link of the row may
+/// give its remainder in a hand-on (a nonzero remainder whose upwind end
+/// holds none of the lane).
+#[inline(always)]
+fn lane_flux_row(
+    liquid: bool,
+    (aa, bb): (&[i32], &[i32]),
+    (x0s, phis, vups, ups, keeps): RowShare,
+    lr: &[i32],
+    (lf, lfr): (&mut [i32], &mut [i32]),
+) -> bool {
+    let len = lf.len();
+    let (aa, bb, x0s, phis, vups, ups, keeps, lr, lfr) = (
+        &aa[..len],
+        &bb[..len],
+        &x0s[..len],
+        &phis[..len],
+        &vups[..len],
+        &ups[..len],
+        &keeps[..len],
+        &lr[..len],
+        &mut lfr[..len],
+    );
+    let mut any = false;
+    for i in 0..len {
+        let (a, b, r, x0) = (aa[i], bb[i], lr[i], x0s[i]);
+        let a_up = if ups[i] { a } else { b };
+        let empty = (a | b) == 0;
+        // a_up < 2^31 and phi <= 2^30: a 32 x 32 -> 64-bit product.
+        let m = (u64::from(a_up as u32) * u64::from(phis[i] as u32)) as i64;
+        let xf = if x0 < 0 { -m } else { m };
+        let x = if liquid & (a_up == vups[i]) { x0 } else { xf };
+        let x = if empty { 0 } else { x };
+        let rin = if keeps[i] & !empty { r } else { 0 };
+        let (fl, rn) = kernel::carry(x, rin);
+        lf[i] = fl;
+        lfr[i] = rn;
+        any |= (r != 0) & ((if r > 0 { a } else { b }) == 0);
+    }
+    any
+}
+
+/// Phase D2 of the grid links of one axis over `[x0, x1) x [y0, y1)`: every
+/// lane limited against its own amount at the link's ends, a row of one
+/// lane at a time; the volume flux `ff`, the liquid lanes' sum; and the
+/// energy with it `fe = eps_src F` (a 64-bit product, SUBSTANCES.md
+/// section 3), signed as the flux.
+#[inline(always)]
+fn limit_rows<const Y: bool>(win: &mut Window, (x0, x1): (usize, usize), (y0, y1): (usize, usize)) {
+    let w = win.w;
+    let n = w * w;
+    let (ns_w, nl_w) = (win.v.len(), win.c.len());
+    let pl = win.pal.len();
+    let along = if Y { w } else { 1 };
+    let own = if Y { n } else { 0 };
+    let Window {
+        la,
+        lo,
+        lf,
+        lfr,
+        liq,
+        ff,
+        fe,
+        eps,
         ..
     } = win;
     let len = x1 - x0;
     for y in y0..y1 {
         let q0 = y * w + x0;
         let b0 = q0 + along;
-        for i in 0..len {
-            let (a, b) = (q0 + i, b0 + i);
-            let l = own + a;
-            let zf = fl[a].max(fl[b]);
-            let sa = Side::open(hd[a], t[a]);
-            let sb = Side::open(hd[b], t[b]);
-            let mut nf = [0; 6];
-            nf[NF_BACK] = f[own + a - along];
-            nf[NF_FWD] = f[own + b];
-            nf[NF_A_LO] = f[other + a - cross];
-            nf[NF_A_HI] = f[other + a];
-            nf[NF_B_LO] = f[other + b - cross];
-            nf[NF_B_HI] = f[other + b];
-            let mut ncv = [0; 4];
-            ncv[NC_BACK] = c[own + a - along];
-            ncv[NC_FWD] = c[own + b];
-            ncv[NC_DOWN] = c[own + a - cross];
-            ncv[NC_UP] = c[own + a + cross];
-            let kf = k.kf(components::link_friction((fric[a], v[a]), (fric[b], v[b])));
-            let inp = LinkIn {
-                zf,
-                zc: OPEN,
-                a: sa,
-                b: sb,
-                c: c[l],
-                r: r[l],
-                flux: f[l],
-                nf,
-                nc: ncv,
-                kf,
-            };
-            let (cn, keep) = kernel::momentum_keep(&inp, k);
-            nc[l] = cn;
-            let s = if keep {
-                kernel::share(zf, OPEN, &sa, &sb, cn)
-            } else {
-                Share::Dry
-            };
-            let (up, phi) = match s {
-                Share::Move { x0, up_a } => {
-                    let u = if up_a { a } else { b };
-                    (u, components::phi(x0, v[u], cn, &mut rec[u]))
+        let ffr = run_mut(ff, own + q0, len);
+        ffr.fill(0);
+        for p in 0..=pl {
+            let liquid = p < pl && liq[p];
+            let (la_p, lo_p) = (&la[p * ns_w..(p + 1) * ns_w], &lo[p * ns_w..(p + 1) * ns_w]);
+            let (laa, lab, loa, lob) = (
+                run(la_p, q0, len),
+                run(la_p, b0, len),
+                run(lo_p, q0, len),
+                run(lo_p, b0, len),
+            );
+            let base = p * nl_w + own + q0;
+            let (fr, rr) = (run_mut(lf, base, len), run_mut(lfr, base, len));
+            for i in 0..len {
+                let (f, r) = kernel::limit((fr[i], rr[i]), (loa[i], laa[i]), (lob[i], lab[i]));
+                fr[i] = f;
+                rr[i] = r;
+                if liquid {
+                    ffr[i] += f;
                 }
-                _ => (a, 0),
-            };
-            sh[l] = s;
-            let v_up = v[up];
-            for p in 0..=pl {
-                let (aa, bb) = (la[p * ns_w + a], la[p * ns_w + b]);
-                let liquid = p < pl && liq[p];
-                let a_up = la[p * ns_w + up];
-                let li = p * nl_w + l;
-                (lf[li], lfr[li]) = components::flux(s, phi, a_up, v_up, liquid, aa == 0 && bb == 0, lr[li]);
             }
+        }
+        let (ea, eb) = (run(eps, q0, len), run(eps, b0, len));
+        let fer = run_mut(fe, own + q0, len);
+        for i in 0..len {
+            let f = ffr[i];
+            let e = (if f > 0 { ea[i] } else { eb[i] } * u64::from(f.unsigned_abs())) as i64;
+            fer[i] = if f < 0 { -e } else { e };
         }
     }
 }
@@ -665,10 +945,19 @@ fn comp_links<const Y: bool>(win: &mut Window, k: &LevelConsts, (x0, x1): (usize
 /// does not depend on the order of the links. A component that is its
 /// segments' whole volume never gives (an empty upwind is a dry one), so
 /// a one-liquid tile keeps the kernel's bits.
+///
+/// It visits only the possible givers phase C recorded (`Window::give`),
+/// in the order phase C formed them. A link and lane can give only with a
+/// nonzero old remainder whose upwind segment holds none of the lane;
+/// that is the record's test, on inputs nothing in phase C changes, so
+/// every giver is in the list, and each once (a patch is recorded by the
+/// grid pass only). The rest of the test runs here, after the patches and
+/// general links have their shares.
 pub(super) fn hand_on(win: &mut Window) {
     let (ns_w, nl_w) = (win.v.len(), win.c.len());
-    let np = win.pal.len() + 1;
-    for l in 0..nl_w {
+    let give = std::mem::take(&mut win.give);
+    for &(l, p) in &give {
+        let (l, p) = (l as usize, p as usize);
         if !win.done[l] {
             continue;
         }
@@ -678,34 +967,33 @@ pub(super) fn hand_on(win: &mut Window) {
             Share::Move { up_a, .. } => Some(up_a),
             Share::Dry => continue,
         };
-        for p in 0..np {
-            let r = win.lr[p * nl_w + l];
-            let pos = r > 0;
-            if r == 0 || still.is_some_and(|up_a| up_a != pos) {
-                continue;
-            }
-            let (u, d) = if pos { (a, b) } else { (b, a) };
-            if win.la[p * ns_w + u] != 0 || win.v[u] == 0 || win.la[p * ns_w + d] == 0 {
-                continue;
-            }
-            let m = win.nbk[l][usize::from(pos)];
-            if m == NONE || !win.done[m as usize] {
-                continue;
-            }
-            let m = m as usize;
-            if win.nbk[m][usize::from(!pos)] as usize != l {
-                continue;
-            }
-            let Share::Move { up_a, .. } = win.sh[m] else {
-                continue;
-            };
-            let um = if up_a { win.ab[m].0 } else { win.ab[m].1 } as usize;
-            if up_a != pos || um != d {
-                continue;
-            }
-            win.lfr[p * nl_w + l] = 0;
-            let i = p * nl_w + m;
-            (win.lf[i], win.lfr[i]) = kernel::carry((i64::from(win.lf[i]) << R_SHIFT) + i64::from(win.lfr[i]), r);
+        let r = win.lr[p * nl_w + l];
+        let pos = r > 0;
+        if r == 0 || still.is_some_and(|up_a| up_a != pos) {
+            continue;
         }
+        let (u, d) = if pos { (a, b) } else { (b, a) };
+        if win.la[p * ns_w + u] != 0 || win.v[u] == 0 || win.la[p * ns_w + d] == 0 {
+            continue;
+        }
+        let m = win.nbk[l][usize::from(pos)];
+        if m == NONE || !win.done[m as usize] {
+            continue;
+        }
+        let m = m as usize;
+        if win.nbk[m][usize::from(!pos)] as usize != l {
+            continue;
+        }
+        let Share::Move { up_a, .. } = win.sh[m] else {
+            continue;
+        };
+        let um = if up_a { win.ab[m].0 } else { win.ab[m].1 } as usize;
+        if up_a != pos || um != d {
+            continue;
+        }
+        win.lfr[p * nl_w + l] = 0;
+        let i = p * nl_w + m;
+        (win.lf[i], win.lfr[i]) = kernel::carry((i64::from(win.lf[i]) << R_SHIFT) + i64::from(win.lfr[i]), r);
     }
+    win.give = give;
 }

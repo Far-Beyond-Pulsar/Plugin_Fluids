@@ -89,6 +89,12 @@ pub fn link_friction((ra, va): (u64, i32), (rb, vb): (u64, i32)) -> u64 {
 /// came at the segment's own `eps` and the new `rho` stays in
 /// `[0, V')`, `eps` is unchanged; otherwise one division splits `E'`.
 /// Returns `(eps', rho')`.
+///
+/// Widths (SUBSTANCES.md section 3): `eps V + rho <= 2^62`, so `eps V` is
+/// a 64-bit product; `enet` is a sum of up to one `2^62` term a link and
+/// is summed in 128 bits; `E'` is then checked against `[0, 2^62]`, so the
+/// split is a 64-bit division (the crate's reciprocal has a 31-bit
+/// mantissa and is not exact for a 62-bit quotient).
 #[inline]
 pub fn energy(eps: u64, v: i32, rho: u64, v_new: i32, enet: i128, gnet: i64, mixed_in: bool) -> (u64, u64) {
     if !mixed_in && v_new > 0 {
@@ -97,15 +103,16 @@ pub fn energy(eps: u64, v: i32, rho: u64, v_new: i32, enet: i128, gnet: i64, mix
             return (eps, num as u64);
         }
     }
-    let e = i128::from(eps) * i128::from(v) + i128::from(rho) + enet + i128::from(gnet);
+    let e = i128::from(eps * v as u64) + i128::from(rho) + enet + i128::from(gnet);
     assert!(
         (0..=crate::energy::MAX_ELU as i128).contains(&e),
         "a segment's energy left [0, 2^62] ELU"
     );
+    let e = e as u64;
     if v_new > 0 {
-        ((e / i128::from(v_new)) as u64, (e % i128::from(v_new)) as u64)
+        (e / v_new as u64, e % v_new as u64)
     } else {
-        (0, e as u64)
+        (0, e)
     }
 }
 
