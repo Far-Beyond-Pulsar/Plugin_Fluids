@@ -1,0 +1,38 @@
+[package]
+name = "fluids_plugin"
+version = "0.1.0"
+edition = "2024"
+publish = false
+description = "Fluids (`pulsar.fluids`): the plugin's root crate, the one place it registers everything it contributes (runtime registrations always, the editor's with `editor`)"
+
+[features]
+# The plugin as a library of its own, loaded by the editor from plugins/editor:
+# cargo build -p <this package> --release --features dll
+dll = ["editor", "dep:plugin_editor_api", "plugin_editor_api/editor", "plugin_editor_api/shared-dylibs"]
+# The editor's registrations: the substance table's findings and the plugin's
+# icon. They need no editor crate; a game links the root without them.
+editor = []
+
+[dependencies]
+# The plugin library's editor plugin entry point (feature `dll`).
+plugin_editor_api = { workspace = true, optional = true }
+# The plugin gate and the builder its registrations go through.
+pulsar_plugins = { workspace = true }
+# The plugin's crates.
+fluids_component = { workspace = true }
+# The seams the plugin registers into: its folder and the project watcher's
+# asset updates, its settings group, the Problems panel's sources.
+engine_fs = { workspace = true }
+pulsar_settings = { workspace = true }
+pulsar_findings = { workspace = true }
+
+[dev-dependencies]
+# The plugin's integration tests (`tests/`): a project in a temporary folder.
+tempfile = { workspace = true }
+
+[lints]
+workspace = true
+
+# Also the plugin as a library of its own (feature `dll`, loaded by the editor).
+[lib]
+crate-type = ["cdylib", "rlib"]

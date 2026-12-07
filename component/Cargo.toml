@@ -1,0 +1,27 @@
+[package]
+name = "fluids_component"
+version = "0.1.0"
+edition = "2024"
+publish = false
+description = "Fluids (`pulsar.fluids`): the substance table as an asset: its file format, the project's union of files, its problems as findings"
+
+[dependencies]
+# The substance rows and their compiler, with their serialisation.
+fluids_sim = { workspace = true, features = ["serde"] }
+serde = { workspace = true }
+toml = { workspace = true }
+# Problems as findings of the Problems panel.
+pulsar_findings = { workspace = true }
+# The plugin's project setting (the shipped table).
+pulsar_settings = { workspace = true }
+pulsar-config = { workspace = true }
+# The open project, its files and their changes.
+engine_state = { workspace = true }
+engine_fs = { workspace = true }
+pulsar_events = { workspace = true }
+pulsar_plugins = { workspace = true }
+ui_types_common = { workspace = true }
+parking_lot = { workspace = true }
+
+[lints]
+workspace = true

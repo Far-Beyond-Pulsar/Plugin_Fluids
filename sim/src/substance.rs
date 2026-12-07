@@ -30,6 +30,11 @@ pub const MAX_SUBSTANCES: usize = u16::MAX as usize;
 pub type SubstanceId = u16;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[cfg_attr(
+    feature = "serde",
+    derive(serde::Serialize, serde::Deserialize),
+    serde(rename_all = "lowercase")
+)]
 pub enum Phase {
     /// Occupies volume in a column: its amount unit is 2^-18 m^3.
     Liquid,
@@ -42,16 +47,28 @@ pub enum Phase {
 
 /// A rate, in parts per 2^24 a second (a first-order rate constant).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize), serde(transparent))]
 pub struct Rate(pub u32);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(
+    feature = "serde",
+    derive(serde::Serialize, serde::Deserialize),
+    serde(deny_unknown_fields)
+)]
 pub struct Decay {
     pub rate: Rate,
     /// The product, or `None`: the mass leaves the domain (a sink, booked).
+    #[cfg_attr(feature = "serde", serde(default, skip_serializing_if = "Option::is_none"))]
     pub into: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(
+    feature = "serde",
+    derive(serde::Serialize, serde::Deserialize),
+    serde(deny_unknown_fields)
+)]
 pub struct SubstanceRow {
     pub name: String,
     pub phase: Phase,
@@ -60,6 +77,7 @@ pub struct SubstanceRow {
     pub density_g_m3: u32,
     /// Aerosols only: mass quanta per amount unit (liquids and gases: 0,
     /// their unit's mass is their density).
+    #[cfg_attr(feature = "serde", serde(default, skip_serializing_if = "is_zero"))]
     pub aerosol_unit_quanta: u32,
     /// Friction class for the column solver: a Chezy coefficient, m^(1/2)/s.
     pub chezy: u32,
@@ -70,13 +88,28 @@ pub struct SubstanceRow {
     /// Specific energy content at 0 K, J/kg (latent and chemical energy).
     /// Transition and reaction energies are differences of these.
     pub energy_j_kg: i64,
+    #[cfg_attr(feature = "serde", serde(default, skip_serializing_if = "Option::is_none"))]
     pub decay: Option<Decay>,
     /// Presenter data, carried and not interpreted here.
+    #[cfg_attr(feature = "serde", serde(default, skip_serializing_if = "Vec::is_empty"))]
     pub optics: Vec<u8>,
+    #[cfg_attr(feature = "serde", serde(default, skip_serializing_if = "Vec::is_empty"))]
     pub tags: Vec<String>,
 }
 
+/// Serialisation leaves out a zero aerosol unit (every row that is not an
+/// aerosol); reading defaults it to zero.
+#[cfg(feature = "serde")]
+fn is_zero(value: &u32) -> bool {
+    *value == 0
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(
+    feature = "serde",
+    derive(serde::Serialize, serde::Deserialize),
+    serde(rename_all = "lowercase")
+)]
 pub enum When {
     /// Runs while the cell is hotter than this, mK.
     Above(u32),
@@ -85,6 +118,11 @@ pub enum When {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(
+    feature = "serde",
+    derive(serde::Serialize, serde::Deserialize),
+    serde(deny_unknown_fields)
+)]
 pub struct TransitionRow {
     pub name: String,
     pub from: String,
@@ -92,13 +130,20 @@ pub struct TransitionRow {
     pub when: When,
     /// A kinetic cap (first order in `from`); `None`: only the energy the
     /// cell has past the threshold limits it.
+    #[cfg_attr(feature = "serde", serde(default, skip_serializing_if = "Option::is_none"))]
     pub rate: Option<Rate>,
     /// Optional check: the latent heat at the threshold, J/kg, that the
     /// substances' energies must give to within 1 J/kg.
+    #[cfg_attr(feature = "serde", serde(default, skip_serializing_if = "Option::is_none"))]
     pub latent_j_kg: Option<i64>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(
+    feature = "serde",
+    derive(serde::Serialize, serde::Deserialize),
+    serde(deny_unknown_fields)
+)]
 pub struct ReactionRow {
     pub name: String,
     /// (substance, mass parts) consumed per extent.
@@ -108,17 +153,28 @@ pub struct ReactionRow {
     /// First order in the first reactant.
     pub rate: Rate,
     /// Runs only at or above this temperature, mK.
+    #[cfg_attr(feature = "serde", serde(default, skip_serializing_if = "Option::is_none"))]
     pub min_temperature_mk: Option<u32>,
     /// Runs only where a substance with this tag is present.
+    #[cfg_attr(feature = "serde", serde(default, skip_serializing_if = "Option::is_none"))]
     pub requires_tag: Option<String>,
     /// Optional check: heat released per kg of reactants, J/kg (exact).
+    #[cfg_attr(feature = "serde", serde(default, skip_serializing_if = "Option::is_none"))]
     pub energy_j_kg: Option<i64>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[cfg_attr(
+    feature = "serde",
+    derive(serde::Serialize, serde::Deserialize),
+    serde(deny_unknown_fields)
+)]
 pub struct Table {
+    #[cfg_attr(feature = "serde", serde(default, skip_serializing_if = "Vec::is_empty"))]
     pub substances: Vec<SubstanceRow>,
+    #[cfg_attr(feature = "serde", serde(default, skip_serializing_if = "Vec::is_empty"))]
     pub transitions: Vec<TransitionRow>,
+    #[cfg_attr(feature = "serde", serde(default, skip_serializing_if = "Vec::is_empty"))]
     pub reactions: Vec<ReactionRow>,
 }
 
