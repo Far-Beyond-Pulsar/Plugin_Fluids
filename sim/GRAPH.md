@@ -675,8 +675,8 @@ the two runs; both are given) unless stated.
 | What | Measured |
 |---|---|
 | River network | 2^20 nodes, 2^20 - 1 links (2 km reaches, a binary tree to the sea), built in 1.2 s |
-| Bytes | 209 a node (relation, adjacency, state), 115 a link (geometry, state, calendar) |
-| Moving | 4.6e5 to 5.8e5 link steps a second; rates 13 and 14 (136 s and 273 s law steps) |
+| Bytes | 282 a node (relation, adjacency, contents of one part, derived amount and fluid, flags; 209 before a node held contents), 115 a link (geometry, state, calendar) |
+| Moving | 4.6e5 to 5.8e5 link steps a second (4.55e5 with contents, the slowest base step 2.66 s, within the earlier runs' spread); rates 13 and 14 (136 s and 273 s law steps) |
 | A base step on every link | 2.2 to 2.7 s on one core, 0.9 to 2.2 s on 2 threads, 0.56 to 1.6 s on 4 |
 | The same step in slices | 472 slices of 20,000 items, the slowest 48 to 119 ms |
 | At rest | a day of base steps (5,184,000) in 1.3 ms, no link step |
