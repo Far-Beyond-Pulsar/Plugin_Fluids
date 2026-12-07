@@ -170,6 +170,9 @@ pub(super) fn step_comp(
     win.nbk.resize(nl_w, [NONE; 2]);
     win.done.truncate(2 * n);
     win.done.resize(nl_w, false);
+    // At most one entry a link and lane: sized once, as the lanes are.
+    win.give.clear();
+    win.give.reserve(np * nl_w);
 
     // Gather the lanes. A Uniform or Heat tile's liquid is the kernel's
     // amount and link remainder, already in the window.
@@ -550,12 +553,19 @@ pub(super) fn comp_link(win: &mut Window, k: &LevelConsts, l: usize, ab: (u32, u
     win.done[l] = true;
     let pl = win.pal.len();
     let v_up = win.v[up];
+    // A patch is a grid link, recorded as a possible giver by
+    // `comp_links`; only general links are recorded here.
+    let record = l >= 2 * (win.w * win.w);
     for p in 0..=pl {
         let (aa, bb) = (win.la[p * ns_w + a], win.la[p * ns_w + b]);
         let liquid = p < pl && win.liq[p];
         let a_up = win.la[p * ns_w + up];
         let li = p * nl_w + l;
-        (win.lf[li], win.lfr[li]) = components::flux(sh, phi, a_up, v_up, liquid, aa == 0 && bb == 0, win.lr[li]);
+        let r = win.lr[li];
+        (win.lf[li], win.lfr[li]) = components::flux(sh, phi, a_up, v_up, liquid, aa == 0 && bb == 0, r);
+        if record && r != 0 && (if r > 0 { aa } else { bb }) == 0 {
+            win.give.push((l as u32, p as u32));
+        }
     }
 }
 
@@ -591,6 +601,7 @@ fn comp_links<const Y: bool>(win: &mut Window, k: &LevelConsts, (x0, x1): (usize
         fric,
         rec,
         sh,
+        give,
         ..
     } = win;
     let len = x1 - x0;
@@ -649,7 +660,11 @@ fn comp_links<const Y: bool>(win: &mut Window, k: &LevelConsts, (x0, x1): (usize
                 let liquid = p < pl && liq[p];
                 let a_up = la[p * ns_w + up];
                 let li = p * nl_w + l;
-                (lf[li], lfr[li]) = components::flux(s, phi, a_up, v_up, liquid, aa == 0 && bb == 0, lr[li]);
+                let r = lr[li];
+                (lf[li], lfr[li]) = components::flux(s, phi, a_up, v_up, liquid, aa == 0 && bb == 0, r);
+                if r != 0 && (if r > 0 { aa } else { bb }) == 0 {
+                    give.push((l as u32, p as u32));
+                }
             }
         }
     }
@@ -673,10 +688,19 @@ fn comp_links<const Y: bool>(win: &mut Window, k: &LevelConsts, (x0, x1): (usize
 /// does not depend on the order of the links. A component that is its
 /// segments' whole volume never gives (an empty upwind is a dry one), so
 /// a one-liquid tile keeps the kernel's bits.
+///
+/// It visits only the possible givers phase C recorded (`Window::give`),
+/// in the order phase C formed them. A link and lane can give only with a
+/// nonzero old remainder whose upwind segment holds none of the lane;
+/// that is the record's test, on inputs nothing in phase C changes, so
+/// every giver is in the list, and each once (a patch is recorded by the
+/// grid pass only). The rest of the test runs here, after the patches and
+/// general links have their shares.
 pub(super) fn hand_on(win: &mut Window) {
     let (ns_w, nl_w) = (win.v.len(), win.c.len());
-    let np = win.pal.len() + 1;
-    for l in 0..nl_w {
+    let give = std::mem::take(&mut win.give);
+    for &(l, p) in &give {
+        let (l, p) = (l as usize, p as usize);
         if !win.done[l] {
             continue;
         }
@@ -686,34 +710,33 @@ pub(super) fn hand_on(win: &mut Window) {
             Share::Move { up_a, .. } => Some(up_a),
             Share::Dry => continue,
         };
-        for p in 0..np {
-            let r = win.lr[p * nl_w + l];
-            let pos = r > 0;
-            if r == 0 || still.is_some_and(|up_a| up_a != pos) {
-                continue;
-            }
-            let (u, d) = if pos { (a, b) } else { (b, a) };
-            if win.la[p * ns_w + u] != 0 || win.v[u] == 0 || win.la[p * ns_w + d] == 0 {
-                continue;
-            }
-            let m = win.nbk[l][usize::from(pos)];
-            if m == NONE || !win.done[m as usize] {
-                continue;
-            }
-            let m = m as usize;
-            if win.nbk[m][usize::from(!pos)] as usize != l {
-                continue;
-            }
-            let Share::Move { up_a, .. } = win.sh[m] else {
-                continue;
-            };
-            let um = if up_a { win.ab[m].0 } else { win.ab[m].1 } as usize;
-            if up_a != pos || um != d {
-                continue;
-            }
-            win.lfr[p * nl_w + l] = 0;
-            let i = p * nl_w + m;
-            (win.lf[i], win.lfr[i]) = kernel::carry((i64::from(win.lf[i]) << R_SHIFT) + i64::from(win.lfr[i]), r);
+        let r = win.lr[p * nl_w + l];
+        let pos = r > 0;
+        if r == 0 || still.is_some_and(|up_a| up_a != pos) {
+            continue;
         }
+        let (u, d) = if pos { (a, b) } else { (b, a) };
+        if win.la[p * ns_w + u] != 0 || win.v[u] == 0 || win.la[p * ns_w + d] == 0 {
+            continue;
+        }
+        let m = win.nbk[l][usize::from(pos)];
+        if m == NONE || !win.done[m as usize] {
+            continue;
+        }
+        let m = m as usize;
+        if win.nbk[m][usize::from(!pos)] as usize != l {
+            continue;
+        }
+        let Share::Move { up_a, .. } = win.sh[m] else {
+            continue;
+        };
+        let um = if up_a { win.ab[m].0 } else { win.ab[m].1 } as usize;
+        if up_a != pos || um != d {
+            continue;
+        }
+        win.lfr[p * nl_w + l] = 0;
+        let i = p * nl_w + m;
+        (win.lf[i], win.lfr[i]) = kernel::carry((i64::from(win.lf[i]) << R_SHIFT) + i64::from(win.lfr[i]), r);
     }
+    win.give = give;
 }

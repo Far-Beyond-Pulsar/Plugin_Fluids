@@ -70,6 +70,10 @@ pub(super) struct Window {
     pub(super) ab: Vec<(u32, u32)>,
     pub(super) nbk: Vec<[u32; 2]>,
     pub(super) done: Vec<bool>,
+    /// The possible givers of a hand-on, `(link, lane)`, recorded by phase
+    /// C in the order it forms the fluxes: a nonzero old remainder whose
+    /// upwind segment (by the remainder's sign) holds none of the lane.
+    pub(super) give: Vec<(u32, u32)>,
     /// The process pass's segment and its copy before the step (used on
     /// the first window only).
     pub(super) lanes: Lanes,
@@ -142,6 +146,7 @@ impl Window {
             ab: (0..2 * n).map(|l| grid_link(l, w).1).collect(),
             nbk: (0..2 * n).map(|l| grid_link(l, w).2).collect(),
             done: (0..2 * n).map(|l| grid_link(l, w).0).collect(),
+            give: vec![],
             lanes: Lanes::default(),
             before: Lanes::default(),
         }

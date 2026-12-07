@@ -338,7 +338,7 @@ Three rules decide its fate:
   the next step, a link whose remainder's upwind segment holds none of the
   component (while that segment is wet, and while the link does not now
   move the other way) passes the remainder to the next link along the axis
-  (`tiles::hand_on`), if that link moves the same way out of the downwind
+  (`tiles::comp::hand_on`), if that link moves the same way out of the downwind
   segment, which holds the component, and names this link as its
   neighbour back. The giver's new remainder is zero; the receiver adds the
   remainder to its `X_s`. A giver has no units upwind, so its flux is zero;
@@ -365,6 +365,15 @@ the downwind segment the same way, so a remainder there has no receiver.
 It stays on its link, and it clears under the third rule once both ends
 hold none of the component. What is lost is progress of less than one
 unit, never mass: the units themselves have already crossed.
+
+**Only the possible givers are visited.** Phase C records a link and
+lane when its old remainder is nonzero and the upwind segment by the
+remainder's sign holds none of the lane (`Window::give`). Both inputs are
+the old state, which nothing in phase C changes, so every giver is in the
+list; a patch is recorded once, by the grid pass. The hand-on then tests
+the rest (the share, the downwind amount, the receiver) for those only.
+The list holds at most one entry a link and lane and is sized with the
+lanes, so a step still allocates nothing.
 
 **Which windows see a hand-on.** A hand-on on link `l` into link `m` out of
 the downwind segment `d` changes a value the tile writes only if `d` is
