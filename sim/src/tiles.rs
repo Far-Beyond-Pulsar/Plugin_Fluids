@@ -37,7 +37,7 @@ use crate::lanes::{Lane, Lanes};
 use crate::levels;
 use crate::process;
 use crate::substance::{Compiled, Phase, SubstanceId};
-use crate::units::{HEIGHT_LIMIT, LevelConsts, OPEN};
+use crate::units::{HEIGHT_LIMIT, LevelConsts, OPEN, R_SHIFT};
 
 /// Columns on a tile's side (KERNEL.md section 8, "Tile size").
 pub const TILE: usize = 32;
@@ -395,6 +395,12 @@ struct Window {
     tq: Vec<i32>,
     sh: Vec<Share>,
     phi: Vec<u64>,
+    /// Per link stepped in component mode: its endpoints and its
+    /// neighbours along its axis (`BACK`, `FWD`), for the hand-on of
+    /// stranded remainders; `done` marks the links phase C ran on.
+    ab: Vec<(u32, u32)>,
+    nbk: Vec<[u32; 2]>,
+    done: Vec<bool>,
 }
 
 impl Window {
@@ -434,6 +440,9 @@ impl Window {
             tq: vec![],
             sh: vec![],
             phi: vec![],
+            ab: vec![],
+            nbk: vec![],
+            done: vec![],
         }
     }
 
@@ -1083,6 +1092,12 @@ fn step_comp(
     win.sh.resize(nl_w, Share::Dry);
     win.phi.clear();
     win.phi.resize(nl_w, 0);
+    win.ab.clear();
+    win.ab.resize(nl_w, (0, 0));
+    win.nbk.clear();
+    win.nbk.resize(nl_w, [NONE; 2]);
+    win.done.clear();
+    win.done.resize(nl_w, false);
 
     // Gather the lanes. A Uniform or Heat tile's liquid is the kernel's
     // amount and link remainder, already in the window.
@@ -1226,6 +1241,7 @@ fn step_comp(
         let i = *i as usize;
         comp_link(win, k, table, 2 * n + i, g.link_ab[i], g.link_z[i], nb);
     }
+    hand_on(win);
 
     // D1: every lane's outflow from the segments within 1 of the tile.
     for p in 0..np {
@@ -1473,6 +1489,9 @@ fn comp_link(win: &mut Window, k: &LevelConsts, _table: &Compiled, l: usize, ab:
     };
     win.sh[l] = sh;
     win.phi[l] = phi;
+    win.ab[l] = ab;
+    win.nbk[l] = [nb[0], nb[1]];
+    win.done[l] = true;
     let pl = win.pal.len();
     let v_up = win.v[up];
     for p in 0..=pl {
@@ -1482,6 +1501,69 @@ fn comp_link(win: &mut Window, k: &LevelConsts, _table: &Compiled, l: usize, ab:
         let li = p * nl_w + l;
         (win.lf[li], win.lfr[li]) =
             components::flux(sh, phi, a_up, v_up, liquid, aa == 0 && bb == 0, win.lr[li]);
+    }
+}
+
+/// Phase C, last: remainders stranded by the units they were progress
+/// for (SUBSTANCES.md 5.3). A link's remainder of a component whose
+/// upwind segment (by the remainder's sign) holds none of it, while that
+/// segment is wet and the link does not now move the other way, belongs
+/// to the units that already crossed: it passes to the next link along
+/// the axis, when that link moves the same way out of the downwind
+/// segment, which holds the component, and names this link as its
+/// neighbour back. Otherwise it stays (and clears once neither endpoint
+/// holds the component). The total of the remainders is kept, so a
+/// component's mass-weighted position advances by `phi` a step to within
+/// the remainders on the links its upwind segments feed.
+///
+/// A link that gives has no units upwind, so its flux is zero and its new
+/// remainder was its old one; a link that receives has units upwind, so
+/// it never gives the same component in the same step, and the hand-on
+/// does not depend on the order of the links. A component that is its
+/// segments' whole volume never gives (an empty upwind is a dry one), so
+/// a one-liquid tile keeps the kernel's bits.
+fn hand_on(win: &mut Window) {
+    let (ns_w, nl_w) = (win.v.len(), win.c.len());
+    let np = win.pal.len() + 1;
+    for l in 0..nl_w {
+        if !win.done[l] {
+            continue;
+        }
+        let (a, b) = (win.ab[l].0 as usize, win.ab[l].1 as usize);
+        let still = match win.sh[l] {
+            Share::Still => None,
+            Share::Move { up_a, .. } => Some(up_a),
+            Share::Dry => continue,
+        };
+        for p in 0..np {
+            let r = win.lr[p * nl_w + l];
+            let pos = r > 0;
+            if r == 0 || still.is_some_and(|up_a| up_a != pos) {
+                continue;
+            }
+            let (u, d) = if pos { (a, b) } else { (b, a) };
+            if win.la[p * ns_w + u] != 0 || win.v[u] == 0 || win.la[p * ns_w + d] == 0 {
+                continue;
+            }
+            let m = win.nbk[l][usize::from(pos)];
+            if m == NONE || !win.done[m as usize] {
+                continue;
+            }
+            let m = m as usize;
+            if win.nbk[m][usize::from(!pos)] as usize != l {
+                continue;
+            }
+            let Share::Move { up_a, .. } = win.sh[m] else {
+                continue;
+            };
+            let um = if up_a { win.ab[m].0 } else { win.ab[m].1 } as usize;
+            if up_a != pos || um != d {
+                continue;
+            }
+            win.lfr[p * nl_w + l] = 0;
+            let i = p * nl_w + m;
+            (win.lf[i], win.lfr[i]) = kernel::carry((i64::from(win.lf[i]) << R_SHIFT) + i64::from(win.lfr[i]), r);
+        }
     }
 }
 
