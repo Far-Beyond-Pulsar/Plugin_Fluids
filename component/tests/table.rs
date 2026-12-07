@@ -31,15 +31,14 @@ fn the_shipped_table_compiles() {
         .iter()
         .map(|s| s.name.as_str())
         .collect();
-    assert_eq!(names, ["water", "ice", "water vapour", "dry air", "smoke"]);
+    assert_eq!(names, ["water", "water vapour", "dry air", "smoke"]);
     let phase = |name: &str| compiled.get(compiled.id(name).unwrap()).phase;
     assert_eq!(phase("water"), Phase::Liquid);
-    assert_eq!(phase("ice"), Phase::Aerosol);
     assert_eq!(phase("water vapour"), Phase::Gas);
     assert_eq!(phase("dry air"), Phase::Gas);
     assert_eq!(phase("smoke"), Phase::Aerosol);
     let processes: Vec<&str> = compiled.processes.iter().map(|p| p.name.as_str()).collect();
-    assert_eq!(processes, ["melt", "freeze", "boil", "condense"]);
+    assert_eq!(processes, ["boil", "condense"]);
 }
 
 /// Every field of every row kind set, the integers at their type's limits
@@ -199,6 +198,112 @@ fn a_name_in_two_files_is_a_problem_naming_both() {
 }
 
 #[test]
+fn a_name_in_three_files_is_one_problem_naming_all_three() {
+    let table = ProjectTable::load(vec![
+        file("c/water.substances.toml", &liquid("water")),
+        file(
+            "a/water.substances.toml",
+            &(liquid("oil") + &liquid("water")),
+        ),
+        file("b/water.substances.toml", &liquid("water")),
+    ]);
+    assert_eq!(table.problems.len(), 1, "{:#?}", table.problems);
+    let problem = &table.problems[0];
+    assert_eq!(
+        problem.files,
+        [
+            "a/water.substances.toml",
+            "b/water.substances.toml",
+            "c/water.substances.toml"
+        ]
+    );
+    assert_eq!(problem.row, "substance 'water'");
+}
+
+#[test]
+fn a_row_is_found_by_its_position_not_its_name() {
+    // A substance and a transition share the name "steam"; only the
+    // substance is wrong, so only its file is named.
+    let table = ProjectTable::load(vec![
+        file(
+            "a/steam.substances.toml",
+            &(liquid("water")
+                + &liquid("steam").replace("density_g_m3 = 1_000_000", "density_g_m3 = 0")),
+        ),
+        file(
+            "b/steam.substances.toml",
+            "[[transitions]]
+name = \"steam\"
+from = \"water\"
+to = \"steam\"
+when = { above = 373_124 }
+",
+        ),
+    ]);
+    let zero: Vec<_> = table
+        .problems
+        .iter()
+        .filter(|p| p.reason == "density is zero")
+        .collect();
+    assert_eq!(zero.len(), 1, "{:#?}", table.problems);
+    assert_eq!(zero[0].files, ["a/steam.substances.toml"]);
+    assert_eq!(zero[0].row, "substance 'steam'");
+    // An unnamed row is named by its position in the merged list.
+    let table = ProjectTable::load(vec![
+        file("a.substances.toml", &liquid("water")),
+        file("b.substances.toml", &liquid("")),
+    ]);
+    assert_eq!(table.problems.len(), 1, "{:#?}", table.problems);
+    assert_eq!(table.problems[0].files, ["b.substances.toml"]);
+    assert_eq!(table.problems[0].row, "substance #2 (unnamed)");
+}
+
+#[test]
+fn a_cycle_across_files_names_every_row_and_file_on_it() {
+    // Water boils above 373.124 K and its vapour condenses below 380 K:
+    // between the two, both run and mass cycles with no heat put in.
+    let water = liquid("water");
+    let vapour = liquid("vapour")
+        .replace("phase = \"liquid\"", "phase = \"gas\"")
+        .replace("density_g_m3 = 1_000_000", "density_g_m3 = 804")
+        .replace(
+            "heat_capacity_mj_kg_k = 4_000_000",
+            "heat_capacity_mj_kg_k = 1_865_000",
+        )
+        .replace("energy_j_kg = 0", "energy_j_kg = 3_120_667");
+    let table = ProjectTable::load(vec![
+        file(
+            "a/boil.substances.toml",
+            &(water
+                + &vapour
+                + "[[transitions]]
+name = \"boil\"
+from = \"water\"
+to = \"vapour\"
+when = { above = 373_124 }
+"),
+        ),
+        file(
+            "b/condense.substances.toml",
+            "[[transitions]]
+name = \"condense\"
+from = \"vapour\"
+to = \"water\"
+when = { below = 380_000 }
+",
+        ),
+    ]);
+    assert_eq!(table.problems.len(), 1, "{:#?}", table.problems);
+    let problem = &table.problems[0];
+    assert!(problem.reason.contains("cycle"), "{problem:?}");
+    assert_eq!(
+        problem.files,
+        ["a/boil.substances.toml", "b/condense.substances.toml"]
+    );
+    assert_eq!(problem.row, "transition 'boil', transition 'condense'");
+}
+
+#[test]
 fn each_compile_error_names_its_file_and_row() {
     let good = file(
         "a/good.substances.toml",
@@ -219,11 +324,12 @@ fn each_compile_error_names_its_file_and_row() {
         "d/weightless.substances.toml",
         &liquid("ghost").replace("density_g_m3 = 1_000_000", "density_g_m3 = 0"),
     );
-    // A melt that gives heat as it runs: it would run for ever.
+    // A transition that gives heat as it runs above its threshold: the heat
+    // keeps it running for ever.
     let runaway = file(
         "e/runaway.substances.toml",
-        &(liquid("hot ice").replace("energy_j_kg = 0", "energy_j_kg = 500_000")
-            + "[[transitions]]\nname = \"melt\"\nfrom = \"hot ice\"\nto = \"water\"\nwhen = { above = 273_150 }\n"),
+        &(liquid("hot brine").replace("energy_j_kg = 0", "energy_j_kg = 500_000")
+            + "[[transitions]]\nname = \"settle\"\nfrom = \"hot brine\"\nto = \"water\"\nwhen = { above = 273_150 }\n"),
     );
     // A decay faster than one e-fold a tick.
     let fast = file(
@@ -259,7 +365,7 @@ fn each_compile_error_names_its_file_and_row() {
     );
     found(
         "e/runaway.substances.toml",
-        "transition 'melt'",
+        "transition 'settle'",
         "runs without energy",
     );
     found(

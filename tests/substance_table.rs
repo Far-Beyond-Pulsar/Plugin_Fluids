@@ -94,7 +94,7 @@ fn a_copy_of_the_shipped_table_replaces_it_only_with_the_setting_off() {
     // files, and nothing is compiled.
     let both = live::load(root, true);
     assert_eq!(both.compiled, None);
-    assert_eq!(both.problems.len(), 5, "{:#?}", both.problems);
+    assert_eq!(both.problems.len(), 4, "{:#?}", both.problems);
     for problem in &both.problems {
         assert_eq!(problem.files, [copy, SHIPPED]);
         assert_eq!(problem.reason, "duplicate substance name");

@@ -62,17 +62,19 @@ the same on every machine.
   `fluids_component::format::MIGRATIONS` (step `n` takes version `n` to `n + 1`); a newer, missing or
   non-integer version is refused. An unknown key in a row or at the top of a file is refused.
 - **One table.** The table is the union of every substance file, in sorted path order. That order sets the
-  ids: substance `i` of the merged list is id `i`. A name defined twice, in one file or in two, is an error
-  naming both files.
+  ids: substance `i` of the merged list is id `i`. A name defined more than once, in one file or in several,
+  is one error naming every row that defines it and their files.
 - **Saved state.** Ids are positions in that order, so adding a file can move them. Anything saved with
   substance ids saves the table's names in id order beside them, and a load maps the saved ids to the
   current table by name.
 - **The shipped table.** `assets/substances/default.substances.toml` is served read-only at
-  `plugins/Fluids/substances/default.substances.toml`: water, ice, water vapour, dry air and smoke, with
-  melting, freezing, boiling and condensing. Each value names its source. A project's own files add to it.
+  `plugins/Fluids/substances/default.substances.toml`: water, water vapour, dry air and smoke, with
+  boiling and condensing. Each value names its source. Ice is not shipped yet: the simulation has no solid
+  phase yet, and ice carried as an aerosol would leave the liquid's volume, so a freezing pond would lose its
+  depth. A project's own files add to the shipped table.
   To replace it, copy it into the project, change the copy, and turn off the project setting
-  **Include the shipped substances** (`include_shipped_substances` in the plugin's settings). With the setting on, a copy defines every shipped name
-  twice and the table reports each duplicate.
+  **Include the shipped substances** (`include_shipped_substances` in the plugin's settings). With the
+  setting on, a copy defines every shipped name twice and the table reports one duplicate for each name.
 - **Problems.** Every parse and compile error is a Problems-panel finding (Project, error) that names the
   file or files and the row (`Substance 'water': duplicate substance name`) and opens the file. The editor
   reloads the table when a substance file changes, when the plugin set changes or when the setting changes,

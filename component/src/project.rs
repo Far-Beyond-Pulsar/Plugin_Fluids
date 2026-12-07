@@ -10,10 +10,12 @@
 //! 5).
 //!
 //! A substance name is one row in the whole project: the same name in two
-//! files is the compiler's `duplicate substance name`, reported against both
-//! files. Every problem names the files and the row it is about.
+//! files is the compiler's `duplicate substance name`, one error referencing
+//! every row that shares the name, reported against those rows' files. Every
+//! problem names the files and the rows it is about, mapped from the
+//! compiler's row references (`RowRef`), never from its text.
 
-use fluids_sim::substance::{Compiled, Table, TableError};
+use fluids_sim::substance::{Compiled, RowRef, Table, TableError};
 
 use crate::format::{self, RowKind};
 
@@ -127,68 +129,63 @@ impl ProjectTable {
     }
 }
 
-/// A compiler error with the files of the row it names.
+/// A compiler error with the files of the rows it references.
 ///
-/// The compiler names a row by its name (`water`, `boil`), a decay by its
-/// substance's name and ` (decay)`, a substance without a name by its
-/// position (`substance #3`), and a limit of the whole table as `table`. A
-/// name is looked up among every row of every kind: rows of two kinds that
-/// share a name are both named, which only lists one file too many.
+/// The compiler references each row by kind and position in the merged
+/// lists ([`RowRef`]), so a row's file is its entry in `origins`; a limit
+/// of the whole table references no row and names no file. The row is
+/// named the way the format names rows: `substance 'water'`, `decay of
+/// substance 'smoke'`, `transition #2 (unnamed)`; a cycle names each of
+/// its rows.
 fn problem(error: &TableError, rows: &Table, origins: &Origins, paths: &[String]) -> Problem {
     let mut files: Vec<usize> = Vec::new();
-    let mut kinds: Vec<RowKind> = Vec::new();
-    let mut found = |kind: RowKind, file: usize| {
+    let mut names: Vec<String> = Vec::new();
+    for &at in &error.rows {
+        let (file, name) = match at {
+            RowRef::Substance(i) => (
+                origins.substances[i],
+                named(RowKind::Substance, i, &rows.substances[i].name),
+            ),
+            RowRef::Decay(i) => (
+                origins.substances[i],
+                format!(
+                    "decay of {}",
+                    named(RowKind::Substance, i, &rows.substances[i].name)
+                ),
+            ),
+            RowRef::Transition(i) => (
+                origins.transitions[i],
+                named(RowKind::Transition, i, &rows.transitions[i].name),
+            ),
+            RowRef::Reaction(i) => (
+                origins.reactions[i],
+                named(RowKind::Reaction, i, &rows.reactions[i].name),
+            ),
+            RowRef::Table => {
+                names.push("the whole table".to_owned());
+                continue;
+            }
+        };
         if !files.contains(&file) {
             files.push(file);
         }
-        if !kinds.contains(&kind) {
-            kinds.push(kind);
+        if !names.contains(&name) {
+            names.push(name);
         }
-    };
-    let row = if let Some(index) = error
-        .row
-        .strip_prefix("substance #")
-        .and_then(|index| index.parse::<usize>().ok())
-    {
-        if let Some(&file) = origins.substances.get(index) {
-            found(RowKind::Substance, file);
-        }
-        format!("substance #{} (unnamed)", index + 1)
-    } else if let Some(name) = error.row.strip_suffix(" (decay)") {
-        for (row, &file) in rows.substances.iter().zip(&origins.substances) {
-            if row.name == name {
-                found(RowKind::Substance, file);
-            }
-        }
-        format!("decay of substance '{name}'")
-    } else if error.row == "table" {
-        "the whole table".to_owned()
-    } else {
-        let name = error.row.as_str();
-        for (row, &file) in rows.substances.iter().zip(&origins.substances) {
-            if row.name == name {
-                found(RowKind::Substance, file);
-            }
-        }
-        for (row, &file) in rows.transitions.iter().zip(&origins.transitions) {
-            if row.name == name {
-                found(RowKind::Transition, file);
-            }
-        }
-        for (row, &file) in rows.reactions.iter().zip(&origins.reactions) {
-            if row.name == name {
-                found(RowKind::Reaction, file);
-            }
-        }
-        match kinds.as_slice() {
-            [kind] => format!("{} '{name}'", kind.label()),
-            _ => format!("'{name}'"),
-        }
-    };
+    }
     files.sort_unstable();
     Problem {
         files: files.into_iter().map(|file| paths[file].clone()).collect(),
-        row,
+        row: names.join(", "),
         reason: error.reason.clone(),
+    }
+}
+
+/// A row by its name, else by its position in the merged list.
+fn named(kind: RowKind, index: usize, name: &str) -> String {
+    if name.is_empty() {
+        format!("{} #{} (unnamed)", kind.label(), index + 1)
+    } else {
+        format!("{} '{name}'", kind.label())
     }
 }

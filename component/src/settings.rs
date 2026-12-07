@@ -17,7 +17,7 @@ pub fn schema() -> NamespaceSchema {
     NamespaceSchema::new("Fluids", "The substance table the fluid simulation reads").setting(
         INCLUDE_SHIPPED,
         SchemaEntry::new(
-            "Include the substances the plugin ships (plugins/Fluids/substances/default.substances.toml: water, ice, water vapour, dry air, smoke) in the project's table. To replace them, copy that file into the project, edit the copy and turn this off.",
+            "Include the substances the plugin ships (plugins/Fluids/substances/default.substances.toml: water, water vapour, dry air, smoke) in the project's table. To replace them, copy that file into the project, edit the copy and turn this off.",
             true,
         )
         .label("Include the shipped substances")

@@ -4,8 +4,12 @@
 # A project's table is every `*.substances.toml` file in the project, in path
 # order, compiled as one. To add substances, write a file of your own beside
 # your assets. To replace this one, copy it into the project, edit the copy and
-# turn off Project Settings > Plugins > Fluids > "Include the shipped
-# substances". The plugin's README describes the format.
+# turn off the plugin's project setting "Include the shipped substances"
+# (`include_shipped_substances`). The plugin's README describes the format.
+#
+# Ice is not shipped yet: the simulation has no solid phase yet, and as a
+# carried aerosol, ice would leave the liquid's volume, so a freezing pond
+# would lose its depth instead of floating on it.
 #
 # Every value is an integer in the authored units of the simulation
 # (`sim/SUBSTANCES.md` section 2): densities in g/m^3, heat capacities in
@@ -38,25 +42,6 @@ heat_capacity_mj_kg_k = 4_181_300
 # The reference of every energy content.
 energy_j_kg = 0
 tags = ["wet"]
-
-[[substances]]
-name = "ice"
-# Carried by the liquid or the air it is in: a substance of the simulation is a
-# liquid, a gas or an aerosol, and ice in a flow (frazil, slush, hail) is
-# particles.
-phase = "aerosol"
-# Ice Ih at 0 C and 101325 Pa: 916.72 kg/m^3 (IAPWS-06, Feistel and Wagner,
-# 2006).
-density_g_m3 = 916_720
-# 256 mass quanta: 1 mg a unit.
-aerosol_unit_quanta = 256
-chezy = 0
-diffusion_mm2_s = 0
-# cp 2096.78 J/(kg K) at 273.15 K (IAPWS-06).
-heat_capacity_mj_kg_k = 2_096_780
-# Melting at 273.15 K with L = 333,550 J/kg (CRC Handbook of Chemistry and
-# Physics): h = 0 - 333,550 + (4,181.3 - 2,096.78) x 273.15 = 235,836.6.
-energy_j_kg = 235_837
 
 [[substances]]
 name = "water vapour"
@@ -109,23 +94,9 @@ heat_capacity_mj_kg_k = 709_000
 energy_j_kg = 0
 tags = ["toxic"]
 
-# Water's phase changes at standard pressure. Saturation in air (humidity,
+# Water's boiling and condensing at standard pressure. Saturation in air (humidity,
 # dew point) depends on the vapour's partial pressure: that is the air work of
 # phase f4, not a threshold row.
-
-[[transitions]]
-name = "melt"
-from = "ice"
-to = "water"
-when = { above = 273_150 }
-latent_j_kg = 333_550
-
-[[transitions]]
-name = "freeze"
-from = "water"
-to = "ice"
-when = { below = 273_150 }
-latent_j_kg = -333_550
 
 [[transitions]]
 name = "boil"

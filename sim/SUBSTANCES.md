@@ -573,7 +573,12 @@ validation refuses the row if the substances' energies disagree.
 ### 8.3 Validation
 
 `Table::compile` refuses, naming the row and the reason, every error at
-once (gate 6, `tests/subst_validation.rs`):
+once (gate 6, `tests/subst_validation.rs`). Each `TableError` also
+references the rows it is about by kind and position (`RowRef`: a
+substance, a substance's decay, a transition, a reaction, or the whole
+table), so a host maps an error to where the row was authored without
+reading its text. A duplicate name is one error referencing every row that
+shares it; a cycle references every process row on it:
 
 | Class | Reason given |
 |---|---|

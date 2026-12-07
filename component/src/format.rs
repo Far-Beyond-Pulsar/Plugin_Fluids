@@ -15,10 +15,10 @@
 //! energy_j_kg = 0
 //!
 //! [[transitions]]
-//! name = "freeze"
+//! name = "boil"
 //! from = "water"
-//! to = "ice"
-//! when = { below = 273_150 }
+//! to = "water vapour"
+//! when = { above = 373_124 }
 //! ```
 //!
 //! The rows are `fluids_sim`'s own types, read and written through its `serde`
