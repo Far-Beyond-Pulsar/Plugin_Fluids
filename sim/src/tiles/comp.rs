@@ -908,59 +908,22 @@ fn limit_rows<const Y: bool>(win: &mut Window, (x0, x1): (usize, usize), (y0, y1
             );
             let base = p * nl_w + own + q0;
             let (fr, rr) = (run_mut(lf, base, len), run_mut(lfr, base, len));
-            limit_lane_row(liquid, (laa, lab), (loa, lob), (fr, rr), ffr);
+            for i in 0..len {
+                let (f, r) = kernel::limit((fr[i], rr[i]), (loa[i], laa[i]), (lob[i], lab[i]));
+                fr[i] = f;
+                rr[i] = r;
+                if liquid {
+                    ffr[i] += f;
+                }
+            }
         }
-        energy_row(
-            &*ffr,
-            (run(eps, q0, len), run(eps, b0, len)),
-            run_mut(fe, own + q0, len),
-        );
-    }
-}
-
-/// One lane's limit over a row of grid links ([`kernel::limit`] for each):
-/// `la*`, `lo*` the lane's amounts and outflows at the links' ends, `fr`,
-/// `rr` its raw fluxes and remainders, limited in place; a liquid lane's
-/// limited fluxes are added to the row's volume flux `ffr`.
-#[inline(always)]
-fn limit_lane_row(
-    liquid: bool,
-    (laa, lab): (&[i32], &[i32]),
-    (loa, lob): (&[i64], &[i64]),
-    (fr, rr): (&mut [i32], &mut [i32]),
-    ffr: &mut [i32],
-) {
-    let len = fr.len();
-    let (laa, lab, loa, lob, rr, ffr) = (
-        &laa[..len],
-        &lab[..len],
-        &loa[..len],
-        &lob[..len],
-        &mut rr[..len],
-        &mut ffr[..len],
-    );
-    for i in 0..len {
-        let (f, r) = kernel::limit((fr[i], rr[i]), (loa[i], laa[i]), (lob[i], lab[i]));
-        fr[i] = f;
-        rr[i] = r;
-        if liquid {
-            ffr[i] += f;
+        let (ea, eb) = (run(eps, q0, len), run(eps, b0, len));
+        let fer = run_mut(fe, own + q0, len);
+        for i in 0..len {
+            let f = ffr[i];
+            let e = (if f > 0 { ea[i] } else { eb[i] } * u64::from(f.unsigned_abs())) as i64;
+            fer[i] = if f < 0 { -e } else { e };
         }
-    }
-}
-
-/// The energy a row of grid links moves with its volume flux `ff`:
-/// `fe = eps_src F`, signed as the flux, the source being `a` (`ea`) when
-/// the flux is positive and `b` (`eb`) otherwise. A 64-bit product, as
-/// `|F| <= V_src` and `eps V <= 2^62` (SUBSTANCES.md section 3).
-#[inline(always)]
-fn energy_row(ff: &[i32], (ea, eb): (&[u64], &[u64]), fe: &mut [i64]) {
-    let len = fe.len();
-    let (ff, ea, eb) = (&ff[..len], &ea[..len], &eb[..len]);
-    for i in 0..len {
-        let f = ff[i];
-        let e = (if f > 0 { ea[i] } else { eb[i] } * u64::from(f.unsigned_abs())) as i64;
-        fe[i] = if f < 0 { -e } else { e };
     }
 }
 
@@ -1050,16 +1013,14 @@ mod tests {
         }
     }
 
-    /// The row forms of phase C and D2 equal their scalar forms on the same
-    /// inputs: [`lane_flux_row`] against [`components::flux`] (and the
-    /// hand-on record against its test), [`limit_lane_row`] against
-    /// [`kernel::limit`] with the volume sum, [`energy_row`] against the
-    /// 128-bit product. Pseudo-random rows with the edge values: zero and
-    /// the largest amounts, `phi` 0 and `2^30`, still, dry and moving
-    /// links, empty lanes, remainders of both signs, liquids that are the
-    /// whole upwind volume.
+    /// [`lane_flux_row`] equals [`components::flux`] link by link on the
+    /// same inputs, and its hand-on record equals the record's test.
+    /// Pseudo-random rows with the edge values: zero and the largest
+    /// amounts, `phi` 0 and `2^30`, still, dry and moving links, empty
+    /// lanes, remainders of both signs, liquids that are the whole upwind
+    /// volume.
     #[test]
-    fn row_forms_equal_their_scalar_forms() {
+    fn lane_flux_row_is_the_link_flux() {
         let mut next = stream(0x2545_f491_4f6c_dd1d);
         const LEN: usize = 38;
         for round in 0..20_000 {
@@ -1101,11 +1062,11 @@ mod tests {
                     0 => Share::Still,
                     1 => Share::Dry,
                     _ => {
-                        let up_a = next() % 2 == 0;
+                        let up_a = next().is_multiple_of(2);
                         let v = if up_a { va[i] } else { vb[i] };
                         let x0 = ((next() % (u64::from(v as u32) << 30).max(1)) as i64).max(0);
                         Share::Move {
-                            x0: if next() % 2 == 0 { x0 } else { -x0 },
+                            x0: if next().is_multiple_of(2) { x0 } else { -x0 },
                             up_a,
                         }
                     }
@@ -1144,57 +1105,108 @@ mod tests {
                 any_scalar |= r != 0 && (if r > 0 { aa[i] } else { bb[i] }) == 0;
             }
             assert_eq!(any, any_scalar);
+        }
+    }
 
-            // D2: the limit against each end's outflow, which may be under,
-            // at or over the amount.
-            let (mut loa, mut lob) = ([0i64; LEN], [0i64; LEN]);
-            for i in 0..LEN {
-                for (o, a) in [(&mut loa[i], aa[i]), (&mut lob[i], bb[i])] {
-                    *o = match next() % 4 {
-                        0 => i64::from(a),
-                        1 => i64::from(a) + 1 + (next() % (1 << 33)) as i64,
-                        _ => (next() % (u64::from(a as u32) + 1)) as i64,
+    /// [`limit_rows`] on a window equals the link-by-link form: each lane
+    /// of each grid link touching the tile limited by [`kernel::limit`]
+    /// against its source's outflow (under and over its amount), the
+    /// volume flux the liquid lanes' sum, and the energy with it
+    /// `eps_src F` against the 128-bit product, with `eps V` at and around
+    /// `2^62`.
+    #[test]
+    fn limit_rows_is_the_link_limit() {
+        let mut next = stream(0x8b4f_2a11_93c7_d065);
+        let t = 8;
+        for round in 0..300 {
+            let mut win = Window::new(t);
+            let (w, h) = (win.w, HALO);
+            let n = w * w;
+            let pl = 1 + round % 4;
+            let np = pl + 1;
+            win.pal = (0..pl as u16).collect();
+            win.liq = (0..pl).map(|p| p == 0 || next().is_multiple_of(2)).collect();
+            let (ns_w, nl_w) = (win.v.len(), win.c.len());
+            win.la = vec![0; np * ns_w];
+            win.lo = vec![0; np * ns_w];
+            win.lf = vec![0; np * nl_w];
+            win.lfr = vec![0; np * nl_w];
+            win.eps = vec![0; ns_w];
+            for q in 0..n {
+                let v = (next() >> 34).max(1);
+                win.v[q] = v as i32;
+                let eps_max = (1u64 << 62) / v;
+                win.eps[q] = match next() % 3 {
+                    0 => eps_max,
+                    1 => 0,
+                    _ => next() % (eps_max + 1),
+                };
+                // The lanes' amounts sum to at most the volume, so a
+                // limited volume flux is at most the source's volume.
+                let share = v / np as u64;
+                for p in 0..np {
+                    let a = match next() % 4 {
+                        0 => 0,
+                        1 => share as i32,
+                        _ => (next() % (share + 1)) as i32,
                     };
+                    win.la[p * ns_w + q] = a;
                 }
             }
-            let mut ff = [0i32; LEN];
-            for i in 0..LEN {
-                ff[i] = (next() % 4) as i32 - 3;
+            for l in 0..2 * n {
+                for p in 0..np {
+                    let f = (next() % (1 << 30)) as i32 >> (next() % 31);
+                    win.lf[p * nl_w + l] = if next().is_multiple_of(2) { f } else { -f };
+                    win.lfr[p * nl_w + l] = (next() % (1 << 30)) as i32 * if next().is_multiple_of(2) { 1 } else { -1 };
+                }
             }
-            let ff0 = ff;
-            let (mut fr, mut rr) = (lf, lfr);
-            limit_lane_row(liquid, (&aa, &bb), (&loa, &lob), (&mut fr, &mut rr), &mut ff);
-            for i in 0..LEN {
-                let want = kernel::limit((lf[i], lfr[i]), (loa[i], aa[i]), (lob[i], bb[i]));
-                assert_eq!((fr[i], rr[i]), want);
-                assert_eq!(ff[i], ff0[i] + if liquid { want.0 } else { 0 });
+            // Each segment's outflow from its four links, as D1 forms it, so
+            // a source's outflow is at least each of its outgoing fluxes and
+            // under or over its amount by the draw.
+            for p in 0..np {
+                for q in w + 1..n - w - 1 {
+                    let lf = &win.lf[p * nl_w..];
+                    win.lo[p * ns_w + q] = kernel::outflow(lf[q]).0
+                        + kernel::outflow(lf[q - 1]).1
+                        + kernel::outflow(lf[n + q]).0
+                        + kernel::outflow(lf[n + q - w]).1;
+                }
             }
-
-            // The energy with the volume flux, at and around eps V = 2^62.
-            let (mut ea, mut eb, mut ffe) = ([0u64; LEN], [0u64; LEN], [0i32; LEN]);
-            for i in 0..LEN {
-                let v = (next() >> 33).max(1);
-                let eps_max = (1u64 << 62) / v;
-                ea[i] = if next() % 2 == 0 {
-                    eps_max
-                } else {
-                    next() % (eps_max + 1)
-                };
-                eb[i] = if next() % 2 == 0 {
-                    eps_max
-                } else {
-                    next() % (eps_max + 1)
-                };
-                let f = (next() % (v + 1)) as i32;
-                ffe[i] = if next() % 2 == 0 { f } else { -f };
+            let (lf0, lfr0) = (win.lf.clone(), win.lfr.clone());
+            limit_rows::<false>(&mut win, (h - 1, h + t), (h, h + t));
+            limit_rows::<true>(&mut win, (h, h + t), (h - 1, h + t));
+            let mut links = vec![];
+            for y in h..h + t {
+                for x in h - 1..h + t {
+                    let q = y * w + x;
+                    links.push((q, q, q + 1));
+                }
             }
-            let mut fe = [0i64; LEN];
-            energy_row(&ffe, (&ea, &eb), &mut fe);
-            for i in 0..LEN {
-                let f = ffe[i];
-                let src = if f > 0 { ea[i] } else { eb[i] };
-                let want = i128::from(src) * i128::from(f.unsigned_abs()) * i128::from(f.signum());
-                assert_eq!(i128::from(fe[i]), want);
+            for y in h - 1..h + t {
+                for x in h..h + t {
+                    let q = y * w + x;
+                    links.push((n + q, q, q + w));
+                }
+            }
+            for (l, a, b) in links {
+                let mut f = 0i32;
+                for p in 0..np {
+                    let li = p * nl_w + l;
+                    let want = kernel::limit(
+                        (lf0[li], lfr0[li]),
+                        (win.lo[p * ns_w + a], win.la[p * ns_w + a]),
+                        (win.lo[p * ns_w + b], win.la[p * ns_w + b]),
+                    );
+                    assert_eq!((win.lf[li], win.lfr[li]), want, "link {l} lane {p}");
+                    if p < pl && win.liq[p] {
+                        f += want.0;
+                    }
+                }
+                assert_eq!(win.ff[l], f);
+                let src = if f > 0 { win.eps[a] } else { win.eps[b] };
+                let e = i128::from(src) * i128::from(f.unsigned_abs()) * i128::from(f.signum());
+                assert!(e.unsigned_abs() <= 1 << 62);
+                assert_eq!(i128::from(win.fe[l]), e, "link {l}");
             }
         }
     }
