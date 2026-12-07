@@ -1,9 +1,12 @@
 # Integer units of the column kernel
 
 Every quantity the liquid kernel holds or computes is an integer. This file
-derives the units and widths from the requirements, says which width each
-intermediate product uses, and states each quantity's truncation error.
-`src/units.rs` holds the constants; its tests check the bounds stated here.
+derives the units and widths from the requirements, gives each stored
+quantity and each intermediate on the step's path its width and bound, and
+states each quantity's truncation error. `src/units.rs` holds the constants
+and `src/levels.rs` the remainders; their tests check the bounds stated
+here. KERNEL.md section 9 derives the formulations that keep the
+intermediates narrow.
 
 ## Requirements
 
@@ -16,139 +19,206 @@ intermediate product uses, and states each quantity's truncation error.
 | A planet's ocean total | Earth: 1.335e18 m^3 |
 | Tick | the engine's fixed 1/60 s (`pulsar_core::TickMode`) |
 | Same bits on every machine | integer arithmetic only, no floats in a kernel module |
+| A step's path | 32-bit stored state, no product past 64 bits, so a GPU with 32-bit integers can run the same arithmetic |
 
-## Height: the quantum delta = 2^-14 m
+## Heights: `i32` counts of delta = 2^-14 m
 
-Heights (bed, floor, ceiling) are `i32` counts of `delta = 2^-14 m =
-0.061 mm`. 2^-13 m (0.122 mm) would miss the 0.1 mm requirement, so 2^-14 is
-the coarsest power of two that meets it. A power of two keeps level changes
-to shifts. `i32` covers +-2^31 delta = +-131 km, which holds any terrain
-relative to a chart's datum (Earth's relief is -11 km to +8.8 km).
+Heights (bed, floor, ceiling, head) are `i32` counts of
+`delta = 2^-14 m = 0.061 mm` at every level. 2^-13 m (0.122 mm) would miss
+the 0.1 mm requirement, so 2^-14 is the coarsest power of two that meets it.
+A power of two keeps level changes to shifts.
 
-Truncation: an authored height is rounded to the nearest delta, so the
-error is at most delta/2 = 0.031 mm.
+The kernel's range is `|z| <= HEIGHT_LIMIT = 2^30 - 1` delta, 65.5 km about
+the chart's datum. Then the difference of two heads and the depth of any
+opening fit `i32` (under 2^31), and the sum of two depths fits `i64`. Earth's
+relief is -11 km to +8.8 km about its reference radius, so a planet whose
+chart datum is at that radius needs a sixth of the range.
+`LevelConsts::height` refuses a height outside it, and the builder refuses a
+floor, ceiling or initial head at the limit. A full segment's slot head
+saturates at the limit (`kernel::head`), so nothing wraps.
 
-## Amount: one unit = (0.25 m)^2 x delta = 2^-18 m^3 = 3.8 mL
+Truncation: an authored height is rounded to the nearest delta, at most
+delta/2 = 0.031 mm.
 
-A column's amount is an `i64` count of the finest column's area times one
-height quantum. Every level uses the same unit, so a coarse column's amount
-is the sum of its children's amounts, exactly. That sum is what
-the hierarchy's hand-overs rely on (`fluids.md` section 3.5).
+## Amounts: level units, `i32`, and a remainder in base units
 
-A column at level `L` has sides of `0.25 x 2^L m` and area `4^L` finest
-cells. One delta of depth there is `4^L` units, so its depth resolution is
-`delta / 4^L`. Depth is always the exact amount divided by `4^L`: the
-amount is the state, and depth is a view of it.
+The **base unit** is the finest column's area times one delta:
+`(0.25 m)^2 x 2^-14 m = 2^-18 m^3 = 3.8 mL`. Totals, ledgers and hand-overs
+count base units, so a coarse column's amount is the sum of its children's,
+exactly (`fluids.md` section 3.5).
 
-Width. The deepest column, 11 km = 1.80e8 delta = 2^27.43 delta, holds
-`2^(27.43 + 2L)` units at level `L`. `i64` holds 2^63, so:
+At level `L` the kernel counts a segment's amount `V` in **level units**: one
+delta of depth over the level's cell, `4^L` base units. A free surface is
+then `floor + V` and every head, floor, depth and amount on the step's path
+is an `i32` count of delta. `V` is an `i32`: 2^31 delta is 131 km of depth,
+twelve times the deepest column, at every level.
 
-| Level | Cell | Full 11 km column | Fits `i64` |
-|---|---|---|---|
-| 0 | 0.25 m | 2^27.4 | yes |
-| 10 | 256 m | 2^47.4 | yes |
-| 15 | 8.2 km | 2^57.4 | yes |
-| 17 | 32.8 km | 2^61.4 | yes, 3x headroom |
-| 18 | 65.5 km | 2^63.4 | **no** |
+The part of a segment's amount under one level unit is its **remainder**
+`rem`, `0 <= rem < 4^L` base units, so the amount is exactly
+`V 4^L + rem`. The tile keeps it per dense column and per general segment
+(`Tile::rem`, `Tile::grem`, `u64`: `4^17 = 2^34` at the coarsest level), and
+not at level 0, where a level unit is a base unit. The step moves whole level
+units and never reads or writes `rem`, so the step's ledger identity holds in
+level units and the remainder adds a constant. A hand-over is defined on
+base units (`levels.rs`):
 
-Level 17 (32.8 km) is the coarsest column level, which is "tens of km". Coarser
-than that is the graph's job (`fluids.md` 3.5), and the graph holds its
-node totals in `i128`.
+- `split(a, L)` writes `a` base units as `(V, rem)`, `join` reads them back;
+- `add((V, rem), L, d)` adds `d` base units, carrying whole level units into
+  `V`;
+- `coarsen` writes four segments of level `L` as one of level `L + 1`, the
+  exact sum;
+- `refine` shares one segment of level `L + 1` among four of level `L` in
+  proportion to weights, each child within one base unit of its share and
+  the shares summing exactly.
+
+Each is pure and exact: the base units over the segments a hand-over touches
+are the same before and after (`levels::tests`). `TileSet::add_base` adds
+base units to one segment and books them in the ledger.
 
 Truncation: none. An amount moves only as an integer flux that leaves one
-segment and enters another, so the total of a closed domain is the same
-integer after every step.
+segment and enters another, and a hand-over moves base units exactly.
 
-## Totals: `i128`
+## Totals: `i128` in base units
 
-Earth's ocean is 1.335e18 m^3 = 3.5e23 units = 2^78.2. `i64` (2^63) cannot
-hold it, and `i128` (2^127) holds 2^48 of them. Ledgers, domain totals and
-graph nodes are `i128`. The kernel never multiplies a total.
+Earth's ocean is 1.335e18 m^3 = 2^78.2 base units. `i128` holds 2^48 of
+them. Ledgers, domain totals (`TileSet::total`) and graph nodes are `i128`
+base units. The largest column, `i32::MAX` level units at level 17, is
+2^65 base units. The kernel never multiplies a total.
 
-## Surface height inside the kernel: `i64` in amount units of the level
+## Time and the level's step
 
-At level `L` the kernel measures every height in that level's amount units,
-`delta / 4^L`, so a free surface is `floor x 4^L + amount`. The units
-match, so the surface carries the amount's full resolution and lake-at-rest
-comparisons are exact. The builder converts a level's `i32` heights once.
+A level steps `n` substeps in `2^L` ticks: `dt = 2^L / (60 n)` s, exactly.
+The cell is `dx = 2^(L - 2)` m, so `dt / dx = 1 / (15 n)` at every level.
+The Courant number of a speed, and so `G` below, does not depend on the
+level, and a coarse level steps once for each of its finer level's `2^L`
+ticks. `n` is at most `MAX_SUBSTEPS = 4096`. There are no fractional
+seconds; the step count is a `u64`.
 
-Width: every level height (floor, ceiling, head) is kept under 2^62 in
-magnitude, so the difference of any two fits `i64`. `|z| x 4^L < 2^62`: up to
-level 15, any `i32` height fits (`2^31 x 2^30 = 2^61`). At level 16, heights
-must stay within +-65 km of the chart's datum, and at level 17 within
-+-16.4 km. The bound is on positions, not on depth: a column from -11 km to
-0 has `|z| = 11 km` and head 0. The builder refuses heights outside these
-bounds, and a full segment's slot head saturates at 2^62, so nothing wraps.
-A planet keeps its chart datum at the reference radius, so Earth needs
-+-11 km.
+## Velocity: a Q62 accumulator and a Q30 transport velocity
 
-## Velocity: the Courant number `c = u dt / dx` in Q60, `i64`
+A link carries the Courant number `c = u dt / dx`, a fraction of a cell a
+step, as `c 2^62` in an `i64` (the accumulator). The clamp keeps
+`|c| <= 1/2 = 2^61` (KERNEL.md section 4). The **transport velocity**
+`c_t = trunc(c / 2^32)`, Q30, at most 2^29, is what the flux, friction and
+the rest rule read. Gravity and advection add to the accumulator.
 
-A face carries `c = u dt / dx`, a dimensionless fraction of a cell a step,
-stored as `c x 2^60`. Storing the Courant number instead of a velocity
-removes `dt` and `dx` from the flux. A face moves
-`h_up x c` units a step, which is one multiply.
+**Gravity.** A head difference of one delta changes `c` by
+`G = g dt^2 delta / dx^2 = 9.80665 x 2^-14 / (225 n^2)`, stored as
+`g62 = round(G 2^62)` (`LevelConsts::g62`):
 
-- Range: the stability limit clamps `|c|` to 1/2 = 2^59 (KERNEL.md, "Stability").
-- Resolution: 2^-60 of a cell a step. At level 0 with `dt = 1/60 s` that is
-  1.3e-17 m/s.
-- Why Q60. Gravity adds `G x dP` a step, where `G = g dt^2 (delta/4^L) /
-  dx^2` is the Courant change from one amount unit of head. `G` falls as
-  `16^-L x n^-2` for `n` substeps a tick. At level 0, `n = 1`,
-  `G = 2.66e-6`. At level 17, where `dt` grows with `dx`, it is about
-  1e-26 a unit, and one delta of head (`4^17` units) gives `2^34 x G`.
-  In Q60, that is still about 170 counts. Q30 would round it to zero, and
-  coarse levels would feel no gravity from a small slope.
+| `n` | `g62` | bits |
+|---|---|---|
+| 1 | 1.227e13 | 43.5 |
+| 4 | 7.668e11 | 39.5 |
+| 64 | 2.995e9 | 31.5 |
+| 4096 | 731,237 | 19.5 |
 
-Truncation: each step rounds the gravity increment to the nearest count
-(error at most 2^-61) and truncates the advection increment toward zero
-(error under 2^-60). Both are symmetric under reflection of the grid.
+Its rounding is at most half a count, a relative 6.8e-7 at `n = 4096` and
+4e-14 at `n = 1`.
 
-## Gravity constant: a mantissa and a shift
+**Why the accumulator is wider than the transport velocity.** In Q30,
+`G 2^30 = 2856 / n^2` counts a delta, and a force rounds to zero below half
+a count: Q30 alone resolves head differences only down to `n^2 / 5712`
+delta, 1.8e-4 delta at `n = 1`, 0.18 delta at `n = 32`, 0.72 delta at
+`n = 64` and 2900 delta at `n = 4096`. The amounts in transit (KERNEL.md
+section 5) correct heads by fractions of a delta, so past a few dozen
+substeps Q30 would lose them, and at the largest `n` whole slopes. In Q62,
+one transit quantum (2^-16 delta) of head is `g62 / 2^16` counts, at least
+11 at `n = 4096`: every force the heads resolve is resolved, at every level
+and substep (`units::tests::gravity_widths_hold_at_every_level_and_substep`).
+The accumulator is the one 64-bit stored quantity of a link. Small forces
+accumulate in its low word until they show in `c_t`.
 
-`G` in Q60 is `980665 x 2^(50 - 4L) / (3.6e8 x n^2)` per amount unit
-(`g = 9.80665`, `dt = 1/(60 n)`, `delta = 2^-14`, `dx = 2^(L-2)`). It is
-computed once per level, in `u128` integer arithmetic, as `Gm / 2^Gs` with
-`Gm` in `[2^61, 2^62)`, a relative precision of 2^-61. The increment is
-`(dP x Gm) >> Gs` in `i128`. `|dP| < 2^63` and `Gm < 2^62` give a product
-under 2^125.
+Resolution: `c` to 2^-62 of a cell a step; `c_t` to 2^-30, which is
+1.4e-8 m/s at level 0 with `n = 1`.
 
-## Time
+Truncation: gravity is rounded to the nearest count (symmetric), advection
+truncated toward zero (dissipative), friction's decrement rounded up and
+clamped to `[1, |c|]` (KERNEL.md section 7).
 
-There are no fractional seconds. A level steps `n` substeps a tick of 1/60
-s, so `dt = 1/(60 n) s` exactly, and the step count is a `u64`. The step
-policy chooses `n` per level from the Courant limit (KERNEL.md).
+## Friction constant
+
+Chezy friction (KERNEL.md section 7) is `c' = c* / (1 + kappa |c_old|)`
+with `kappa = Kf / h_bar`, `h_bar` in delta and `Kf = g 2^(L + 12) / C^2`
+per delta of depth (`C` in m^(1/2)/s): 25.1 at level 0 and 3.29e6 at level
+17 for `C = 40`. `C` belongs to a substance: its row carries the friction
+factor `r = floor(2^40 g / C^2)` (`units::friction_factor`, a `u64`, at
+most 2^43.3 at `C = 1`, 2^32.6 at `C = 40`), and a link gets
+`Kf = r 2^(L - 28)` as a 32-bit mantissa and a shift (`LevelConsts::kf`),
+relative precision 2^-31. The factor of a segment with several liquids is
+their volume-weighted mean (`SUBSTANCES.md` section 5.4).
+
+## Components
+
+A segment's substances and its energy are components the step moves with
+the volume's flux (`SUBSTANCES.md` section 5). Their units and widths per
+level are in `SUBSTANCES.md` sections 3 and 4: a lane's amount is in the
+level's units (`i32`) with its own base remainder (`u64`) and mass under a
+unit (`u32`), its link remainder is Q30 (`i32`), and the energy is `eps V +
+rho` energy level units of `2^(16 + 2L)` energy quanta plus a remainder in
+quanta (`u64`, `u64`, `u128`).
 
 ## Flux and its remainder
 
-A face's flux a step is an `i64` amount, at most `h_up / 2` by the
-Courant clamp. Its exact value `h_up x c + r` is an `i128`, at most
-2^63 x 2^59 + 2^60 < 2^123. The integer part moves, and the fraction `r`
-(Q60, `|r| < 2^60`) stays on the face for the next step. The delivered
-total therefore never differs from the exact time integral by a unit or
-more. The remainder is a debt of less than one unit, not mass: dropping it
-(on a dry face, a limited face or a face at rest) changes no total.
+A link's flux a step is `X = h_up c_t + r` in Q30 level units: `h_up` the
+upwind depth in the opening (under 2^31 delta), `c_t` at most 2^29, and the
+remainder `r`, `|r| < 2^30`, carried from the last step. Then `X` is under
+2^61, the integer flux `F = trunc(X / 2^30)` is at most 2^30 + 2 level units
+(an `i32`), and `r' = X - F 2^30` stays on the link (an `i32`). The delivered
+total never differs from the exact time integral by a unit or more. The
+smallest flux carried is 2^-30 of a level unit a step. The remainder is a
+debt of less than one unit, not mass: dropping it (on a dry face, a limited
+face or a face at rest) changes no total.
 
-## Intermediate widths
+## Widths on the step's path
 
-| Product | Operands | Width |
-|---|---|---|
-| Flux `h_up x c + r` | 2^63, 2^59, 2^60 | `i128` |
-| Gravity `dP x Gm` | 2^63, 2^62 | `i128` |
-| Advection `w x (c_k - c)`, four terms | Q30 weight, 2^60 | `i128` (2^93) |
-| Advection weight `m x R` | `m <= D`, `R = 2^62 / D_n` | `u64` (at most 2^62) |
-| Friction `c x abs(c)` | 2^59 each | `i128` (2^118) |
-| Outflow limiter `F x V` | 2^62, 2^63 | `i128` |
-| Slot head `(V - cap) x K` | | `i64`, saturating |
-| Ledger sums | | `i128` |
+Every product on a step's path is at most 64 bits wide, and every
+intermediate is bounded where its inputs are built: heights by
+`HEIGHT_LIMIT` (the builder and `LevelConsts::height`), amounts by `i32`
+(the builder and `kernel::apply`, which refuse more), velocities by the
+clamp. Nothing relies on wrapping; release and debug (overflow checks)
+builds run the same gates.
+
+| Quantity | Operands | Bound | Width |
+|---|---|---|---|
+| Head `ceiling + (V - cap) K` | `V - cap < 2^31`, `K < 2^31` | 2^62, saturated at `HEIGHT_LIMIT` | `i64`, stored `i32` |
+| Depth in an opening, head difference | two heights | under 2^31 | `i32` |
+| `2 h_bar` | two depths | under 2^32 | `i64` |
+| A link's share of transit `round(r / 2^14)` | `r < 2^30` | 2^16 | `i32` |
+| A segment's transit (Q16) | its links' shares | 2^18 for up to four links a side | `i32` |
+| Transit head `transit x rise` | 2^18, `K < 2^31` | 2^49 | `i64` |
+| Gravity input `dP 2^16 + dT` | 2^47, 2^50 | under 2^51 | `i64` |
+| Gravity `whole g62`, `whole <= g_sat` | | `g_sat g62 < 2^62 + g62` | `u64` |
+| Gravity `frac g62`, `frac < 2^16` | | 2^59.5 | `u64` |
+| Reciprocal `recip_below` | normalised `D_n < 2^32`, seed and steps `< 2^32` | | `u32 x u32` products |
+| Advection weight `m_n y` | `m_n < 2^32`, `y <= 2^31` | 2^63, then `>> 30`: Q32, at most 2^32 | `u64` |
+| Advection term `w (c_k - c) >> 32` | Q32, `(c_k - c) >> 32 <= 2^30` | 2^62; four sum to 2^62 | `i64` |
+| Accumulator `c + adv - gravity` | `C_MAX`, 2^62 | under 2^63 | `i64` |
+| Friction `p = Kf_m c_t,old` | 2^32 x 2^29 | 2^61, then normalised to 32 bits | `u64` |
+| Friction `p_n y` (reciprocal of `2 h_bar`) | 2^32 x 2^31 | 2^63, then shifted to Q32 `tau`, saturating at 2^62 | `u64` |
+| Friction `W = tau_n y` (reciprocal of `2^32 + tau`) | 2^32 x 2^31 | 2^63, then `>> 30`: Q32, at most 2^32 | `u64` |
+| Friction decrement `hi W + ceil(lo W / 2^32)` | `|c*| < 2^61` in halves 2^29, 2^32; `W <= 2^32` | under 2^64 | `u64` |
+| Component `phi` (`x0_n` times the reciprocal of `V`) | 2^32 x 2^31 | 2^63, then shifted to Q30, at most 2^30 | `u64` |
+| Component flux `a phi + r` | 2^31 x 2^30, 2^31 | under 2^62 | `i64` |
+| Energy with the volume `eps F` | 2^30.1 x (2^30 + 2) | 2^60.1, summed in `i128` | `i128` |
+| Rest rule `2 h2 c_t^2` vs `band g62` | 2^33 x 2^58, 2^32 x 2^44 | 2^91 | two 64-bit words from `u32 x u32` products (`fixed::mul_less`) |
+| Flux `h_up c_t + r` | 2^31 x 2^29, 2^30 | under 2^61 | `i64` |
+| Flux transit `frac c_t >> 16` | 2^18 x 2^29 | 2^47 | `i64` |
+| Integer flux, remainder | | 2^30 + 2, 2^30 | `i32` |
+| Outflow sums | fluxes of 2^30 + 2 | 2^33 for four | `i64` |
+| Limiter `F V / O` | 2^30 + 2, 2^31 | under 2^62 | `i64` |
+| New amount `V + net` | | refused past `i32::MAX` | `i64`, stored `i32` |
+| Slot stiffness `2^60 / (g62 h)` | | clamped to `[1, i32::MAX]` | `u128`, built once |
+| Ledger, totals, hand-overs | | 2^127 | `i128` |
 
 ## Error summary
 
 | Quantity | Stored as | Error |
 |---|---|---|
-| Amount, totals | `i64`, `i128` units | none; exact |
-| Depth | amount / 4^L | none at the state's resolution (`delta / 4^L`) |
+| Amount, totals | `i32` level units plus a base-unit remainder; `i128` base units | none; exact |
+| Depth | amount over the cell | none at the state's resolution (delta) |
 | Bed, floor, ceiling | `i32` delta | at most delta/2 when authored |
-| Velocity | Q60 Courant | at most 2^-61 a step from gravity, under 2^-60 from advection |
-| Delivered flux | integer, with a Q60 remainder | under one unit at any time, against the exact time integral of `h c` |
+| Velocity | Q62 Courant accumulator, Q30 transport | gravity rounded to 2^-63 a step with `G` to 6.8e-7 relative at most; advection weights under exact by at most 2^-28 relative, the update truncated toward zero; friction's factor `W` under exact by under 2^-27 relative plus a count each of `tau` and `W` in Q32, the decrement then rounded up (the steady velocity within 2.6e-6 relative at level 0, 2.8e-8 at level 8, 1e-8 at level 17: KERNEL.md section 7) |
+| Amount in transit | Q16 | under 2^-17 of a unit a link |
+| Delivered flux | integer, with a Q30 remainder | under one unit at any time, against the exact time integral of `h c_t` |
 | Time | step count | none |

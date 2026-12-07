@@ -7,9 +7,11 @@ quantisation is handled, and the design of segments. The derivation came
 before the tests. The tests assert the properties derived here, and each
 test states its expected value's derivation.
 
-Units are in `UNITS.md`. Below, every height and amount is in the level's
-amount units (`delta / 4^L` of depth on a cell of the level). A segment's
-depth is therefore its amount.
+Units are in `UNITS.md`. Below, every height is in delta (2^-14 m) and every
+amount in the level's units (one delta of depth over a cell of the level),
+so a segment's depth is its amount. The part of an amount under one level
+unit is the segment's remainder in base units, which the step does not
+touch (`UNITS.md`, "Amounts").
 
 ## 1. State
 
@@ -23,8 +25,10 @@ The layout is a column, a segment, then a link.
   segment `a` on its minus side to segment `b` on its plus side, wherever
   their intervals overlap. Its opening is `[zf, zc)` with
   `zf = max(floor_a, floor_b)` and `zc = min(ceil_a, ceil_b)`. A link carries:
-  - a Courant velocity `c` (Q60, positive from `a` to `b`);
-  - a flux remainder `r` (Q60);
+  - a Courant velocity `c` (Q62 accumulator, positive from `a` to `b`),
+    whose transport velocity `c_t = trunc(c / 2^32)` (Q30) the flux,
+    friction and the static rule read;
+  - a flux remainder `r` (Q30 level units);
   - the last step's integer flux `F`.
 
 A flat heightfield grid is the special case of one segment a column and
@@ -64,9 +68,9 @@ c' = c - G dP                                       (gravity: G = g dt^2 / dx^2 
        + sum_k w_k (c_k - c)                        (momentum-conservative advection)
 ```
 
-then the clamp `|c'| <= 1/2`, Chezy friction (which only shrinks `|c'|`)
-and the static rule (section 5). Gravity's heads include the amounts in
-transit (section 5).
+then the clamp `|c'| <= 1/2`, semi-implicit Chezy friction (section 7,
+which only shrinks `|c'|`) and the static rule (section 5). Gravity's heads
+include the amounts in transit (section 5).
 
 Advection is Stelling and Duinmeijer's momentum-conservative form. Its
 continuous form is
@@ -102,10 +106,20 @@ neighbour (a wall) reads as zero.
 otherwise `b`:
 
 ```
-X = h_up* c' + r            (i128, Q60)
-F = trunc(X / 2^60)         (integer amount, toward zero)
-r' = X - F 2^60
+X = h_up* c_t' + r          (i64, Q30)
+F = trunc(X / 2^30)         (integer amount, toward zero)
+r' = X - F 2^30
 ```
+
+Phase C is two functions: `kernel::share` finds the upwind side and the
+link's share `x0 = h_up* c_t'` (Q30, with the amount in transit), and
+`kernel::carry` adds a remainder and splits the result into the integer
+flux and the new remainder. `kernel::flux` is the two together. Phases C
+and D (`carry`, `kernel::outflow`, `kernel::limit`, `kernel::apply`) are
+functions of one amount, one outflow and one remainder, so every conserved
+component of a segment (each substance and its energy) runs through the
+same functions with its own amount and remainder: a link moves the
+fraction `phi = x0 / V_up` of each (`SUBSTANCES.md` section 5).
 
 **Phase D, outflow limit and apply.** Each segment sums its outgoing raw
 fluxes `O`. If `O > V`, every outgoing flux of that segment becomes
@@ -114,9 +128,17 @@ Then `V' = V - outflow + inflow`.
 
 Every phase is a pure function of the previous phase's arrays. Each link's
 flux is one integer, subtracted from `a` and added to `b`, and phase D
-gathers it with integer addition, which is associative. So the result does
-not depend on the order of links, segments or tiles, or on the number of
-threads (gate 5).
+gathers it with integer addition, which is associative. The step runs over
+square tiles, each a pure function of the old state of the tile and a halo
+around it (section 8). So the result does not depend on the order of links,
+segments or tiles, on the tile size, or on the number of threads (gate 5).
+
+Each quantity is defined in one place in `src/kernel.rs`, which both storage
+paths of section 8 call. A segment's head is `kernel::head`; its head change
+from adding or removing one unit is `Side::rise` and `Side::fall`. The
+head of the amount in transit and the static rule's bands go only through
+`rise` and `fall`, so a segment with another storage relation (a coarse
+level's table, step 3) changes those three and nothing else.
 
 ## 3. Properties derived from the scheme
 
@@ -182,8 +204,9 @@ and `sqrt(g h) = 0`. The tests choose `n` this way.
 
 Truncation sources, and what each does:
 
-1. **Gravity increment** rounded to the nearest Q60 count, symmetric. Error
-   at most 2^-61 of a cell a step, relative error in `G` 2^-61.
+1. **Gravity increment** rounded to the nearest Q62 count, symmetric. Error
+   at most 2^-63 of a cell a step; `G` itself is rounded to a relative
+   6.8e-7 at most (`UNITS.md`, "Velocity").
 2. **Advection increment** truncated toward zero. Under 1 count a step.
    Toward zero is dissipative, never amplifying.
 3. **Flux** truncated to an integer, with the fraction carried in `r`.
@@ -214,14 +237,14 @@ The remainder is exactly the fraction of a unit the exact flux has
 already moved past the integer delivered. So a segment's effective amount is
 
 ```
-V_eff = V + (sum of r on links into it - sum of r on links out of it) / 2^60
+V_eff = V + (sum of r on links into it - sum of r on links out of it) / 2^30
 ```
 
 Phase A computes it. Gravity uses the effective heads, with the fraction
-at 2^-20 of a unit (`K` times it above a crown). The flux uses the effective
+at 2^-16 of a unit (`K` times it above a crown). The flux uses the effective
 upwind depth while the surface is inside the opening. Then
 `V_eff' = V_eff - sum h_eff c` exactly, so the effective state follows the
-real-valued scheme to the velocity's Q60 rounding. The integer amounts
+real-valued scheme to the velocity's rounding. The integer amounts
 stay the authoritative, exactly conserved state. Each differs from its
 effective value by less than one unit per link, and the in-transit
 fractions sum to zero over the domain. With every remainder zero (a lake at
@@ -260,9 +283,9 @@ face's kinetic energy after the step is below the smaller band's energy
 - Every state with all `|dP| <= 1` is at rest, so a rest state exists for
   any total. Two basins that equalise can hold zero flux (gate 6).
 
-The residual this can leave is at most one unit of head a face. That is a
-slope of `(delta / 4^L) / dx_L = 2^-12 / 8^L` (0.24 mm a metre at the 0.25 m
-level, 30 micrometres a metre at 0.5 m). A surface tilted by 2.4e-4 rad turns a
+The residual this can leave is at most one unit of head a face, one delta.
+That is a slope of `delta / dx_L = 2^-12 / 2^L` (0.24 mm a metre at the
+0.25 m level, 0.12 mm a metre at 0.5 m). A surface tilted by 2.4e-4 rad turns a
 reflection by 0.03 degrees, under the eye's acuity at any distance. The
 presentation tier draws its own surface over the cells in any case. A
 smooth tilt larger than this can freeze only if every face of it is under
@@ -272,6 +295,69 @@ level 0.
 
 The tests do not assume a tilt never forms. Gate 6 measures the residual
 spread of two equalised basins and reports it against this bound.
+
+**Every state comes to rest, by a bound.** No state moves for ever:
+semi-implicit Chezy friction (section 7) takes `kappa c* |c_old| / (1 +
+kappa |c_old|)` a step (`kappa = Kf / h_bar`), computed from below by under
+`2^-13` of it near the threshold and rounded up to at least one count while
+`c != 0`, and advection and the limiter only remove energy. Friction alone
+brings any amplitude under `c_th = sqrt(G band / h_bar)`, the static
+rule's threshold, within `N = 3 pi (1 + kappa / 2) (1 + 2^-13) / (4 kappa
+c_th)` steps whatever the start (an oscillation's amplitude obeys `dA/dn
+<= -(4 / 3 pi) kappa A^2 / (1 + kappa / 2)` with `A <= 1/2`), and then
+every face meets the rule. With the worst link (`h_bar` the deepest
+opening, band 2) this is the bound gate 6 asserts: 3.97e7 steps for its
+sealed chamber and 9.37e8 for its basins, against 11,657 and 195,051
+measured (19,056 and 198,665 with the explicit decrement this replaced).
+The margin is the
+advection, which relaxes a face toward resting neighbours by
+`h_up / (2 h_bar)` of the difference a step (the chamber's last motion is a
+ring of full segments circulating against resting ones), and the larger
+band (`2K`) of faces between full segments. So the rule needs no change:
+the first kernel's chamber failure (no rest in 20,000 steps) was a window
+too short for that ring, not a state that never rests.
+
+**A film the remainders owe (measured; open, the momentum round's).** The
+bound above assumes gravity stops forcing a face whose amplitude friction
+has brought down. A film breaks that. `tests/thin_film_drain.rs` (ignored
+in the suite) rebuilds the scene and reproduces ten consecutive steps of
+every link bit for bit through `momentum_keep`, `share`, `phi` and `carry`.
+The scene: level 2, one substep, a lake poured over rough ground. After
+60,000 steps a column with floor 9,491 holds 2 units (1 water, 1 dye) above
+a lake whose head is 9,080. Three wet links leave it, each with opening
+floor 9,491, `h2 = 2` and `|dp| = 2`. Its links' lane remainders already owe
+it 130,723 Q16 of its 131,072. Gravity and the share both read the effective
+head `e = 2 x 2^16 + transit`, which is 349 Q16, not the depth.
+
+- The share is `x0 = h_up c_t + trunc(transit c_t / 2^16)`, which is
+  `ceil(e c_t / 2^16)` to one count. At `c_t = 12,878` that gives 69.
+  `phi = x0 / V` gives 34, and each lane moves 34 Q30 a link a step.
+- `e` falls one Q16 count for every 2^14 Q30 the six lane-links gain, so
+  `de/dn = -6 phi / 2^14`. The film's flow and its head decay together,
+  e-folding in about `2^31 / (6 c_t)` steps. Measured `e`: 349, 192, 121,
+  85, 65, 51, 43, 36 at 20,000-step intervals, then 31 from step 400,000
+  on.
+- A whole unit leaves only when one lane's remainder on one link reaches
+  2^30. The nearest (dye toward the -y side) is at -820,400,182, which is
+  253,341,642 short. Everything the film can still pay before `e` reaches
+  0 is `e 2^14` = 5,718,016 Q30 over all lanes and links. No lane can get
+  there, so no unit ever leaves.
+- At `e = 31`, `c_t = 3,801`: `x0 = 2` and `phi(2, V = 2) = 0`, because the
+  reciprocal is taken from below. Every lane then moves 0 and the
+  remainders freeze. Gravity's `G e` (5,803,095,431 Q62) balances friction
+  where the transport velocity crosses 3,801 and 3,800. So `c` stays near
+  `3,801 x 2^32` for ever: -0.36 counts a step on average, measured over
+  3.2 million steps.
+- The static rule reads the integer heads (`2 |dp| = 4 > band 2`), so it
+  never applies. The film's links move for ever, carry nothing, and keep
+  four tiles awake.
+
+So step 3b's "one unit per 7.7e7 steps" was wrong: it divided 2^30 by a
+rate that decays to zero. The film does not drain at all. The law's rate is
+the measured rate step by step. What is open is the rule, not the
+arithmetic: the static rule ignores the amount in transit, which the
+gravity and share terms do read. The film's 2 units are owed in fractions
+spread over 3 links x 2 lanes, each below one unit.
 
 **Stiction at turning points.** The rule is local, so it cannot tell a
 region that is flat to one unit at the turning point of a resolved wave
@@ -293,8 +379,8 @@ unit.
 a link touching one rests within `(K + 1) / 2`, and a link between two full
 segments within `K`. Two basins joined by a full passage of `M` links can
 therefore rest with levels differing by up to
-`(K + 1) / 2 + (M - 1) K + (K + 1) / 2`. With `K = 11` (a 0.5 m passage at
-level 0, `n = 1`) that is 0.7 mm a link. The slot's head resolution is
+`(K + 1) / 2 + (M - 1) K + (K + 1) / 2`. With `K = 45` (a 0.5 m passage at
+level 0, `n = 2`) that is 2.7 mm a link. The slot's head resolution is
 `K`: a wider slot (smaller `K`) resolves heads more finely but stores more
 water above the crown and carries slower pressure waves. The derived `K` is
 the stiffest slot the step can carry. Gate 6 reports the measured
@@ -347,14 +433,436 @@ flows with its full height. Reconstruction uses `zf` as for an open link.
 A pressurised passage at rest between two basins at the same level has
 `Pa* = Pb*` and zero force, as an open face does.
 
-## 7. What this kernel does not do (later steps)
+## 7. Friction
 
-- **Tiles, sleep, levels, the hierarchy**: step 3. The kernel's arrays are
-  one tile set at one level, and the gate's grids are one tile.
+**Law.** Chezy, `du/dt = -g u |u| / (C^2 h)`, with `C` a property of each
+substance (its table row's `chezy`; 0 is frictionless). A row carries it as
+the friction factor `r = floor(2^40 g / C^2)` (`units::friction_factor`:
+2^32.6 at `C = 40`). A segment's factor is the volume-weighted mean of its
+liquids' factors (the only liquid's exactly), and a link's is the mean of
+its two segments', or the wet side's when one holds no liquid
+(`components::link_friction`). A one-substance tile uses its substance's
+factor. The link gets it as `Kf = r 2^(L - 28)` per delta of depth, a
+32-bit mantissa and a shift (`LevelConsts::kf`, under 2^-31 lost).
+
+**Form: semi-implicit** (Bates, Horritt and Fewtrell 2010, the LISFLOOD-FP
+form):
+
+```
+c' = c* / (1 + kappa |c_old|)        kappa = Kf / h_bar
+```
+
+with `c*` the velocity after gravity, advection and the clamp, and `c_old`
+the link's velocity at the start of the step. The explicit decrement
+`kappa c |c|` it replaced exceeds `|c|` once `kappa |c| > 1`. `Kf` grows as
+`2^L`, so a 1 m opening at level 17 has `kappa` = 200 a Courant; the clamp
+that kept the explicit decrement from reversing the flow then set `c` to
+zero every step, and the level-17 cave of `tests/widths.rs` never filled.
+The semi-implicit form only shrinks `|c|`, never reverses it, and at a
+fixed point `c = (c + G') / (1 + kappa c)` gives `kappa c^2 = G'`: the
+Chezy steady state, at any `kappa`. Where `kappa |c|` is small it equals
+the explicit form to first order. A fully implicit `c' (1 + kappa |c'|) =
+c*` needs a square root a link, and an exponential decay an integer
+exponential; both have the same fixed point, so the division is kept.
+
+**Integer form** (`kernel::friction`). With `c_t = c / 2^32` (Q30),
+`tau = kappa |c_old|` in Q32 is `8 Kf c_t,old / (2 h_bar)`:
+
+- `p = Kf_m c_t,old` (under 2^32 x 2^29), normalised to 32 bits;
+- times the reciprocal of `2 h_bar` (`fixed::Recip`, the one advection
+  shares; under 2^31), a `u64`;
+- shifted to Q32, saturating at 2^62.
+
+Then `W = tau / (2^32 + tau)` in Q32 from one more reciprocal, and the
+decrement is `ceil(|c*| W / 2^32)`, formed from the two 32-bit halves of
+`|c*|` (under 2^61), clamped to `[1, |c*|]`. Every product is at most 64
+bits. No friction acts while `c_old` is zero (`tau` is zero).
+
+**Error.** `tau` is under exact by the five 32-bit normalisations (`Kf`,
+`p`, the two reciprocals and `tau`'s own, each under `3 x 2^-31`
+relative), one count of `tau` and of `W` in Q32, two counts of `tau` from
+its shift to the exponent of the reciprocal of `2^32 + tau` while `tau` is
+under one, and one count of `c_t,old` (Q30). The decrement's rounding up
+adds two counts of `c`. `kappa c^2 = G'` halves each relative error in
+the steady velocity. The constants add half of `g62`'s rounding and of
+`r`'s. `tests/friction.rs` derives this bound from the run's integers and
+measures, against `C sqrt(h S)`:
+
+| Level | Case | One link from rest | Bound | Sloped channel, tile step | Bound |
+|---|---|---|---|---|---|
+| 0 | 0.5 m, S = 1e-3 | 1.16e-6 | 2.59e-6 | 1.81e-6 | 2.59e-6 |
+| 8 | 2 m, S = 1e-3 | 1.18e-8 | 2.75e-8 | 1.26e-8 | 2.75e-8 |
+| 17 | 10 m, S = 1e-4 | 5.18e-9 | 9.17e-9 | 6.80e-9 | 1.03e-8 |
+
+Level 0's bound is the loosest: `tau` there is 1.8e-4 a step, so its Q32
+count is 7.7e5. The channel test starts every link at the integer fixed
+point and checks the interior (further than `t` cells from either end at
+step `t`) for 100 steps: equal neighbours add no advection and equal
+fluxes keep the depth, so the interior is the single link's iteration
+through the real tile step, with the factor taken from the segments'
+contents.
+
+**Rest.** Section 3 derives the step by which every state rests under this
+form; gate 6 asserts it.
+
+**Cost.** The form adds one reciprocal (of `2^32 + tau`) and two products
+to each moving link; the reciprocal of `2 h_bar` is shared with
+advection. On one thread the waves scene (every link moving) went from
+123.5 to 152.6 ns a column-step against the explicit law (paired median
+1.23); at rest and in the caves it is unchanged, and at four threads the
+difference is inside the noise (`SUBSTANCES.md` section 9).
+
+## 8. Tiles
+
+The step runs over square tiles of `T x T` columns (`tiles::TILE`). A tile
+is the unit that step 3 allocates, frees, puts to sleep and hands to
+threads. The step takes a list of awake tiles (`TileSet::step_tiles`).
+
+**Storage.** A tile keeps two buffers of its state, the old and the new, and
+the floors of its columns. A column whose only segment is open is dense: its
+amount and the velocity, remainder and flux of the links on its `+x` and
+`+y` faces sit in plain arrays indexed by the column, and its neighbours are
+found by position. Every other column (several segments, a ceiling, a
+reservoir, no segment) is general: its segments and links sit in index
+tables. A general or void column reads as a wall in the dense arrays (floor
+`HEIGHT_LIMIT`, amount 0), so a positional link that touches one is dry and
+moves nothing. Both kinds of column live in the same tile and are stepped
+by the same kernel functions.
+
+A link belongs to the column on its minus side. A tile therefore owns the
+links on the `+x` and `+y` faces of its columns, including those that cross
+into the next tile.
+
+**The window.** A tile's step is a pure function of the old state of the
+tile and of the columns within `H = 3` of it (`tiles::HALO`). It gathers
+that state into a window of `W = T + 2H` columns a side, runs the phases on
+shrinking regions of it, and writes only its own columns and links into its
+new buffer. Columns within `r` means those at Chebyshev distance `r` or less
+from the tile:
+
+| Phase | Computes | Over | Reads |
+|---|---|---|---|
+| A, transit | amounts in transit | columns within 2 | remainders of links touching them (within 3) |
+| B, C, momentum and flux | new velocity, raw flux, remainder | links touching a column within 1 | heads and transit of both ends (within 2); neighbour links' old velocity and flux (within 3) |
+| D1, outflow | each segment's outgoing raw flux | columns within 1 | raw fluxes of links touching them |
+| D2, limit | limited flux | links touching the tile | outflow and amount of both ends (within 1) |
+| E, apply | new amounts and link state | the tile | limited fluxes of links touching the tile |
+
+Each region is exactly what the next phase reads, so `H = 3` is the
+smallest halo for which every value a tile writes is computed inside its
+window. A value near a tile edge (a link's flux across it, a neighbour's
+outflow) is computed by each tile that needs it, from the same old state by
+the same functions, so every copy has the same bits. No tile reads another
+tile's new buffer, and no tile writes anything but its own. The result is
+therefore independent of the tile size, the order of tiles and the number of
+threads, which gate 5 checks with tiles of 4, 7, 16, 32 and 40 columns,
+listed, reversed and shuffled orders, and 1 to 4 threads, bit for bit after
+every step, on a scene whose flow crosses tile edges and corners.
+
+**General columns in the window.** Each tile builds, once, a window graph:
+the general segments and links within the halo, each with the region of each
+phase it falls in, and its advection neighbours as references (a dense link
+by position, a general link by index). Its general links run through the
+same `kernel::momentum`, `kernel::flux`, `kernel::outflow` and
+`kernel::limit` as the dense ones. A dense link reads its neighbours by
+position. Where a neighbour is a general link, the slot it reads holds
+nothing (one end of that slot is general). If every dense link reading that
+slot chose the same general link, the window writes that link's old velocity
+and flux into the slot (a proxy) before phase B. The slot's own link is dry,
+and no phase reads its remainder, so the proxy changes nothing else. A dense
+link that would read a slot holding something other than its chosen
+neighbour is a patch: it is computed again with its neighbours given
+explicitly. In the throughput example's caves (a cave every fourth
+column), no patches remain. The component step (`SUBSTANCES.md` section
+5) uses the same scheme: its grid links run by position over the same
+ranges (`tiles::comp`), and its patches and general links run again with
+their neighbours given explicitly.
+
+**Tile size.** The window holds, per column, the floor, head, amount,
+transit, capacity and slot stiffness (4 bytes each), the outflow and the
+general net (8 each), and for two links the old velocity (8), remainder and
+flux (4 each) and the new ones (16): 104 bytes, of which the dense phases
+sweep 88 (capacity, stiffness and net are read only through general
+items). The window should stay in the core's L2 cache while the phases
+sweep it. With 256 KiB, the smallest L2 per core among current x86 and Arm
+desktop cores, `(T + 6)^2 x 104 <= 262144` gives `T <= 44`. `T = 32` is the
+largest power of two below it, so a tile of level `L + 1` covers 2 x 2
+tiles of level `L` exactly (step 3). Its window is 38 x 38 columns, 150 KB
+(the first kernel's 136 bytes a column took 192 KiB).
+
+The phases run over the window a row at a time, through slices of one
+length per row (`tiles::window::run`), so the loops carry no bounds checks.
+
+The halo costs recomputation. Phases B and C compute `2 (T + 3)(T + 2)`
+links for the tile's `2 T^2`, 16 % more at `T = 32`; phase A `(T + 4)^2 / T^2`,
+27 % more of its two subtractions; phase D1 13 % more. Larger tiles lower
+this but leave L2. The tile's resident state is 76 bytes a column: the
+amount (4), two velocities (8 each) and two remainders and fluxes (4 each)
+in two buffers, and the floor (4); above level 0 the remainder adds 8. A
+step reads the old buffer with its halo (40 bytes a column, 1.41 times for
+the halo) and writes the new one (36 bytes).
+
+**Threads.** `Schedule::Threads(n)` splits the list of tiles into `n`
+contiguous runs, each with its own window, and swaps each tile's buffers
+when every tile is done. Any `n` gives the same bits (gate 5).
+
+**Per-tile summary.** Phase E records, for each tile, whether any flux moved
+and the largest `|c|` over its links (`TileSummary`), for the step policy.
+A tile is at rest exactly when no flux moved and the largest `|c|` is
+zero. Which tiles a step visits does not read the summary alone: it
+compares the tile's two buffers (section 10).
+
+## 9. Widths
+
+`UNITS.md` gives every stored width and every intermediate's bound
+("Widths on the step's path"). This section covers the formulations that
+keep each product at most 64 bits wide, which is also the form a GPU with
+32-bit integers can run.
+
+**Rounding without branches.** A moving flow's signs are not predictable,
+so every rounding is a bias and an arithmetic shift. Halves away from zero
+is `(x + 2^(s-1) + (x >> 63)) >> s` (the sign word adds `-1` for a negative
+`x`). Truncation toward zero is `(x + ((x >> 63) & (2^s - 1))) >> s`.
+Both are symmetric under negation, which a mirrored grid needs.
+
+**Amounts in transit: Q16 in `i32`.** A link's share is its remainder
+rounded to Q16, `round(r / 2^14)`, at most 2^16 in magnitude with an error
+under 2^-17 of a unit. A segment's amount in transit is the sum of its
+links' shares. Summing rounded shares instead of rounding the sum makes each
+link's contribution a function of that link alone, so two tiles that each
+compute a segment's transit get the same bits. Its head is the amount times
+`Side::rise`, at most 2^49, in `i64`.
+
+**Gravity: two products against `g62`.** The force is `G x` for `x` the
+head difference in Q16 (whole delta and the transit fraction). It is
+computed in sign and magnitude: the whole part, capped at `g_sat`
+(the head difference that already gives one Courant, which the clamp
+saturates), times `g62`, plus the 16-bit fraction times `g62` rounded once.
+`g_sat g62 < 2^62 + g62` and `2^16 g62 < 2^60`, so both are `u64` products
+and the result is `round(G x)` exactly, saturated at 2^62
+(`kernel::tests::heads_and_gravity_saturate`). The first kernel needed an
+`i128` product here.
+
+**The accumulator and the transport velocity.** Gravity and advection add
+to the Q62 accumulator, which resolves a transit quantum of head at every
+substep count (`UNITS.md`, "Velocity"). The flux, friction and the static
+rule read its high word `c_t` (Q30, at most 2^29), so every product with a
+velocity is 32 x 32 bits.
+
+**Reciprocals.** The advection weights divide by `D = max(sum m_k, 2 h_bar)`
+and friction by `2 h_bar`. Both use `fixed::Recip`: `D` is normalised to
+`D_n` in `[2^31, 2^32)`, a 256-entry table gives `2^62 / D_n` from below to
+1/257, and two Newton steps `y' = y + y e / 2^62`, `e = 2^62 - D_n y`,
+square the error. After the seed `e` is under 2^55 and after one step under
+2^47, so `e >> 23` and then `e >> 15` fit 32 bits and every product is
+`u32 x u32`. Newton's step from below stays below and each step truncates,
+so `2^62 / D_n - 3 < y <= 2^62 / D_n`
+(`fixed::tests::recip_below_is_within_three_from_below` checks every bucket
+edge and a million random `D_n`). No division.
+
+**One reciprocal a link.** When `sum m_k <= 2 h_bar` (every flow the step
+policy chooses: a neighbour's flux is at most `h c` with `|c| <= 1/2`),
+advection's denominator is `2 h_bar`, friction's, and the link forms one
+reciprocal for both. Otherwise advection forms its own.
+
+**Advection weights.** With `m_n` the normalised `m_k` (under 2^32),
+`w_k = m_n y >> 30` is Q32, at most 2^32, and the weights sum to at most
+2^32: the update stays a convex combination, and section 4's monotonicity
+is kept exactly. Each weight is under its exact value by at most 2^-28
+relative. The update `sum w_k trunc((c_k - c) / 2^32)` is Q32 times Q30
+(each term at most 2^62, the sum at most 2^62), truncated toward zero
+(dissipative).
+
+**Friction.** Section 7: `Kf_m c_t,old` (`u32 x u29`) normalised to 32
+bits, times the reciprocal of `2 h_bar` (`u32 x u31`); `W` from the
+reciprocal of `2^32 + tau` (`u32 x u31`); the decrement from the two
+halves of `|c*|` against `W` (`u32 x u33` at most, under 2^64). The
+decrement is rounded up and clamped to `[1, |c*|]`, so friction never
+reverses a flow.
+
+**Static rule.** `2 h2 c_t^2 < band g62` is compared exactly: each side is
+two 64-bit words formed from four `u32 x u32` products (`fixed::mul_wide`),
+so the rule decides on the exact energies. It runs only on faces whose
+heads are already within their band.
+
+**Flux, outflow, limiter, apply.** `h_up c_t + r` is under 2^61 and the
+transit term `frac c_t >> 16` under 2^47 (`i64`). The integer flux is at
+most 2^30 + 2 and the remainder under 2^30 (`i32` each). Outflow sums are
+`i64`, the limiter's `F V / O` is under 2^62 and divides only on the steps
+it acts, and `apply` refuses an amount past `i32`. `kernel::apply_row` is
+`apply` over a row of segments, with the refusal tested once on the row's
+largest new amount, so its loop has no exit and vectorises (the component
+step applies each lane a row at a time with it); `kernel::tests::
+apply_row_is_apply` holds it to `apply`, the refusal included.
+
+**What stays wide.** Only what is built once a level (`g62`, `Kf`, the
+slot stiffness, in `u128`) and the ledgers and hand-overs (`i128` base
+units). No product on a step's path is past 64 bits.
+
+**Vectorisation.** The phase loops over rows are branch-light and free of
+bounds checks; the momentum loop is not vectorised by the compiler (its
+reciprocal table lookup, normalising shifts and the static rule's
+condition keep it scalar). Compiling the same step for x86-64-v3 (AVX2,
+BMI2, LZCNT) and choosing it at run time measured no change, so it is not
+kept. A hand-written four-lane form is possible because every product is
+`u32 x u32` (`vpmuludq`, four lanes of AVX2), and is the route to a higher
+rate a core; it is not built.
+
+## 10. Sleep: exact skipping
+
+A tile that would not change is not stepped (`tiles::schedule`). That is
+exact: the result is the result of stepping every tile, bit for bit. There
+is no policy that puts a moving tile to sleep ("The slow tail" below says
+why).
+
+**Why skipping is exact.** A tile's step is a pure function of its window:
+the state of the tile and of its eight neighbours before the step (the
+halo of section 8 reaches at most one tile, since `T >= H`), and the
+set's fixed inputs (floors, shapes, reservoirs, the level's constants,
+the table). Call a tile *changed* by a step when the step's output differs
+from its input in any bit (amounts, velocities, flux remainders, fluxes,
+the lanes, their remainders, the energy parts, the process remainders,
+the class, the base remainders), or a flux moved on a link it owns, or a
+reservoir booked something, or the outflow limiter scaled one of its
+segments. The next step visits the union of the windows
+of the tiles the last step changed and of the tiles an edit touched since,
+in ascending order. Claim: every tile `T` left out holds `step(W(T))`,
+the state stepping it would give.
+
+- The set starts with the windows of the tiles that hold anything (a
+  nonzero value in any array, a class other than the fill's, a
+  reservoir). A tile left out then has a window that holds nothing, all
+  in the fill's class: every opening is dry, so every velocity, remainder
+  and flux stays zero (section 3), and the step maps it to itself.
+- Suppose `T` is left out of step `n + 1`. No tile of `W(T)` changed in
+  step `n` and none was touched, so `W(T)` before step `n + 1` is `W(T)`
+  before step `n`. If `T` was stepped in step `n`, it did not change, so
+  its state is `step(W(T))`. If it was not, it held `step(W(T))` before
+  step `n` by induction, and still does.
+
+Conservation needs one more thing. A link across the border of a stepped
+tile `N` and a skipped tile `Q` is computed by `N` and applied to `N`'s
+column only. Every input of that link lies in `Q`'s window, which did not
+change, and the link's owner did not move a flux in the last step (else
+it changed and `Q`, in its window, would be stepped). So `N` computes the
+zero flux `Q` would. Gate 5 of `tests/skip.rs` holds the total after every
+step through sleep, wake and edits.
+
+**What a step writes, and what sees it.** With processes in the table the
+comparison runs after the process pass, against the state before the
+step; otherwise in the tile's thread right after its step.
+
+| Written by the step | Covered by |
+|---|---|
+| Amounts, link velocities, flux remainders and last fluxes, dense and general (`v`, `cx`, `rx`, `fx`, `cy`, `ry`, `fy`, `gv`, `gc`, `gr`, `gf`) | `TileState` equality |
+| The class and the component arrays: lanes, their remainders and quanta, lane flux remainders, energy parts and link energy remainders, process remainders (`class`, `comp.*`), including `settle`'s class changes in the step and in the process pass, and `to_mixed` | `TileState` equality (after the process pass when there is one) |
+| Base remainders (`rem`, `grem`), written by the step when the class moves them (`has_rem`) and by the process pass's `put_lanes` | compared with the old values: from the step's result, or from a copy taken before the step when processes run past level 0 (level 0 has none) |
+| Reservoir restores (amounts) | `TileState` equality; what they book: `boundary` and `booked` nonzero |
+| The ledger: `boundary`, `mass_boundary`, `energy_boundary` from the step | `boundary` and `booked` nonzero |
+| The ledger from the process pass: `converted`, `mass_boundary`, `energy_boundary` | written only when a segment's lanes changed (`l != before`), and then `put_lanes` writes them to the state or the base remainders, both compared |
+| `limited_segments` (a count the state hash includes) | `limited` nonzero. A step can scale every outflow of a segment to zero (`floor(F V / O) = 0` for each, `V < O`) and leave its state as it was; without this condition a sleeping tile would stop counting it |
+| `TileSummary` (`moved`, `max_speed`) | `moved` is a condition; `max_speed` is a function of the velocities written, so a tile that did not change would write the same |
+| The spare buffer, the per-tile work, the window scratch | read by no step (scratch) |
+
+The step reads nothing else: the step count, the ledger and the summary
+are not inputs. `src/tiles/schedule.rs` tests each condition beside the
+state.
+
+**What it costs.** Change detection compares the tile's new buffer with
+its old one (`TileState` equality, then the base remainders), which stops
+at the first difference: a few bytes for a tile that moves, 36 bytes a
+dense column (37 KiB a tile of 32) for one that does not, about 1 % of
+its step. It runs in the tile's thread. Building the next queue costs nine
+marks a changed tile and a sort of the queue. A step of a set with
+nothing awake visits no tile and no per-tile array.
+
+**Writers.** Every write between steps reaches a tile through
+`TileSet::edit_tile`, which queues the tile's window
+(`tests/skip.rs::every_edit_wakes_its_tile` applies each entry point to a
+sleeping set and compares the bits with a set that steps every tile). A
+change of the level's constants or of the table (public fields) is seen
+at the next step and queues every tile that holds anything.
+`set_skipping(false)` steps every tile, as before; gate 1 needs it (the
+reference it compares against) and the throughput example uses it.
+
+**Order.** The queue is sorted, so the list is the same for any order of
+the previous step, and the result does not depend on the list's order
+anyway (section 8). `Schedule::Order` visits the queued tiles in its
+order; filtering it costs a pass over every tile, which is why it is a
+test schedule.
+
+**The wake bound.** A column's new state reads columns within `H = 3`
+(section 8), so after `k` steps the columns an edit changed lie within
+`3 k` of it, and the tiles of step `k` lie within one tile of the region
+within `3 (k - 1)`. A disturbance is then local in cost as in effect, and
+the tiles sleep again when the state rests, which section 3 bounds.
+
+**The slow tail.** Friction is Chezy's, quadratic, so an oscillation's
+amplitude decays as `1 / n` (section 3) and a basin can slosh by a few
+units for a long time: gate 1's two basins rest exactly after 195,051
+steps, with seiches of 10 to 20 units under `5e-4` Courant from step
+100,000. Every tile of such a body stays awake until then. Step 3a built a
+policy to end that tail by scheduling (`Quiesce { head, speed, steps }`:
+a tile calm for `steps` steps had its velocities and fluxes set to zero
+and slept) and removed it. The findings, measured, so that nobody builds
+one again:
+
+- As first specified it never slept, and it broke the ledger: holding only
+  the quiesced tile was not enough, since its neighbours had been stepped
+  against velocities that were now zero, and a stepped neighbour applied a
+  flux on a shared link to its own column alone.
+- Holding the quiesced tile's whole window, with every held tile queued
+  whenever a tile beside it was (transitively), kept the ledger, but after
+  an edit beside a quiesced region 21 tiles were stepped on every step for
+  hundreds of thousands of steps with no amount changing.
+- Making it sleep needed islands (a tile quiesced only with every stepped
+  tile of its window ready). Then a quiesced region wakes as a whole while
+  anything beside it moves: in a connected body with one persistent
+  disturbance nothing stays asleep, so the cost follows the size of the
+  body, not what moves, which is the case the policy was for.
+- Its `head` threshold has to exceed the static band a state at rest can
+  hold across the stiffest slot (section 5): 897 to 1,098 delta (5 to 7
+  cm) in the gate scenes. A lower one left a tile beside a cave never
+  calm. So a quiesced tile may hold differences a presenter can show.
+- The cause of all four: a quiesced state is not a fixed point of the step,
+  so it can be held only by forcing.
+
+The decision (not built; the kernel's, a later step): the slow tail is a
+property of the friction law, not of scheduling, and it ends with a settle
+drag. The momentum update becomes `c' = c* / (1 + kappa |c_old| +
+lambda)`, with `lambda` nonzero only while the link's speed is under a
+settle speed (the speed a presenter cannot show); the speed and the rate
+are settings of the set, off by default in this crate and chosen by the
+plugin's service. It is not linear friction at every speed: a linear term
+strong enough to settle a lake in seconds would exceed Chezy's rate at
+river speeds and slow rivers. Flows above the settle speed are untouched;
+seeps under it are slowed, and the docs will say so. Small motion then
+decays exponentially, per link, down to the kernel's own rest rule, so a
+rested state is an exact fixed point and exact skipping puts it to sleep
+with no threshold, island or held set, while a far field under the rest
+band stays asleep beside a moving region. The drag is local to a link and
+a pure function of the state before the step, so skipping stays exact.
+
+**Gates** (`tests/skip.rs`):
+
+| Gate | Expected (derived) | Measured (release) |
+|---|---|---|
+| 1. Same bits, skipping on and off | equal state hashes every step (section 10's induction); the basins asleep at exact rest | equal for gate 5's one-liquid and mixed scenes, the dam break, the slosh and the basins (196,000 steps), tiles of 4, 7 and 32, four schedules each; tile steps 35-70 % of all in the dam break, 91.6 / 97.1 / 99.5 % in the basins |
+| 2. Rest costs nothing | one step of every tile that holds anything, then 0 | every scene (Heat tiles included): one step each, then 0 tile steps for 10,000 steps |
+| 3. Cost follows what is awake | a translated scene steps the translated tiles | the same translated tiles for all 67 steps |
+| 4. Wake bound, sleep again | tiles of step `k` within one tile of `3 (k - 1)` columns; asleep by section 3's bound | bound held every step; asleep after 4,511 steps (bound 171,859,241); at most 39 of 48 tiles |
+| 5. Ledger through sleep and wake | total equals the ledger every step | held through rounds of 284, 648, 2, 93,407, 998 and 2 steps |
+| Every writer wakes | bits equal to stepping every tile after each entry point | equal |
+
+## 11. What this kernel does not do (later steps)
+
+- **Definitions, levels, the hierarchy**: the rest of step 3. Tiles sleep
+  (section 10); they are not yet freed into a definition, and a tile set
+  is one level.
 - **Solids answering floors and ceilings**: step 4. The tests build segments
   by hand.
-- **Friction law**: Chézy, `du/dt = -g u |u| / (C^2 h)`. Manning's depth
-  dependence (`C = h^(1/6) / n`) needs an integer root and comes with
-  substances.
+- **Manning's depth dependence** (`C = h^(1/6) / n`): the law is Chezy
+  with a constant `C` a substance (section 7). A depth-dependent `C` needs
+  an integer root a link.
 - **Coriolis, wind stress, metric terms of a cube-sphere chart**: f3/f4.
 - **Sub-atmospheric pressure in full segments**: not represented (section 6).

@@ -1,0 +1,17 @@
+# The `pulsar.fluids` plugin's descriptor. A project enables or disables it in
+# its Pulsar.toml (`[plugins]`); disabled, its folder, its setting and its
+# findings are absent (see crates/core/pulsar_plugins). Its root crate carries
+# this file (`pulsar_plugins::installed!`).
+id = "pulsar.fluids"
+name = "Fluids"
+description = "Fluids (water, air, clouds, smoke) as one conserved state. Today: the substance table, its file format and its validation"
+enabled_by_default = true
+# None yet: the plugin offers no class, buffer or api contract and uses none.
+# The field contract, the components and the feature come with later steps.
+provides = []
+requires = []
+
+# The plugin's root crate (the package in this directory): the one place it
+# registers everything it contributes. A game links it without its `editor`
+# feature; the editor links it with.
+root = "fluids_plugin"

@@ -1,29 +1,39 @@
 //! Integer units of the column kernel (derivation: `UNITS.md`).
 //!
-//! Heights are `i32` counts of [`DELTA`] = 2^-14 m. Amounts are `i64` counts
-//! of the finest column's area (0.25 m)^2 times one delta = 2^-18 m^3.
-//! Inside the kernel every height of level `L` is in that level's amount
-//! units (`delta / 4^L`), so a free surface is `floor + amount`.
-
-use crate::fixed::{bits_u128, mantissa};
+//! Heights are `i32` counts of delta = 2^-14 m at every level. At level `L`
+//! an amount is counted in level units, one delta of depth over the
+//! level's cell (`4^L` base units of 2^-18 m^3), so a free surface is
+//! `floor + amount` and every head, floor and amount is an `i32` count of
+//! delta. A column keeps the part of its amount under one level unit as a
+//! remainder in base units (`levels.rs`). A level steps
+//! `dt = 2^L / (60 n)` s, so the Courant number of a speed does not depend
+//! on the level.
 
 /// log2 of the height quantum in metres: delta = 2^-14 m (0.061 mm).
 pub const HEIGHT_SHIFT: u32 = 14;
 /// Finest column cell side in metres is 2^-FINEST_CELL_SHIFT (0.25 m).
 pub const FINEST_CELL_SHIFT: u32 = 2;
-/// Coarsest column level: 0.25 m x 2^17 = 32.8 km. An 11 km column at
-/// level 18 would overflow `i64` (UNITS.md, "Amount").
+/// Coarsest column level: 0.25 m x 2^17 = 32.8 km (UNITS.md, "Levels").
 pub const MAX_LEVEL: u32 = 17;
-/// Fraction bits of a Courant velocity.
-pub const C_SHIFT: u32 = 60;
+/// Largest substep count a level step (UNITS.md, "Gravity").
+pub const MAX_SUBSTEPS: u32 = 4096;
+/// Fraction bits of a stored velocity (the accumulator): Courant, Q62.
+pub const C_SHIFT: u32 = 62;
+/// Fraction bits of the transport velocity, the accumulator's high word.
+pub const CT_SHIFT: u32 = 30;
+/// Fraction bits of a flux remainder (an amount in level units).
+pub const R_SHIFT: u32 = 30;
+/// Fraction bits of an amount in transit.
+pub const T_SHIFT: u32 = 16;
 /// Courant number 1 (one cell a step).
 pub const C_ONE: i64 = 1 << C_SHIFT;
 /// Velocity clamp |c| <= 1/2 (KERNEL.md, "Stability bound").
 pub const C_MAX: i64 = C_ONE >> 1;
-/// Largest magnitude of any level height or head (UNITS.md, "Surface height").
-pub const HEIGHT_LIMIT: i64 = 1 << 62;
+/// Largest magnitude of any floor, ceiling or head, in delta (65.5 km).
+/// Differences of two heads and depths in an opening then fit `i32`.
+pub const HEIGHT_LIMIT: i32 = (1 << 30) - 1;
 /// Open segment ceiling.
-pub const OPEN: i64 = i64::MAX;
+pub const OPEN: i32 = i32::MAX;
 
 /// Standard gravity as a rational: 980665 / 100000 m/s^2.
 const G_NUM: u128 = 980_665;
@@ -31,174 +41,245 @@ const G_DEN: u128 = 100_000;
 /// Ticks a second (`pulsar_core::TickMode`'s fixed 1/60 s).
 pub const TICKS_PER_SECOND: u32 = 60;
 
-/// One level's step constants, derived from the level, its substeps a tick
-/// and the bed roughness, in integer arithmetic only.
+/// Fraction bits of a substance's friction factor `g / C^2`
+/// ([`friction_factor`]).
+pub const FRICTION_SHIFT: u32 = 40;
+
+/// A Chezy coefficient `chezy` (m^(1/2)/s) as the friction factor
+/// `floor(2^40 g / C^2)` a substance row carries (KERNEL.md section 7); 0
+/// for 0 (frictionless). At most `2^40 g` = 2^43.3 (C = 1); at C = 40 it
+/// is 2^32.6, a relative step of 2^-32.6.
+pub fn friction_factor(chezy: u32) -> u64 {
+    if chezy == 0 {
+        return 0;
+    }
+    let c2 = u128::from(chezy) * u128::from(chezy);
+    ((G_NUM << FRICTION_SHIFT) / (G_DEN * c2)) as u64
+}
+
+/// One level's step constants, derived from the level and its substeps in
+/// integer arithmetic only.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct LevelConsts {
     pub level: u32,
-    /// Substeps a 1/60 s tick: `dt = 1 / (60 n)` s.
+    /// Substeps: a step is `dt = 2^L / (60 n)` s.
     pub substeps: u32,
-    /// Gravity: a head difference of `dP` units changes the Courant
-    /// velocity by `dP * g_mul / 2^g_shift` (Q60).
-    pub g_mul: i64,
-    pub g_shift: u32,
-    /// Chezy friction: `dc = -(c|c| >> 60) * f_mul / 2^f_shift / h_bar`
-    /// (Q60), or none.
-    pub friction: Option<(i64, u32)>,
+    /// Gravity: a head difference of one delta changes the velocity by
+    /// `g62` (Q62 Courant): `G = g dt^2 delta / dx^2 = g 2^-14 / (225 n^2)`.
+    pub g62: i64,
+    /// `ceil(2^62 / g62)`: a head difference of this many delta changes the
+    /// velocity by at least one Courant, which the clamp saturates.
+    pub g_sat: u64,
 }
 
 impl LevelConsts {
-    /// Constants for `level` stepped `substeps` times a tick, with an
-    /// optional Chezy coefficient `chezy` in m^(1/2)/s.
+    /// Constants for `level` stepped `substeps` times in `2^L` ticks.
     ///
-    /// Gravity in Q60 per amount unit (UNITS.md, "Gravity constant"):
-    /// `g dt^2 (delta / 4^L) / dx^2 * 2^60 = g 2^(50 - 4L) / (3600 n^2)`.
-    /// Chezy (KERNEL.md section 7): `dc = -(g dx / (C^2 h)) c|c|` with `h` in
-    /// metres; with `h` in level units, `g 2^(3L + 12) / C^2` over `h`.
-    pub fn new(level: u32, substeps: u32, chezy: Option<u32>) -> Self {
+    /// Gravity (UNITS.md, "Gravity"): `dt / dx = 4 / (60 n) = 1 / (15 n)` at
+    /// every level, so `G 2^62 = 980665 2^48 / (100000 225 n^2)`, rounded.
+    pub fn new(level: u32, substeps: u32) -> Self {
         assert!(level <= MAX_LEVEL, "level {level} is coarser than the column limit");
-        assert!(substeps >= 1);
-        let tps = u128::from(TICKS_PER_SECOND);
+        assert!((1..=MAX_SUBSTEPS).contains(&substeps), "substeps {substeps}");
         let n2 = u128::from(substeps) * u128::from(substeps);
-        let (g_mul, g_shift) = mantissa(G_NUM, 50 - 4 * level as i32, G_DEN * tps * tps * n2);
-        assert!((1..=126).contains(&g_shift), "gravity shift {g_shift}");
-        let friction = chezy.map(|c| {
-            assert!(c > 0);
-            let c2 = u128::from(c) * u128::from(c);
-            let (m, s) = mantissa(G_NUM, 3 * level as i32 + 12, G_DEN * c2);
-            assert!((1..=126).contains(&s), "friction shift {s}");
-            (m, s as u32)
-        });
+        let den = G_DEN * 225 * n2;
+        let g62 = ((G_NUM << 48) + den / 2) / den;
         Self {
             level,
             substeps,
-            g_mul,
-            g_shift: g_shift as u32,
-            friction,
+            g62: g62 as i64,
+            g_sat: (1u128 << 62).div_ceil(g62) as u64,
         }
     }
 
-    /// Amount units in one delta of depth at this level: 4^L.
-    pub fn units_per_delta(&self) -> i64 {
-        1i64 << (2 * self.level)
+    /// The Chezy friction of a link whose friction factor is `r`
+    /// ([`friction_factor`]) as the kernel reads it: `Kf = m / 2^e` per
+    /// delta of depth, `m` in `[2^31, 2^32)`, or `(0, 0)` for none.
+    ///
+    /// Chezy (KERNEL.md section 7): `dc = -(g dx / (C^2 h)) c|c|` with `h`
+    /// in metres; with `h` in delta and `dx = 2^(L - 2)` m, `Kf` is
+    /// `(g / C^2) 2^(L + 12)` = `r 2^(L - 28)`. Normalising `r` to 32 bits
+    /// drops at most 2^-31 of it.
+    #[inline(always)]
+    pub fn kf(&self, r: u64) -> (u64, i32) {
+        if r == 0 {
+            return (0, 0);
+        }
+        let sh = 32 - r.leading_zeros() as i32;
+        let m = if sh >= 0 { r >> sh } else { r << -sh };
+        (m, 28 - self.level as i32 - sh)
     }
 
-    /// A height in delta as this level's units, refusing heights outside
-    /// the level's range (UNITS.md, "Surface height").
-    pub fn height(&self, z: i32) -> i64 {
-        let h = i64::from(z) << (2 * self.level);
+    /// Base units (2^-18 m^3) in one level unit: 4^L.
+    pub fn base_per_unit(&self) -> u64 {
+        1u64 << (2 * self.level)
+    }
+
+    /// A height in delta, refusing heights outside the kernel's range
+    /// (UNITS.md, "Heights").
+    pub fn height(&self, z: i32) -> i32 {
         assert!(
-            h.abs() < HEIGHT_LIMIT,
-            "height {z} delta is outside level {}'s range",
-            self.level
+            z.unsigned_abs() <= HEIGHT_LIMIT as u32,
+            "height {z} delta is outside the kernel's range"
         );
-        h
+        z
     }
 
-    /// Slot stiffness of a full segment of height `h` units: the head rises
-    /// `K` units a unit of amount above capacity, with
-    /// `K = floor(1 / (4 G h))` so the slot's wave Courant number is at most
-    /// 1/2 (KERNEL.md section 6). At least 1.
-    pub fn slot_k(&self, h: i64) -> i64 {
+    /// Slot stiffness of a full segment of height `h` delta: the head rises
+    /// `K` delta a level unit above capacity, with `K = floor(1 / (4 G h))`
+    /// so the slot's wave Courant number is at most 1/2 (KERNEL.md section
+    /// 6). At least 1, at most `i32::MAX`.
+    pub fn slot_k(&self, h: i32) -> i32 {
         assert!(h > 0);
-        // 1 / (4 G h) with G = g_mul / 2^(g_shift + 60): 2^(g_shift + 58) / (g_mul h).
-        let e = self.g_shift + 58;
-        let d = (self.g_mul as u128) * (h as u128);
-        // K is capped at 2^40: one unit above the crown then raises the head
-        // by 2^40 units, far past any head a stepped flow reaches; the head
-        // itself saturates at HEIGHT_LIMIT.
-        const K_CAP: u128 = 1 << 40;
-        let k = if e <= 126 {
-            (1u128 << e) / d
-        } else if bits_u128((1u128 << 126) / d) + (e - 126) > 41 {
-            K_CAP
-        } else {
-            ((1u128 << 126) / d) << (e - 126)
-        };
-        k.clamp(1, K_CAP) as i64
+        // 1 / (4 G h) with G = g62 / 2^62.
+        let k = (1u128 << 60) / (self.g62 as u128 * h as u128);
+        k.clamp(1, i32::MAX as u128) as i32
     }
 }
 
-/// Seconds a step of `consts` as a rational `(1, 60 n)`.
-pub fn step_seconds(consts: &LevelConsts) -> (u32, u32) {
-    (1, TICKS_PER_SECOND * consts.substeps)
+/// The rate denominator of a step, `2^24` times its steps a second:
+/// `60 n 2^(24 - L)`, an integer at every level (processes, SUBSTANCES.md
+/// 6.3).
+pub fn rate_den(consts: &LevelConsts) -> u128 {
+    (u128::from(TICKS_PER_SECOND) * u128::from(consts.substeps)) << (crate::substance::RATE_SHIFT - consts.level)
+}
+
+/// Seconds a step of `consts` as a rational `(2^L, 60 n)`.
+pub fn step_seconds(consts: &LevelConsts) -> (u64, u64) {
+    (
+        1u64 << consts.level,
+        u64::from(TICKS_PER_SECOND) * u64::from(consts.substeps),
+    )
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    /// G at level 0, one substep: g dt^2 delta / dx^2 = 9.80665 / 3600 *
-    /// 2^-14 / 2^-4 = 2.6602e-6 Courant a unit, i.e. 2.6602e-6 * 2^60 in Q60.
+    /// G at one substep: g dt^2 delta / dx^2 = 9.80665 / 225 * 2^-14 =
+    /// 2.6602e-6 Courant a delta, at every level.
     #[test]
     fn gravity_constant_matches_its_definition() {
-        let k = LevelConsts::new(0, 1, None);
-        // g_mul = floor(980665 2^(50 + s) / 3.6e8).
-        let lhs = (k.g_mul as u128) * 360_000_000;
-        let rhs = 980_665u128 << (50 + k.g_shift);
-        assert!(lhs <= rhs && rhs - lhs < 360_000_000);
+        for level in [0, 9, MAX_LEVEL] {
+            for n in [1u32, 3, 64, MAX_SUBSTEPS] {
+                let k = LevelConsts::new(level, n);
+                let den = 22_500_000u128 * u128::from(n) * u128::from(n);
+                let exact2 = 980_665u128 << 49; // 2 G 2^62 den
+                let got2 = 2 * (k.g62 as u128) * den;
+                assert!(got2.abs_diff(exact2) <= den, "level {level} n {n}");
+                assert_eq!(k.g62, LevelConsts::new(0, n).g62);
+                assert!(u128::from(k.g_sat) * k.g62 as u128 >= 1 << 62);
+                assert!(u128::from(k.g_sat - 1) * (k.g62 as u128) < 1 << 62);
+            }
+        }
     }
 
-    /// At every level, stepped as the step policy steps an 11 km or a 1 m
-    /// deep column (`(|u| + sqrt(g h)) dt / dx <= 1/2` with `|u| <=
-    /// sqrt(g h)`: `dt = 1/(60 n) <= dx / (4 sqrt(g h))`, so
-    /// `n = ceil(4 sqrt(g h) / (60 dx)) = ceil(16 sqrt(g h) / 60 / 2^L)`), one
-    /// delta of head moves the Courant velocity by at least one Q60 count:
-    /// no level is blind to a one-delta slope.
+    /// Every bound UNITS.md states for gravity, at one substep (the largest
+    /// G) and at `MAX_SUBSTEPS` (the smallest), at level 0 and at the
+    /// coarsest level:
+    /// - `g_sat g62` fits 63 bits, so the saturated product cannot wrap;
+    /// - a transit quantum (2^-16 delta) of head moves the accumulator by
+    ///   at least 8 counts, so every force the heads resolve is resolved;
+    /// - the fraction product `(2^16 - 1) g62` fits 63 bits.
     #[test]
-    fn every_level_has_a_representable_gravity() {
-        // 16 sqrt(g h) / 60 for h = 11 km (328.4 m/s: 87.6) and 1 m (3.13
-        // m/s: 0.84), rounded up.
-        for speed_q in [88u64, 1] {
-            for level in 0..=MAX_LEVEL {
-                let n = speed_q.div_ceil(1 << level).max(1) as u32;
-                let k = LevelConsts::new(level, n, Some(40));
-                assert!(k.g_mul >= 1 << 61 && k.g_mul < 1 << 62);
-                assert!(k.g_shift <= 126);
-                let per_delta = ((k.units_per_delta() as i128) * k.g_mul as i128) >> k.g_shift;
-                assert!(per_delta >= 1, "level {level} n {n}: {per_delta}");
+    fn gravity_widths_hold_at_every_level_and_substep() {
+        for level in [0, MAX_LEVEL] {
+            for n in [1, MAX_SUBSTEPS] {
+                let k = LevelConsts::new(level, n);
+                let g = k.g62 as u128;
+                assert!(u128::from(k.g_sat) * g + g < 1 << 63);
+                assert!(g >> T_SHIFT >= 8, "n {n}: {g}");
+                assert!(((1u128 << T_SHIFT) - 1) * g < 1 << 63);
+                // The largest head difference with transit: |dP| < 2^31 delta,
+                // transit 2^18 a column times K <= 2^31.
+                let x_max = (1u128 << (31 + T_SHIFT)) + (1u128 << (18 + 31)) * 2;
+                assert!(x_max < 1 << 63);
+            }
+        }
+    }
+
+    /// Heights: any authored `i32` within +-HEIGHT_LIMIT; a difference of two
+    /// heads and a depth in an opening fit `i32`; two depths fit `i64`.
+    #[test]
+    fn heights_respect_the_range() {
+        let k = LevelConsts::new(17, 1);
+        assert_eq!(k.height(11_000 << HEIGHT_SHIFT), 11_000 << HEIGHT_SHIFT);
+        k.height(HEIGHT_LIMIT);
+        k.height(-HEIGHT_LIMIT);
+        assert!(std::panic::catch_unwind(|| LevelConsts::new(0, 1).height(HEIGHT_LIMIT + 1)).is_err());
+        assert!(2 * i64::from(HEIGHT_LIMIT) <= i64::from(i32::MAX));
+        // An 11 km column in level units at every level: 2^27.4 delta.
+        assert!((11_000i64 << HEIGHT_SHIFT) < i64::from(HEIGHT_LIMIT));
+    }
+
+    /// Velocities: the clamp in the accumulator, its high word in 32 bits,
+    /// and the flux `h c_t + r` in 64 bits for the deepest opening.
+    #[test]
+    fn velocity_and_flux_widths() {
+        assert_eq!(C_MAX >> (C_SHIFT - CT_SHIFT), 1 << 29);
+        // c0 + advection (in [-C_MAX, C_MAX]) minus gravity (<= 2^62).
+        assert!(i128::from(C_MAX) + (1i128 << 62) <= i128::from(i64::MAX));
+        let h_max = 2 * i64::from(HEIGHT_LIMIT);
+        let x = h_max as i128 * (1i128 << 29) + (1i128 << 31) + (1i128 << R_SHIFT);
+        assert!(x < 1i128 << 61);
+        // A flux: at most 2^30 + 2 level units, so an outflow of four fits i64
+        // and a flux fits i32.
+        assert!((x >> R_SHIFT) + 1 < 1i128 << 31);
+        assert!(4 * ((x >> R_SHIFT) + 1) < 1i128 << 63);
+    }
+
+    /// Remainders: `4^L` base units in a level unit fit `u64` with room for
+    /// the largest column (`i32::MAX` level units) in an `i128`.
+    #[test]
+    fn base_units_fit() {
+        let top = LevelConsts::new(MAX_LEVEL, 1).base_per_unit();
+        assert_eq!(top, 1 << 34);
+        assert!((i32::MAX as i128) * top as i128 + top as i128 <= 1i128 << 66);
+        // Earth's ocean, 1.335e18 m^3 = 2^78.2 base units, in an i128 ledger.
+        let ocean = 1_335_000_000_000_000_000i128 << 18;
+        assert!(ocean < i128::MAX >> 40);
+    }
+
+    /// The friction factor and its kernel form: `r = floor(2^40 g / C^2)`,
+    /// and `Kf = m / 2^e = r 2^(L - 28)` within 2^-31 of `r` from below,
+    /// at the finest and coarsest levels, for the roughest and smoothest
+    /// rows.
+    #[test]
+    fn friction_factor_and_its_mantissa() {
+        assert_eq!(friction_factor(0), 0);
+        for c in [1u32, 40, 90, 10_000] {
+            let r = u128::from(friction_factor(c));
+            let d = G_DEN * u128::from(c) * u128::from(c);
+            assert!(r * d <= G_NUM << FRICTION_SHIFT && (r + 1) * d > G_NUM << FRICTION_SHIFT);
+            for level in [0, 8, MAX_LEVEL] {
+                let (m, e) = LevelConsts::new(level, 1).kf(r as u64);
+                assert!((1u64 << 31..1u64 << 32).contains(&m));
+                // Kf 2^(28 - L) = m 2^(28 - L - e) = m 2^sh.
+                let sh = 28 - level as i32 - e;
+                let back = if sh >= 0 {
+                    u128::from(m) << sh
+                } else {
+                    u128::from(m) >> -sh
+                };
+                assert!(back <= r && (r - back) << 31 <= r, "C {c} level {level}");
             }
         }
     }
 
     #[test]
-    fn heights_respect_the_level_range() {
-        let k = LevelConsts::new(17, 1, None);
-        assert_eq!(k.height(11_000 << HEIGHT_SHIFT), (11_000i64 << 14) << 34);
-        assert!(std::panic::catch_unwind(|| LevelConsts::new(17, 1, None).height(20_000 << 14)).is_err());
-        let k = LevelConsts::new(15, 1, None);
-        k.height(i32::MAX);
-        k.height(i32::MIN + 1);
-    }
-
-    /// A full 11 km column fits an i64 at level 17 (UNITS.md table), and
-    /// an Earth ocean fits an i128 total.
-    #[test]
-    fn widths_hold_the_largest_quantities() {
-        let deepest: i64 = 11_000 << HEIGHT_SHIFT;
-        let at17 = (deepest as i128) << 34;
-        assert!(at17 < i64::MAX as i128);
-        assert!(((deepest as i128) << 36) > i64::MAX as i128);
-        // 1.335e18 m^3 in 2^-18 m^3 units.
-        let ocean = 1_335_000_000_000_000_000i128 << 18;
-        assert!(ocean < i128::MAX >> 40);
-    }
-
-    #[test]
     fn slot_courant_is_at_most_a_half() {
-        for (level, n, h) in [(0, 1, 1i64 << 13), (0, 4, 1 << 14), (2, 2, 1 << 20)] {
-            let k = LevelConsts::new(level, n, None);
+        for (level, n, h) in [(0, 1, 1i32 << 13), (0, 4, 1 << 14), (2, 2, 1 << 16), (17, 64, 1 << 27)] {
+            let k = LevelConsts::new(level, n);
             let kk = k.slot_k(h);
-            assert!(kk > 1);
-            // G K h <= 1/4: g_mul K h <= 2^(s + 58), and K + 1 would exceed it.
-            assert!(k.g_shift + 58 <= 126);
-            let lhs = (k.g_mul as u128) * (kk as u128) * (h as u128);
-            assert!(lhs <= 1u128 << (k.g_shift + 58), "level {level}");
-            let next = (k.g_mul as u128) * (kk as u128 + 1) * (h as u128);
-            assert!(next > 1u128 << (k.g_shift + 58), "level {level}");
+            assert!(kk >= 1);
+            // G K h <= 1/4: g62 K h <= 2^60, and K + 1 would exceed it.
+            let lhs = (k.g62 as u128) * (kk as u128) * (h as u128);
+            assert!(lhs <= 1u128 << 60, "level {level}");
+            if kk > 1 {
+                let next = (k.g62 as u128) * (kk as u128 + 1) * (h as u128);
+                assert!(next > 1u128 << 60, "level {level}");
+            }
         }
-        // A level whose 2^(s + 58) passes 127 bits saturates at the cap.
-        let k = LevelConsts::new(17, 1, None);
-        assert_eq!(k.slot_k(1 << 40), 1 << 40);
+        // The thinnest segment at the most substeps saturates at i32::MAX.
+        assert_eq!(LevelConsts::new(0, MAX_SUBSTEPS).slot_k(1), i32::MAX);
     }
 }

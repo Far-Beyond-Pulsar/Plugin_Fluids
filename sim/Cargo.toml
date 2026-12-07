@@ -1,7 +1,3 @@
-[workspace]
-members = ["."]
-resolver = "3"
-
 [package]
 name = "fluids_sim"
 version = "0.1.0"
@@ -9,7 +5,22 @@ edition = "2024"
 description = "Exact integer fluid state and kernels (columns for liquids)."
 publish = false
 
-[dependencies]
+# No `[workspace]` here: inside a Pulsar-Native checkout this crate is a member
+# of Pulsar's workspace (`plugins/vendor/fluids/sim`); it cannot be a workspace
+# root of its own there, because it sits under the plugin's root crate, a
+# member. Alone, in a clone of this repository that leaves out the root
+# `Cargo.toml` (README, "`fluids_sim` alone"), it is its own workspace root and
+# `Cargo.lock` here is its lock.
 
-[profile.release]
-debug = 1
+[features]
+# Serialisation of the substance table's rows (`substance::Table` and its
+# rows), for the plugin's substance asset. Off by default: the solvers need it
+# not, and the crate stays free of any dependency without it.
+serde = ["dep:serde"]
+
+[dependencies]
+serde = { version = "1", features = ["derive"], optional = true }
+
+# `debug = 1` for release profiling now comes from the command line when it is
+# wanted (`CARGO_PROFILE_RELEASE_DEBUG=1`): a member's `[profile]` is ignored
+# inside the workspace, with a warning on every command.
