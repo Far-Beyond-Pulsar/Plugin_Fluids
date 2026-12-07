@@ -856,41 +856,36 @@ The waves were 16 to 23% slower at one thread after components (the
 table above). To find out how much of that is friction, the kernel before
 components (9598ba8, `A`) and this build (`C`) were each built with a
 switch that runs the same moving and waves scenes without friction
-(`F` and `G`: no Chezy factor in 9598ba8, water at Chezy 0 here). Each
-run counts the stepping thread's CPU cycles, five interleaved pinned
-rounds (`ab-friction-cycles.txt`; wall time was too noisy on this
-machine, `ab-friction.txt`). Medians in cycles a column-step, ratios
-paired by round:
+(`F` and `G`: no Chezy factor in 9598ba8, water at Chezy 0 here). A
+scratch build of this one also replaced only the factor
+`W = tau / (1 + tau)` by `W = tau` (`R`, timing only: it is not the same
+result), so that it forms `tau` and the decrement but no reciprocal. Each
+run counts the stepping thread's CPU cycles; five interleaved pinned
+rounds of all five (`ab-friction-cycles.txt`; wall time was too noisy on
+this machine, `ab-friction.txt`). Medians in cycles a column-step, and
+ratios paired by round:
 
-| Scene | `A` | `F` | `C` | `G` | `A / F` | `C / G` | `G / F` | `C / A` |
-|---|---|---|---|---|---|---|---|---|
-| moving | 320 | 319 | 342 | 357 | 1.09 | 0.97 | 1.06 | 1.04 |
-| waves | 502 | 415 | 628 | 472 | 1.18 | 1.31 | 1.11 | 1.20 |
+| Scene | `A` | `F` | `C` | `G` | `R` | `A / F` | `C / G` | `G / F` | `C / A` |
+|---|---|---|---|---|---|---|---|---|---|
+| moving | 352 | 357 | 405 | 333 | 378 | 1.02 | 1.07 | 1.03 | 1.12 |
+| waves | 496 | 486 | 677 | 447 | 537 | 1.16 | 1.54 | 0.96 | 1.26 |
 
-In the moving scene few links move (89,549 of 523,264) and friction does
-not show. In the waves every link moves. The explicit law cost 87 cycles
-a column, the semi-implicit one 156. Without friction the two builds are
-within 11% of each other (paired 0.95 to 1.26), inside the spread of this
-machine. So most of the waves' difference is the friction.
+In the moving scene few links move (89,549 of 523,264) and friction
+barely shows. In the waves every link moves. The explicit law cost about
+16% of its step (paired), about 70 cycles a column; the semi-implicit one
+costs 54%, 230 cycles. Without friction this build is no slower than the
+kernel before components (`G / F` 0.96, 0.78 to 1.16). So the waves'
+difference is the friction.
 
-To split the friction, a scratch build replaced only the factor
-`W = tau / (1 + tau)` by `W = tau` (timing only: it is not the same
-result), so that it forms `tau` and the decrement but no reciprocal
-(`R`; `ab-friction-recip.txt`, three rounds):
-
-| Scene | no friction (`G`) | no reciprocal (`R`) | as built (`C`) |
-|---|---|---|---|
-| waves | 453 | 524 | 636 |
-
-The reciprocal of `1 + tau` costs 112 of the 183 cycles friction adds to
-a column, about 56 a moving link; forming `tau` and the decrement costs
-71, close to what the whole explicit law cost (87). The reciprocal is a
-table read and two Newton steps, four dependent multiplies, and it sits
-in each link's chain from the new velocity to the rest rule and the
-share, so its latency adds to every moving link. The option on the table
-for the vector momentum round, `W = tau - tau^2 + tau^3` in Q32 while
-`tau < 2^-8`, needs no reciprocal there; that round decides the form,
-and this one does not change it.
+The reciprocal of `1 + tau` is 140 of those 230 cycles (`C - R`), about
+70 a moving link, as there are two links a column; forming `tau` and the
+decrement is 90 (`R - G`), close to what the whole explicit law cost. The
+reciprocal is a table read and two Newton steps, four dependent
+multiplies, and it sits in each link's chain from the new velocity to the
+rest rule and the share, so its latency adds to every moving link. The
+option on the table for the vector momentum round,
+`W = tau - tau^2 + tau^3` in Q32 while `tau < 2^-8`, needs no reciprocal
+there; that round decides the form, and this one does not change it.
 
 ## 10. What this does not do
 
