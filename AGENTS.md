@@ -33,7 +33,10 @@ rather than copying rules here.
 - A step's result does not depend on visiting order or thread count, nor on
   which tiles sleep: a sleeping tile holds what stepping it would give
   (`sim/KERNEL.md` section 10). Every write between steps goes through
-  `TileSet::edit_tile`, which wakes the tile's window.
+  `TileSet::edit_tile`, which wakes the tile's window. No scheduling
+  policy puts a moving tile to sleep: the slow tail belongs to the
+  friction law (`sim/KERNEL.md` section 10, "The slow tail", says what
+  such a policy cost when it was built and removed).
 - Tests assert properties derived from the scheme, with the derivation in the test's header.
 
 ## Key commands

@@ -659,12 +659,12 @@ kept. A hand-written four-lane form is possible because every product is
 `u32 x u32` (`vpmuludq`, four lanes of AVX2), and is the route to a higher
 rate a core; it is not built.
 
-## 10. Sleep: exact skipping and the quiesce policy
+## 10. Sleep: exact skipping
 
 A tile that would not change is not stepped (`tiles::schedule`). That is
-exact: the result is the result of stepping every tile, bit for bit. A
-policy on top (off by default) ends the slow tail of section 3 early, and
-is not exact.
+exact: the result is the result of stepping every tile, bit for bit. There
+is no policy that puts a moving tile to sleep ("The slow tail" below says
+why).
 
 **Why skipping is exact.** A tile's step is a pure function of its window:
 the state of the tile and of its eight neighbours before the step (the
@@ -674,7 +674,8 @@ the table). Call a tile *changed* by a step when the step's output differs
 from its input in any bit (amounts, velocities, flux remainders, fluxes,
 the lanes, their remainders, the energy parts, the process remainders,
 the class, the base remainders), or a flux moved on a link it owns, or a
-reservoir booked something. The next step visits the union of the windows
+reservoir booked something, or the outflow limiter scaled one of its
+segments. The next step visits the union of the windows
 of the tiles the last step changed and of the tiles an edit touched since,
 in ascending order. Claim: every tile `T` left out holds `step(W(T))`,
 the state stepping it would give.
@@ -698,6 +699,26 @@ it changed and `Q`, in its window, would be stepped). So `N` computes the
 zero flux `Q` would. Gate 5 of `tests/skip.rs` holds the total after every
 step through sleep, wake and edits.
 
+**What a step writes, and what sees it.** With processes in the table the
+comparison runs after the process pass, against the state before the
+step; otherwise in the tile's thread right after its step.
+
+| Written by the step | Covered by |
+|---|---|
+| Amounts, link velocities, flux remainders and last fluxes, dense and general (`v`, `cx`, `rx`, `fx`, `cy`, `ry`, `fy`, `gv`, `gc`, `gr`, `gf`) | `TileState` equality |
+| The class and the component arrays: lanes, their remainders and quanta, lane flux remainders, energy parts and link energy remainders, process remainders (`class`, `comp.*`), including `settle`'s class changes in the step and in the process pass, and `to_mixed` | `TileState` equality (after the process pass when there is one) |
+| Base remainders (`rem`, `grem`), written by the step when the class moves them (`has_rem`) and by the process pass's `put_lanes` | compared with the old values: from the step's result, or from a copy taken before the step when processes run past level 0 (level 0 has none) |
+| Reservoir restores (amounts) | `TileState` equality; what they book: `boundary` and `booked` nonzero |
+| The ledger: `boundary`, `mass_boundary`, `energy_boundary` from the step | `boundary` and `booked` nonzero |
+| The ledger from the process pass: `converted`, `mass_boundary`, `energy_boundary` | written only when a segment's lanes changed (`l != before`), and then `put_lanes` writes them to the state or the base remainders, both compared |
+| `limited_segments` (a count the state hash includes) | `limited` nonzero. A step can scale every outflow of a segment to zero (`floor(F V / O) = 0` for each, `V < O`) and leave its state as it was; without this condition a sleeping tile would stop counting it |
+| `TileSummary` (`moved`, `max_speed`) | `moved` is a condition; `max_speed` is a function of the velocities written, so a tile that did not change would write the same |
+| The spare buffer, the per-tile work, the window scratch | read by no step (scratch) |
+
+The step reads nothing else: the step count, the ledger and the summary
+are not inputs. `src/tiles/schedule.rs` tests each condition beside the
+state.
+
 **What it costs.** Change detection compares the tile's new buffer with
 its old one (`TileState` equality, then the base remainders), which stops
 at the first difference: a few bytes for a tile that moves, 36 bytes a
@@ -712,7 +733,8 @@ nothing awake visits no tile and no per-tile array.
 sleeping set and compares the bits with a set that steps every tile). A
 change of the level's constants or of the table (public fields) is seen
 at the next step and queues every tile that holds anything.
-`set_skipping(false)` steps every tile, as before.
+`set_skipping(false)` steps every tile, as before; gate 1 needs it (the
+reference it compares against) and the throughput example uses it.
 
 **Order.** The queue is sorted, so the list is the same for any order of
 the previous step, and the result does not depend on the list's order
@@ -726,75 +748,56 @@ test schedule.
 within `3 (k - 1)`. A disturbance is then local in cost as in effect, and
 the tiles sleep again when the state rests, which section 3 bounds.
 
-**The quiesce policy** (`Quiesce { head, speed, steps }`, `None` by
-default; the crate ships no thresholds). Exact rest can take long: section
-3's tail decays as `1 / t` (gate 6's basins rest after 195,051 steps,
-seiches of a few units sloshing at under `5e-4` Courant from step 100,000
-on). A tile is *calm* after a step when every link it owns has a head
-difference after reconstruction (what phase B sees) under `head` delta and
-`|c|` under `speed`; it is *ready* when it has been calm for `steps`
-consecutive steps of its own. A tile that changed in a step is
-*quiesced* when every tile of its window that was stepped is ready: the
-velocities and last fluxes of the links it owns are set to zero, it counts
-as unchanged, and it sleeps. So a region is quiesced together, and a calm
-tile beside a moving one keeps stepping (an island, as below). The
-counter belongs to the tile; a step that is not calm and an edit restart
-it, and quiescing does not.
+**The slow tail.** Friction is Chezy's, quadratic, so an oscillation's
+amplitude decays as `1 / n` (section 3) and a basin can slosh by a few
+units for a long time: gate 1's two basins rest exactly after 195,051
+steps, with seiches of 10 to 20 units under `5e-4` Courant from step
+100,000. Every tile of such a body stays awake until then. Step 3a built a
+policy to end that tail by scheduling (`Quiesce { head, speed, steps }`:
+a tile calm for `steps` steps had its velocities and fluxes set to zero
+and slept) and removed it. The findings, measured, so that nobody builds
+one again:
 
-`head` is not free: a state at rest can hold a head difference up to the
-static band of section 5 (`K` across a slot's face), so a `head` under
-that leaves a tile beside a slot never calm, and its island never
-quiesced. Gate 6 derives it per scene (`derived_policy`): with every
-velocity under `speed = s` for two steps, `G |dP_eff| < s (2 + kappa s)`
-or the static rule holds the face within `K`, and the integer heads
-differ from `dP_eff` by the amounts in transit (at most `4 K` a side), so
-`head = ceil(s (2 + kappa_max s) / G) + 8 K + 1` with `K` the stiffest
-slot (1 with none) makes every such state calm. Every tile then sleeps by
-`N(s) + 2 + T steps` steps (`N(s)` from section 3, `T` tiles): after
-`N(s)` every stepped tile is calm on every step, and each step on which
-some tile is still queued has a stepped tile that is not yet ready, whose
-counter then grows; that happens at most `steps` times a tile.
+- As first specified it never slept, and it broke the ledger: holding only
+  the quiesced tile was not enough, since its neighbours had been stepped
+  against velocities that were now zero, and a stepped neighbour applied a
+  flux on a shared link to its own column alone.
+- Holding the quiesced tile's whole window, with every held tile queued
+  whenever a tile beside it was (transitively), kept the ledger, but after
+  an edit beside a quiesced region 21 tiles were stepped on every step for
+  hundreds of thousands of steps with no amount changing.
+- Making it sleep needed islands (a tile quiesced only with every stepped
+  tile of its window ready). Then a quiesced region wakes as a whole while
+  anything beside it moves: in a connected body with one persistent
+  disturbance nothing stays asleep, so the cost follows the size of the
+  body, not what moves, which is the case the policy was for.
+- Its `head` threshold has to exceed the static band a state at rest can
+  hold across the stiffest slot (section 5): 897 to 1,098 delta (5 to 7
+  cm) in the gate scenes. A lower one left a tile beside a cave never
+  calm. So a quiesced tile may hold differences a presenter can show.
+- The cause of all four: a quiesced state is not a fixed point of the step,
+  so it can be held only by forcing.
 
-- **Deterministic.** Every decision reads the state after the step, all
-  tiles' decisions are taken before any tile is quiesced, and the act
-  writes only the quiesced tile's own links. So the result does not depend
-  on the order or the thread count.
-- **Remainders are kept.** A link's remainder is part of its ends' amounts
-  in transit (section 5), so setting it to zero would move both ends'
-  effective heads and kick the neighbours' velocities. Setting velocities
-  and fluxes to zero moves no head and only takes kinetic energy out
-  (fluxes only weight the advection, a convex combination). That is what
-  lets the time to sleep be bounded below (gate 6). The brief asked for
-  the remainders to be zeroed too; that is the reason they are not.
-  Amounts, lanes, energy and base remainders are never touched.
-- **A quiesced window is stepped together.** The quiesced tile and every
-  tile of its window hold a state that the window would change (the
-  neighbours were stepped against velocities that are now zero), so a
-  tile of it stepped while one beside it is not would compute a nonzero
-  flux on a link they share and apply it to its own column alone. So
-  every tile of the window of a quiesced tile is *held* until it is next
-  stepped, and a held tile is queued whenever a tile it shares a link
-  with is, transitively over held tiles. That is island waking (Box2D, PhysX): an edit beside a quiesced
-  region wakes the region it is connected to through held tiles, for as
-  long as something beside it moves. Exact sleep has no such cost.
-
-What the policy gives up: the result with it on is not the result with it
-off; a quiesced tile may hold head differences under `head` and stops
-flows under `speed` (a slow drainage pauses and restarts at each wake);
-and its region wakes as an island.
+The decision: the slow tail is a property of the friction law, not of
+scheduling. A linear drag term (the linear bottom friction of tidal
+models) in the semi-implicit form, `c' = c* / (1 + kappa |c_old| +
+lambda)`, makes small motion decay exponentially, per link and
+deterministically, down to the kernel's own rest rule. The rested state is
+then an exact fixed point, and exact skipping puts it to sleep with no
+threshold, island or held set, while a far field under the rest band
+stays asleep beside a moving region. That term is the kernel's, a later
+step.
 
 **Gates** (`tests/skip.rs`):
 
 | Gate | Expected (derived) | Measured (release) |
 |---|---|---|
-| 1. Same bits, skipping on and off | equal state hashes every step (section 10's induction) | equal for gate 5's one-liquid and mixed scenes, the dam break, the slosh and the basins (196,000 steps), tiles of 4, 7 and 32, four schedules each; tile steps 35-70 % of all in the dam break, 91.6 / 97.1 / 99.5 % in the basins |
+| 1. Same bits, skipping on and off | equal state hashes every step (section 10's induction); the basins asleep at exact rest | equal for gate 5's one-liquid and mixed scenes, the dam break, the slosh and the basins (196,000 steps), tiles of 4, 7 and 32, four schedules each; tile steps 35-70 % of all in the dam break, 91.6 / 97.1 / 99.5 % in the basins |
 | 2. Rest costs nothing | one step of every tile that holds anything, then 0 | every scene (Heat tiles included): one step each, then 0 tile steps for 10,000 steps |
 | 3. Cost follows what is awake | a translated scene steps the translated tiles | the same translated tiles for all 67 steps |
 | 4. Wake bound, sleep again | tiles of step `k` within one tile of `3 (k - 1)` columns; asleep by section 3's bound | bound held every step; asleep after 4,511 steps (bound 171,859,241); at most 39 of 48 tiles |
 | 5. Ledger through sleep and wake | total equals the ledger every step | held through rounds of 284, 648, 2, 93,407, 998 and 2 steps |
 | Every writer wakes | bits equal to stepping every tile after each entry point | equal |
-| 6. Quiesce, basins (tiles of 4) | asleep by `N(s) + 2 + T m` (19,609,285); amounts equal to the policy-off step every step; total unchanged | first quiesce at 24,701, asleep at 136,668 (exact rest: 195,051); amounts and ledger equal every step; an edit woke all 12 tiles (one island) and they slept again after 7,314 steps |
-| 6. Order and threads | equal state hashes and stepped lists for four schedules | basins: 143,982 steps; lake drop (`head` 897 derived from its caves' slots): asleep at 1,442, edited, asleep again 1,468 steps later (bound 2,504,280) |
 
 ## 11. What this kernel does not do (later steps)
 
