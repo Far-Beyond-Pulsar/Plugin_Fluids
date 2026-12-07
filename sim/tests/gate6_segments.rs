@@ -76,51 +76,12 @@ mod common;
 use common::*;
 use fluids_sim::{GridSpec, LevelConsts, SegmentSpec, TileSet};
 
-/// The step by which every link is at rest (the header's bound):
-/// `N = 3 pi (1 + kappa / 2) (1 + 2^-13) / (4 kappa c_th)`,
-/// `kappa = Kf / h_max`, `c_th = sqrt(2 G / h_max)`, `h_max` the deepest
-/// opening in delta, `Kf` the water row's.
-fn rest_bound(k: &LevelConsts, h_max: i64) -> u64 {
-    let r = water(40).table.get(0).friction;
-    let kf = r as f64 * 2f64.powi(k.level as i32 - 28);
-    let g = k.g62 as f64 / 2f64.powi(62);
-    let h = h_max as f64;
-    let kappa = kf / h;
-    let c_th = (2.0 * g / h).sqrt();
-    (3.0 * std::f64::consts::PI * (1.0 + kappa / 2.0) * (1.0 + 2f64.powi(-13)) / (4.0 * kappa * c_th)).ceil() as u64
-}
-
 #[test]
 fn basins_equalise_under_a_wall() {
     // n = 2: the passage jet (up to sqrt(2 g 1.8 m) = 6 m/s) plus waves
     // (4.4 m/s) at 0.25 m cells gives (|u| + sqrt(g h)) dt / dx = 0.35.
-    let k = LevelConsts::new(0, 2);
-    let (na, nw, nb) = (20usize, 8usize, 20usize);
-    let roof = delta(0.5);
-    let mut columns = Vec::new();
-    for i in 0..na + nw + nb {
-        columns.push(vec![if i < na {
-            SegmentSpec::open(0, amount_for_depth(2.0))
-        } else if i < na + nw {
-            SegmentSpec {
-                floor: 0,
-                ceiling: Some(roof),
-                amount: amount_for_depth(0.2),
-                fixed: false,
-            }
-        } else {
-            SegmentSpec::open(0, amount_for_depth(0.2))
-        }]);
-    }
-    let mut c = TileSet::new(
-        &GridSpec {
-            nx: columns.len(),
-            ny: 1,
-            columns,
-        },
-        k,
-        &water(40),
-    );
+    let (mut c, (na, nw, nb)) = basins(fluids_sim::tiles::TILE);
+    let k = c.consts;
     let total = c.total();
     let kk = c.slot_k(na, 0, 0);
     let cap = c.cap(na, 0, 0);

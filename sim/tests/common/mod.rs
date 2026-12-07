@@ -415,3 +415,115 @@ pub fn throughput_waves(n: usize, t: usize, lanes: usize) -> TileSet {
     }
     c
 }
+
+/// Gate 1's lake at rest over a rough bed (level `level`, `nx x ny`
+/// columns in tiles of `t`): every wet open segment at 1 m, dry islands,
+/// submerged caves holding the amount that puts their head within `K / 2`
+/// of the lake, a reservoir column on the left edge. Returns the set, its
+/// island cells and its caves.
+pub fn rough_lake(level: u32, nx: usize, ny: usize, t: usize) -> (TileSet, usize, usize) {
+    let k = LevelConsts::new(level, 1);
+    let eta = delta(1.0);
+    let mut columns = Vec::new();
+    let (mut islands, mut caves) = (0, 0);
+    for j in 0..ny {
+        for i in 0..nx {
+            let (x, y) = (i as f64 / nx as f64, j as f64 / ny as f64);
+            // Smooth hills reaching 1.5 m plus +-0.15 m of per-cell roughness.
+            let hills = 0.75 + 0.75 * ((x * 9.0).sin() * (y * 7.0).cos());
+            let bed = delta(hills.min(1.55) * 0.9 + 0.3 * (hash01(i as u64, j as u64, 7) - 0.5));
+            let wet = |floor: i32| (i64::from(eta - floor)).max(0);
+            // Reservoir column on the left edge, at the lake level.
+            if i == 0 {
+                let floor = bed.min(eta - delta(0.5));
+                columns.push(vec![SegmentSpec {
+                    floor,
+                    ceiling: None,
+                    amount: wet(floor),
+                    fixed: true,
+                }]);
+                continue;
+            }
+            if bed > eta {
+                islands += 1;
+            }
+            // Every 7th cell (where deep enough) is a cave: a 0.3 m void
+            // under a 0.2 m slab, with open water (or air) above the slab.
+            if (i * 31 + j * 17) % 7 == 0 && bed + delta(0.5) < eta {
+                caves += 1;
+                let ceiling = bed + delta(0.3);
+                let cap = i64::from(ceiling - bed);
+                let kk = i64::from(k.slot_k(cap as i32));
+                let over = (i64::from(eta - ceiling) + kk / 2) / kk;
+                let slab = ceiling + delta(0.2);
+                columns.push(vec![
+                    SegmentSpec {
+                        floor: bed,
+                        ceiling: Some(ceiling),
+                        amount: cap + over,
+                        fixed: false,
+                    },
+                    SegmentSpec::open(slab, wet(slab)),
+                ]);
+                continue;
+            }
+            columns.push(vec![SegmentSpec::open(bed, wet(bed))]);
+        }
+    }
+    (
+        TileSet::with_tile(&GridSpec { nx, ny, columns }, k, &water(40), t),
+        islands,
+        caves,
+    )
+}
+
+/// Gate 6's two basins under a wall, in tiles of `t`: basin A (20 columns,
+/// 2.0 m), a passage of 8 columns under a 0.5 m roof (0.2 m), basin B (20
+/// columns, 0.2 m), friction (Chezy 40), two substeps. Returns the set and
+/// the column counts `(na, nw, nb)`.
+pub fn basins(t: usize) -> (TileSet, (usize, usize, usize)) {
+    let k = LevelConsts::new(0, 2);
+    let (na, nw, nb) = (20usize, 8usize, 20usize);
+    let roof = delta(0.5);
+    let mut columns = Vec::new();
+    for i in 0..na + nw + nb {
+        columns.push(vec![if i < na {
+            SegmentSpec::open(0, amount_for_depth(2.0))
+        } else if i < na + nw {
+            SegmentSpec {
+                floor: 0,
+                ceiling: Some(roof),
+                amount: amount_for_depth(0.2),
+                fixed: false,
+            }
+        } else {
+            SegmentSpec::open(0, amount_for_depth(0.2))
+        }]);
+    }
+    let c = TileSet::with_tile(
+        &GridSpec {
+            nx: columns.len(),
+            ny: 1,
+            columns,
+        },
+        k,
+        &water(40),
+        t,
+    );
+    (c, (na, nw, nb))
+}
+
+/// The step by which every link is at rest (gate 6's header, KERNEL.md
+/// section 3):
+/// `N = 3 pi (1 + kappa / 2) (1 + 2^-13) / (4 kappa c_th)`,
+/// `kappa = Kf / h_max`, `c_th = sqrt(2 G / h_max)`, `h_max` the deepest
+/// opening in delta, `Kf` the water row's.
+pub fn rest_bound(k: &LevelConsts, h_max: i64) -> u64 {
+    let r = water(40).table.get(0).friction;
+    let kf = r as f64 * 2f64.powi(k.level as i32 - 28);
+    let g = k.g62 as f64 / 2f64.powi(62);
+    let h = h_max as f64;
+    let kappa = kf / h;
+    let c_th = (2.0 * g / h).sqrt();
+    (3.0 * std::f64::consts::PI * (1.0 + kappa / 2.0) * (1.0 + 2f64.powi(-13)) / (4.0 * kappa * c_th)).ceil() as u64
+}
