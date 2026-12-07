@@ -1408,7 +1408,7 @@ impl Graph {
     /// - D, limits (links): `floor(F V / O)` where a node gives more than it
     ///   holds;
     /// - E, apply (nodes): the new amounts;
-    /// - commit links, commit nodes (reservoirs restored), then wake the
+    /// - commit links, commit nodes (held nodes restored), then wake the
     ///   resting links of every node that changed. Waking reads both ends'
     ///   amounts and the moving links' rates, so it runs after every commit
     ///   and the result does not depend on order.
