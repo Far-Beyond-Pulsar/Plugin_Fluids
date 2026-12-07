@@ -227,6 +227,22 @@ struct Comp {
     prem: Vec<(u32, u16, u64)>,
 }
 
+impl Comp {
+    /// Empties every array, keeping its capacity.
+    fn clear(&mut self) {
+        self.pal.clear();
+        self.a.clear();
+        self.rem.clear();
+        self.frac.clear();
+        self.lr.clear();
+        self.eps.clear();
+        self.rho.clear();
+        self.erem.clear();
+        self.er.clear();
+        self.prem.clear();
+    }
+}
+
 /// The substance and energy reservoirs restore.
 #[derive(Clone, Copy, Debug)]
 struct Fill {
@@ -340,6 +356,19 @@ pub struct TileSet {
     /// Segment-steps on which the outflow limiter scaled a segment's fluxes.
     pub limited_segments: u64,
     scratch: Vec<Window>,
+    /// Every tile in order (the sequential schedule), and the per-tile work
+    /// of a step, both reused.
+    all: Vec<u32>,
+    work: Vec<Work>,
+}
+
+/// One listed tile's step: its new state, summary and result.
+#[derive(Clone, Debug, Default)]
+struct Work {
+    ti: u32,
+    st: TileState,
+    sum: TileSummary,
+    res: TileResult,
 }
 
 /// A thread's working window: a tile and its halo, `W = T + 2 HALO` on a
@@ -638,9 +667,21 @@ struct TileResult {
     limited: u64,
     boundary: i128,
     booked: Booked,
-    /// The tile's new base remainders when its class moved them between
-    /// the kernel's arrays and its lanes.
-    rem: Option<Vec<u64>>,
+    /// The tile's new base remainders (dense, then general) when its class
+    /// moved them between the kernel's arrays and its lanes (`has_rem`).
+    /// The buffer is reused from step to step.
+    rem: Vec<u64>,
+    has_rem: bool,
+}
+
+impl TileResult {
+    /// Ready for the next tile, keeping the buffer.
+    fn clear(&mut self) {
+        self.limited = 0;
+        self.boundary = 0;
+        self.booked = Booked::default();
+        self.has_rem = false;
+    }
 }
 
 /// Copies a tile and its halo of the old state into the window's dense
@@ -711,7 +752,8 @@ fn step_tile(
     win: &mut Window,
     out: &mut TileState,
     summary: &mut TileSummary,
-) -> TileResult {
+    res: &mut TileResult,
+) {
     let tile = &tiles[ti];
     let mut class = Some(Class::Empty);
     for &nb in &tile.nb {
@@ -732,8 +774,8 @@ fn step_tile(
         }
     };
     match class {
-        Some(c) if tile.fixed.is_empty() || restores(c) => step_dense(tiles, ti, t, k, table, c, win, out, summary),
-        _ => step_comp(tiles, ti, t, k, table, fill, win, out, summary),
+        Some(c) if tile.fixed.is_empty() || restores(c) => step_dense(tiles, ti, t, k, table, c, win, out, summary, res),
+        _ => step_comp(tiles, ti, t, k, table, fill, win, out, summary, res),
     }
 }
 
@@ -782,7 +824,8 @@ fn step_dense(
     win: &mut Window,
     out: &mut TileState,
     summary: &mut TileSummary,
-) -> TileResult {
+    res: &mut TileResult,
+) {
     let tile = &tiles[ti];
     let g = &tile.win;
     let w = win.w;
@@ -793,7 +836,7 @@ fn step_dense(
         _ => (0, 0),
     };
     out.class = class;
-    out.comp = Comp::default();
+    out.comp.clear();
     load(tiles, tile, t, win);
 
     // A: heads and amounts in transit, over the columns within 2 of the tile.
@@ -894,7 +937,6 @@ fn step_dense(
     }
 
     // E: apply, and write the tile's new state.
-    let mut res = TileResult::default();
     *summary = TileSummary::default();
     let general = !g.lim.is_empty();
     if general {
@@ -980,7 +1022,6 @@ fn step_dense(
         }
         *cur = v;
     }
-    res
 }
 
 /// Calls `f(window position, source tile, tile-local column)` for every
@@ -1041,7 +1082,8 @@ fn step_comp(
     win: &mut Window,
     out: &mut TileState,
     summary: &mut TileSummary,
-) -> TileResult {
+    res: &mut TileResult,
+) {
     let tile = &tiles[ti];
     let g = &tile.win;
     let w = win.w;
@@ -1404,7 +1446,6 @@ fn step_comp(
             c.prem.clone_from(&old.comp.prem);
         }
     }
-    let mut res = TileResult::default();
     *summary = TileSummary::default();
     let mut apply = |s: usize, ls: usize, res: &mut TileResult| -> i32 {
         let mut v_new = 0i64;
@@ -1439,11 +1480,11 @@ fn step_comp(
                 out.v[lq] = 0;
                 continue;
             }
-            out.v[lq] = apply(q, lq, &mut res);
+            out.v[lq] = apply(q, lq, res);
         }
     }
     for &(wi, li) in &g.own_segs {
-        out.gv[li as usize] = apply(n + wi as usize, t * t + li as usize, &mut res);
+        out.gv[li as usize] = apply(n + wi as usize, t * t + li as usize, res);
     }
     let mut link_out = |l: usize, ll: usize, out_c: &mut i64, out_f: &mut i32| {
         *out_c = win.nc[l];
@@ -1502,8 +1543,9 @@ fn step_comp(
             energy: after.2 - before.2,
         };
     }
-    res.rem = settle(out, (ns_t, nl_t), t, level, table);
-    res
+    res.rem.resize(ns_t, 0);
+    let (rd, rg) = res.rem.split_at_mut(t * t);
+    res.has_rem = settle(out, (ns_t, nl_t), t, level, table, (rd, rg));
 }
 
 /// Phases B and C of one link in component mode: its velocity, its share
@@ -1639,17 +1681,20 @@ fn seg_totals(c: &Comp, ns_t: usize, ls: usize, v: i32, level: u32, table: &Comp
 /// Settles a tile written in the Mixed form (`st.comp` with any lanes) to
 /// its class (SUBSTANCES.md 4.3): the lanes present stay; one liquid alone
 /// is Heat, and Uniform when every wet segment has the same `eps` and no
-/// energy remainder; nothing at all is Empty. Returns the tile's base
-/// remainders (dense, then general) when the class keeps them in the
-/// kernel's place (Uniform, Heat) and the tile is past level 0, or zeros
-/// when it keeps them in its lanes.
+/// energy remainder; nothing at all is Empty. Past level 0 it writes the
+/// tile's base remainders (dense into `rem.0`, general into `rem.1`) where
+/// the class keeps them: the liquid's in the kernel's place (Uniform,
+/// Heat), zeros when the lanes keep them; it returns whether it wrote
+/// them. Arrays are cleared and compacted in place, so a tile's storage
+/// keeps its capacity from step to step.
 fn settle(
     st: &mut TileState,
     (ns_t, nl_t): (usize, usize),
     t: usize,
     level: u32,
     table: &Compiled,
-) -> Option<Vec<u64>> {
+    rem: (&mut [u64], &mut [u64]),
+) -> bool {
     let c = &mut st.comp;
     let pl = c.pal.len();
     let lane_present = |c: &Comp, p: usize| {
@@ -1658,34 +1703,42 @@ fn settle(
             || (level > 0 && c.rem[p * ns_t..(p + 1) * ns_t].iter().any(|&x| x != 0))
             || c.lr[p * nl_t..(p + 1) * nl_t].iter().any(|&x| x != 0)
     };
-    let keep: Vec<usize> = (0..pl).filter(|&p| lane_present(c, p)).collect();
-    let energy_left = c.rho.iter().any(|&x| x != 0) || c.erem.iter().any(|&x| x != 0) || c.er.iter().any(|&x| x != 0);
-    // Compact the lanes.
-    if keep.len() < pl {
-        let pick = |v: &Vec<i32>, len: usize| -> Vec<i32> {
-            keep.iter()
-                .flat_map(|&p| v[p * len..(p + 1) * len].iter().copied())
-                .collect()
-        };
-        c.a = pick(&c.a, ns_t);
-        c.lr = pick(&c.lr, nl_t);
-        c.frac = keep
-            .iter()
-            .flat_map(|&p| c.frac[p * ns_t..(p + 1) * ns_t].iter().copied())
-            .collect();
-        if level > 0 {
-            c.rem = keep
-                .iter()
-                .flat_map(|&p| c.rem[p * ns_t..(p + 1) * ns_t].iter().copied())
-                .collect();
+    // Compact the lanes in place: lane `p` present moves to `q <= p`.
+    let mut q = 0;
+    for p in 0..pl {
+        if !lane_present(c, p) {
+            continue;
         }
-        c.pal = keep.iter().map(|&p| c.pal[p]).collect();
+        if q < p {
+            c.a.copy_within(p * ns_t..(p + 1) * ns_t, q * ns_t);
+            c.frac.copy_within(p * ns_t..(p + 1) * ns_t, q * ns_t);
+            if level > 0 {
+                c.rem.copy_within(p * ns_t..(p + 1) * ns_t, q * ns_t);
+            }
+            c.lr.copy_within(p * nl_t..(p + 1) * nl_t, q * nl_t);
+            c.pal[q] = c.pal[p];
+        }
+        q += 1;
     }
-    let zeros = || (level > 0).then(|| vec![0u64; ns_t]);
+    c.pal.truncate(q);
+    c.a.truncate(q * ns_t);
+    c.frac.truncate(q * ns_t);
+    if level > 0 {
+        c.rem.truncate(q * ns_t);
+    }
+    c.lr.truncate(q * nl_t);
+    let energy_left = c.rho.iter().any(|&x| x != 0) || c.erem.iter().any(|&x| x != 0) || c.er.iter().any(|&x| x != 0);
+    let t2 = t * t;
+    let (rd, rg) = rem;
+    let zeros = |rd: &mut [u64], rg: &mut [u64]| {
+        rd.fill(0);
+        rg.fill(0);
+        level > 0
+    };
     if c.pal.is_empty() && !energy_left {
         st.class = Class::Empty;
-        st.comp = Comp::default();
-        return zeros();
+        c.clear();
+        return zeros(rd, rg);
     }
     let one_liquid = c.pal.len() == 1
         && table.get(c.pal[0]).phase == Phase::Liquid
@@ -1693,15 +1746,26 @@ fn settle(
         && c.prem.is_empty();
     if !one_liquid {
         st.class = Class::Mixed;
-        return zeros();
+        return zeros(rd, rg);
     }
     // One liquid: its remainders move to the kernel's arrays.
     let s = c.pal[0];
-    let t2 = t * t;
     st.rx.copy_from_slice(&c.lr[..t2]);
     st.ry.copy_from_slice(&c.lr[t2..2 * t2]);
     st.gr.copy_from_slice(&c.lr[2 * t2..]);
-    let rem = (level > 0).then(|| std::mem::take(&mut c.rem));
+    if level > 0 {
+        rd.copy_from_slice(&c.rem[..t2]);
+        rg.copy_from_slice(&c.rem[t2..]);
+    }
+    let r = |ls: usize| {
+        if level == 0 {
+            0
+        } else if ls < t2 {
+            rd[ls]
+        } else {
+            rg[ls - t2]
+        }
+    };
     // Uniform: every wet segment at one eps, no rho, no energy remainder
     // on a link, and erem the remainder's share at that eps.
     let mut eps0 = None;
@@ -1721,20 +1785,20 @@ fn settle(
             }
         }
     }
-    if let (true, Some(eps)) = (uniform, eps0) {
-        let r = |ls: usize| rem.as_ref().map_or(0, |r| r[ls]);
-        if (0..ns_t).all(|ls| c.erem[ls] == (u128::from(eps) * u128::from(r(ls))) << energy::EPS_SHIFT) {
-            st.class = Class::Uniform { s, eps };
-            st.comp = Comp::default();
-            return rem;
-        }
+    if let (true, Some(eps)) = (uniform, eps0)
+        && (0..ns_t).all(|ls| c.erem[ls] == (u128::from(eps) * u128::from(r(ls))) << energy::EPS_SHIFT)
+    {
+        st.class = Class::Uniform { s, eps };
+        c.clear();
+        return level > 0;
     }
     st.class = Class::Heat { s };
-    c.a = vec![];
-    c.lr = vec![];
-    c.frac = vec![];
-    c.rem = vec![];
-    rem
+    c.pal.clear();
+    c.a.clear();
+    c.lr.clear();
+    c.frac.clear();
+    c.rem.clear();
+    level > 0
 }
 
 /// Writes a tile in the Mixed form (a no-op if it is): its liquid's
@@ -1789,10 +1853,7 @@ fn to_mixed(tile: &mut Tile, t: usize, level: u32) {
 /// remainders where its class keeps them.
 fn settle_tile(tile: &mut Tile, t: usize, level: u32, table: &Compiled) {
     let n = counts(tile, t);
-    if let Some(rem) = settle(&mut tile.state, n, t, level, table) {
-        tile.rem.copy_from_slice(&rem[..t * t]);
-        tile.grem.copy_from_slice(&rem[t * t..]);
-    }
+    settle(&mut tile.state, n, t, level, table, (&mut tile.rem, &mut tile.grem));
 }
 
 /// Segment `ls` of a tile in the Mixed form as [`Lanes`].
@@ -2175,6 +2236,8 @@ impl TileSet {
             steps: 0,
             limited_segments: 0,
             scratch: vec![],
+            all: (0..ntx as u32 * nty as u32).collect(),
+            work: vec![],
         };
         set.ledger.initial = set.total();
         set.ledger.mass_initial = set.mass();
@@ -2190,22 +2253,16 @@ impl TileSet {
     /// One step of every tile in a given schedule. The result does not
     /// depend on it.
     pub fn step_with(&mut self, schedule: Schedule) {
-        let all: Vec<u32>;
-        let (order, threads) = match schedule {
-            Schedule::Sequential => {
-                all = (0..self.tiles.len() as u32).collect();
-                (&all[..], 1)
-            }
+        let all = std::mem::take(&mut self.all);
+        match schedule {
+            Schedule::Sequential => self.step_tiles(&all, 1),
             Schedule::Order(o) => {
                 assert_eq!(o.len(), self.tiles.len());
-                (o, 1)
+                self.step_tiles(o, 1)
             }
-            Schedule::Threads(n) => {
-                all = (0..self.tiles.len() as u32).collect();
-                (&all[..], n.max(1))
-            }
-        };
-        self.step_tiles(order, threads);
+            Schedule::Threads(n) => self.step_tiles(&all, n.max(1)),
+        }
+        self.all = all;
     }
 
     /// One step of the listed tiles on `threads` threads. A tile not listed
@@ -2213,59 +2270,62 @@ impl TileSet {
     /// hold every tile whose state can change, which includes every tile
     /// with a moving link on its edge (the caller's sleep and wake, step 3);
     /// the ledger holds only then.
+    ///
+    /// On one thread a step allocates nothing once the per-tile work and
+    /// each tile's arrays have reached their sizes (a lane list grows only
+    /// when a new substance enters a tile); more threads spawn scoped
+    /// threads each step.
     pub fn step_tiles(&mut self, tiles: &[u32], threads: usize) {
         let n = tiles.len();
         let threads = threads.clamp(1, n.max(1));
-        let mut outs: Vec<(u32, TileState, TileSummary)> = tiles
-            .iter()
-            .map(|&i| {
-                (
-                    i,
-                    std::mem::take(&mut self.tiles[i as usize].spare),
-                    TileSummary::default(),
-                )
-            })
-            .collect();
+        let mut work = std::mem::take(&mut self.work);
+        if work.len() < n {
+            work.resize_with(n, Work::default);
+        }
+        for (w, &i) in work.iter_mut().zip(tiles) {
+            w.ti = i;
+            w.st = std::mem::take(&mut self.tiles[i as usize].spare);
+            w.sum = TileSummary::default();
+            w.res.clear();
+        }
         while self.scratch.len() < threads {
             self.scratch.push(Window::new(self.tile));
         }
-        let mut results = vec![TileResult::default(); n];
         let (all, k, t, table, fill) = (&self.tiles, &self.consts, self.tile, &*self.table, self.fill);
+        let run = |w: &mut Work, win: &mut Window| step_tile(all, w.ti as usize, t, k, table, fill, win, &mut w.st, &mut w.sum, &mut w.res);
         if threads == 1 {
             let win = &mut self.scratch[0];
-            for ((ti, st, sum), res) in outs.iter_mut().zip(results.iter_mut()) {
-                *res = step_tile(all, *ti as usize, t, k, table, fill, win, st, sum);
+            for w in &mut work[..n] {
+                run(w, win);
             }
         } else {
             let chunk = n.div_ceil(threads);
             std::thread::scope(|s| {
-                for ((o, r), win) in outs
-                    .chunks_mut(chunk)
-                    .zip(results.chunks_mut(chunk))
-                    .zip(self.scratch.iter_mut())
-                {
+                for (o, win) in work[..n].chunks_mut(chunk).zip(self.scratch.iter_mut()) {
                     s.spawn(move || {
-                        for ((ti, st, sum), res) in o.iter_mut().zip(r.iter_mut()) {
-                            *res = step_tile(all, *ti as usize, t, k, table, fill, win, st, sum);
+                        for w in o {
+                            run(w, win);
                         }
                     });
                 }
             });
         }
         let t2 = self.tile * self.tile;
-        for ((ti, st, sum), r) in outs.into_iter().zip(results) {
-            let tile = &mut self.tiles[ti as usize];
-            tile.spare = std::mem::replace(&mut tile.state, st);
-            tile.summary = sum;
-            if let Some(rem) = r.rem {
-                tile.rem.copy_from_slice(&rem[..t2]);
-                tile.grem.copy_from_slice(&rem[t2..]);
+        for w in &mut work[..n] {
+            let tile = &mut self.tiles[w.ti as usize];
+            tile.spare = std::mem::replace(&mut tile.state, std::mem::take(&mut w.st));
+            tile.summary = w.sum;
+            let r = &w.res;
+            if r.has_rem {
+                tile.rem.copy_from_slice(&r.rem[..t2]);
+                tile.grem.copy_from_slice(&r.rem[t2..]);
             }
             self.limited_segments += r.limited;
             self.ledger.boundary += r.boundary;
             self.ledger.mass_boundary += r.booked.mass;
             self.ledger.energy_boundary += r.booked.energy;
         }
+        self.work = work;
         self.react(tiles);
         self.steps += 1;
     }
