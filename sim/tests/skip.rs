@@ -56,7 +56,12 @@ fn shuffled(n: usize, seed: u64) -> Vec<u32> {
 fn channel_t(k: LevelConsts, n: usize, t: usize, depth: impl Fn(f64) -> f64) -> TileSet {
     let h = dx(k.level);
     let columns = (0..n)
-        .map(|i| vec![SegmentSpec::open(0, amount_for_depth(depth((i as f64 + 0.5) * h).max(0.0)))])
+        .map(|i| {
+            vec![SegmentSpec::open(
+                0,
+                amount_for_depth(depth((i as f64 + 0.5) * h).max(0.0)),
+            )]
+        })
         .collect();
     TileSet::with_tile(&GridSpec { nx: n, ny: 1, columns }, k, &water(40), t)
 }
@@ -79,11 +84,20 @@ fn deepest(c: &TileSet) -> i64 {
     let ids = c.segment_ids();
     let floor = |&(i, j, k): &(usize, usize, usize)| {
         let (h, v, cap) = (c.head(i, j, k), c.amount(i, j, k), c.cap(i, j, k));
-        if v > cap { h - (v - cap) * c.slot_k(i, j, k) - cap } else { h - v }
+        if v > cap {
+            h - (v - cap) * c.slot_k(i, j, k) - cap
+        } else {
+            h - v
+        }
     };
     let hi = ids.iter().map(|&(i, j, k)| c.head(i, j, k)).max().unwrap();
     hi - ids.iter().map(floor).min().unwrap()
 }
+
+/// A scene in tiles of a given size.
+type MakeT = Box<dyn Fn(usize) -> TileSet>;
+/// A scene.
+type Make = Box<dyn Fn() -> TileSet>;
 
 // ---- gate 1: same bits ----
 
@@ -109,7 +123,12 @@ fn same_bits(name: &str, make: &dyn Fn(usize) -> TileSet, t: usize, n: u64) -> (
                 "shuffled" => c.step_with(Schedule::Order(&orders[1])),
                 _ => c.step_with(Schedule::Threads(4)),
             }
-            assert_eq!(c.state_hash(), want, "{name}, tile {t}, {kind}: differs at step {}", c.steps);
+            assert_eq!(
+                c.state_hash(),
+                want,
+                "{name}, tile {t}, {kind}: differs at step {}",
+                c.steps
+            );
         }
     }
     (runs[0].1.tile_steps(), reference.tile_steps())
@@ -118,13 +137,17 @@ fn same_bits(name: &str, make: &dyn Fn(usize) -> TileSet, t: usize, n: u64) -> (
 #[test]
 fn skipping_gives_the_same_bits() {
     let pi = std::f64::consts::PI;
-    let scenes: Vec<(&str, Box<dyn Fn(usize) -> TileSet>, u64)> = vec![
+    let scenes: Vec<(&str, MakeT, u64)> = vec![
         (
             "gate 5 one liquid",
             Box::new(|t| gate5_scene(LevelConsts::new(0, 2), &water(40), t)),
             steps(400),
         ),
-        ("gate 5 mixed", Box::new(|t| gate5_mixed(LevelConsts::new(0, 2), t)), steps(300)),
+        (
+            "gate 5 mixed",
+            Box::new(|t| gate5_mixed(LevelConsts::new(0, 2), t)),
+            steps(300),
+        ),
         (
             "dam break, dry bed",
             Box::new(|t| channel_t(LevelConsts::new(1, 4), 200, t, |x| if x < 50.0 { 1.0 } else { 0.0 })),
@@ -262,7 +285,9 @@ fn wake_reaches_only_where_the_signal_can() {
     // The wet open column nearest the centre.
     let (i0, j0) = (0..64usize)
         .flat_map(|i| (0..48usize).map(move |j| (i, j)))
-        .filter(|&(i, j)| c.segments(i, j) == 1 && c.amount(i, j, 0) > 0 && c.cap(i, j, 0) == i64::from(fluids_sim::units::OPEN))
+        .filter(|&(i, j)| {
+            c.segments(i, j) == 1 && c.amount(i, j, 0) > 0 && c.cap(i, j, 0) == i64::from(fluids_sim::units::OPEN)
+        })
         .min_by_key(|&(i, j)| (i as i64 - 32).abs().max((j as i64 - 24).abs()))
         .unwrap();
     c.add_base(i0, j0, 0, amount_for_depth(0.02) as i128);
@@ -278,12 +303,20 @@ fn wake_reaches_only_where_the_signal_can() {
         let now = columns_state(&c);
         for (&(i, j), v) in &now {
             if prev[&(i, j)] != *v {
-                assert!(cheb(i, j) <= 3 * k as i64, "column ({i}, {j}) changed at step {k}, past 3k");
+                assert!(
+                    cheb(i, j) <= 3 * k as i64,
+                    "column ({i}, {j}) changed at step {k}, past 3k"
+                );
             }
         }
         // Tiles meeting the region within 3 (k - 1), and one tile around.
         let r = 3 * (k as i64 - 1);
-        let span = |c0: usize| ((c0 as i64 - r).div_euclid(t as i64) - 1, (c0 as i64 + r).div_euclid(t as i64) + 1);
+        let span = |c0: usize| {
+            (
+                (c0 as i64 - r).div_euclid(t as i64) - 1,
+                (c0 as i64 + r).div_euclid(t as i64) + 1,
+            )
+        };
         let ((x0, x1), (y0, y1)) = (span(i0), span(j0));
         for &ti in c.stepped() {
             let tile = &c.tiles[ti as usize];
@@ -360,28 +393,50 @@ fn every_edit_wakes_its_tile() {
     let (dye, water_id, brine) = (id("dye"), id("water"), id("brine"));
     let make = || {
         let columns = vec![vec![SegmentSpec::open(0, amount_for_depth(0.5))]; 16 * 16];
-        TileSet::with_tile(&GridSpec { nx: 16, ny: 16, columns }, LevelConsts::new(0, 1), &f, 4)
+        TileSet::with_tile(
+            &GridSpec {
+                nx: 16,
+                ny: 16,
+                columns,
+            },
+            LevelConsts::new(0, 1),
+            &f,
+            4,
+        )
     };
     let mut on = make();
     let mut off = make();
     off.set_skipping(false);
-    let link = |c: &TileSet, i: usize, j: usize| -> LinkId { c.links().into_iter().find(|l| l.a == (i, j, 0)).unwrap().id };
+    let link =
+        |c: &TileSet, i: usize, j: usize| -> LinkId { c.links().into_iter().find(|l| l.a == (i, j, 0)).unwrap().id };
     type Edit<'a> = Box<dyn Fn(&mut TileSet) + 'a>;
     let edits: Vec<(&str, Edit<'_>)> = vec![
         ("add_base", Box::new(|c| c.add_base(1, 1, 0, 500))),
         ("add_base, removing", Box::new(|c| c.add_base(5, 1, 0, -300))),
-        ("set_temperature", Box::new(|c| {
-            let _ = c.set_temperature(9, 1, 0, 300_000);
-        })),
-        ("add_energy", Box::new(|c| {
-            let _ = c.add_energy(13, 1, 0, 1 << 50);
-        })),
-        ("add_mass", Box::new(move |c| {
-            let _ = c.add_mass(1, 5, 0, dye, 1 << 30, 290_000);
-        })),
-        ("remove_mass", Box::new(move |c| {
-            let _ = c.remove_mass(5, 5, 0, water_id, 1 << 30);
-        })),
+        (
+            "set_temperature",
+            Box::new(|c| {
+                let _ = c.set_temperature(9, 1, 0, 300_000);
+            }),
+        ),
+        (
+            "add_energy",
+            Box::new(|c| {
+                let _ = c.add_energy(13, 1, 0, 1 << 50);
+            }),
+        ),
+        (
+            "add_mass",
+            Box::new(move |c| {
+                let _ = c.add_mass(1, 5, 0, dye, 1 << 30, 290_000);
+            }),
+        ),
+        (
+            "remove_mass",
+            Box::new(move |c| {
+                let _ = c.remove_mass(5, 5, 0, water_id, 1 << 30);
+            }),
+        ),
         (
             "set_cell",
             Box::new(move |c| {
@@ -414,7 +469,12 @@ fn every_edit_wakes_its_tile() {
         for _ in 0..30 {
             step(&mut on);
             step(&mut off);
-            assert_eq!(on.state_hash(), off.state_hash(), "{name}: differs at step {}", on.steps);
+            assert_eq!(
+                on.state_hash(),
+                off.state_hash(),
+                "{name}: differs at step {}",
+                on.steps
+            );
         }
     }
 }
@@ -542,9 +602,14 @@ fn quiesce_is_order_and_thread_independent() {
     // The lake drop: 2^-10 Courant (3 cm/s at one substep) for 60 steps,
     // so it quiesces within the run; its head follows from its caves'
     // slots (`derived_policy`).
-    let scenes: Vec<(&str, Box<dyn Fn() -> TileSet>, (Quiesce, u64), u32)> = vec![
+    let scenes: Vec<(&str, Make, (Quiesce, u64), u32)> = vec![
         ("basins", Box::new(|| basins(4).0), basins_policy(&basins(4).0), 12),
-        ("lake drop", Box::new(move || lake(7)), derived_policy(&lake(7), 10, 60), 10),
+        (
+            "lake drop",
+            Box::new(move || lake(7)),
+            derived_policy(&lake(7), 10, 60),
+            10,
+        ),
     ];
     for (name, make, (p, tail), e) in &scenes {
         let mut runs: Vec<TileSet> = (0..4).map(|_| make()).collect();
@@ -579,7 +644,10 @@ fn quiesce_is_order_and_thread_independent() {
             let bound = speed_bound(&runs[0].consts, h_max, 2f64.powi(-(*e as i32))) + tail;
             assert!(since <= bound, "{name}: not asleep by {bound} steps");
             if runs[0].awake() == 0 {
-                eprintln!("gate 6 (quiesce) {name}: asleep after {since} steps (bound {bound}, head {})", p.head);
+                eprintln!(
+                    "gate 6 (quiesce) {name}: asleep after {since} steps (bound {bound}, head {})",
+                    p.head
+                );
                 if edited {
                     break;
                 }

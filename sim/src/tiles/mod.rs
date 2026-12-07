@@ -58,10 +58,10 @@ mod window;
 
 use build::WinGraph;
 use classes::*;
-pub use schedule::Quiesce;
-use schedule::Activity;
 use comp::*;
 use dense::*;
+use schedule::Activity;
+pub use schedule::Quiesce;
 use step::*;
 use window::*;
 

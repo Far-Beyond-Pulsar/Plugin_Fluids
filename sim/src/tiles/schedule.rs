@@ -229,7 +229,11 @@ impl TileSet {
             Schedule::Sequential | Schedule::Threads(_) => {
                 list.extend_from_slice(&a.queue);
                 list.sort_unstable();
-                if let Schedule::Threads(n) = schedule { n.max(1) } else { 1 }
+                if let Schedule::Threads(n) = schedule {
+                    n.max(1)
+                } else {
+                    1
+                }
             }
         };
         self.step_tiles(&list, threads);
