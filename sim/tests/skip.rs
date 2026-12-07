@@ -24,10 +24,15 @@
 //!    is asleep one step after.
 //! 5. Ledger: skipping moves nothing, so the total is the same integer
 //!    after every step, through sleep and wake, with edits between steps.
+//!
+//! Gate 1 runs again with the settle drag on (KERNEL.md section 7): it is
+//! part of the step's pure function and of the level's constants, so the
+//! same induction holds. With it the basins rest at step 26,102
+//! (`settle.rs`, gate 7), and the run goes on past it.
 
 mod common;
 use common::*;
-use fluids_sim::{GridSpec, LevelConsts, LinkId, Schedule, SegmentSpec, TileSet};
+use fluids_sim::{GridSpec, LevelConsts, LinkId, Schedule, SegmentSpec, Settle, TileSet};
 use std::collections::HashMap;
 
 /// Runs in debug builds are cut to this fraction of their steps (the
@@ -132,37 +137,64 @@ fn same_bits(name: &str, make: &dyn Fn(usize) -> TileSet, t: usize, n: u64) -> (
 
 #[test]
 fn skipping_gives_the_same_bits() {
+    // To exact rest (213,744 steps) and on, so the tail where tiles sleep
+    // and wake is covered.
+    same_bits_scenes(Settle::OFF, 214_700);
+}
+
+#[test]
+fn skipping_gives_the_same_bits_with_the_settle_drag() {
+    same_bits_scenes(settle(1 << 22), BASIN_REST_STEPS);
+}
+
+/// With the drag at 30 mm/s and a quarter a second the basins rest at step
+/// 26,102 (`settle.rs`, gate 7); the run goes about a thousand steps past it.
+const BASIN_REST_STEPS: u64 = 27_100;
+
+/// Gate 1's scenes with the settle drag `drag`, the basins for `basin`
+/// steps.
+fn same_bits_scenes(drag: Settle, basin: u64) {
     let pi = std::f64::consts::PI;
+    let with = move |mut c: TileSet| {
+        c.set_settle(drag);
+        c
+    };
     let scenes: Vec<(&str, MakeT, u64)> = vec![
         (
             "gate 5 one liquid",
-            Box::new(|t| gate5_scene(LevelConsts::new(0, 2), &water(40), t)),
+            Box::new(move |t| with(gate5_scene(LevelConsts::new(0, 2), &water(40), t))),
             steps(400),
         ),
         (
             "gate 5 mixed",
-            Box::new(|t| gate5_mixed(LevelConsts::new(0, 2), t)),
+            Box::new(move |t| with(gate5_mixed(LevelConsts::new(0, 2), t))),
             steps(300),
         ),
         (
             "dam break, dry bed",
-            Box::new(|t| channel_t(LevelConsts::new(1, 4), 200, t, |x| if x < 50.0 { 1.0 } else { 0.0 })),
+            Box::new(move |t| {
+                with(channel_t(LevelConsts::new(1, 4), 200, t, |x| {
+                    if x < 50.0 { 1.0 } else { 0.0 }
+                }))
+            }),
             steps(900),
         ),
         (
             "sloshing basin",
-            Box::new(move |t| channel_t(LevelConsts::new(0, 1), 128, t, |x| 2.0 + 0.01 * (pi * x / 32.0).cos())),
+            Box::new(move |t| {
+                with(channel_t(LevelConsts::new(0, 1), 128, t, |x| {
+                    2.0 + 0.01 * (pi * x / 32.0).cos()
+                }))
+            }),
             steps(3000),
         ),
-        // To exact rest (213,744 steps) and on, so the tail where tiles
-        // sleep and wake is covered.
-        ("two basins", Box::new(|t| basins(t).0), steps(214_700)),
+        ("two basins", Box::new(move |t| with(basins(t).0)), steps(basin)),
     ];
     for (name, make, n) in &scenes {
         for t in [4usize, 7, 32] {
             let (skip, all, awake) = same_bits(name, make.as_ref(), t, *n);
             eprintln!(
-                "gate 1 (same bits) {name}, tile {t}: {n} steps x 4 schedules bit-identical; tile steps {skip} against {all} ({:.1} %)",
+                "gate 1 (same bits) {name}, tile {t}, settle {drag:?}: {n} steps x 4 schedules bit-identical; tile steps {skip} against {all} ({:.1} %)",
                 100.0 * skip as f64 / all as f64
             );
             if *name == "dam break, dry bed" || (*name == "two basins" && !cfg!(debug_assertions)) {

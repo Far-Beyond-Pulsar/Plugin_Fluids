@@ -227,12 +227,22 @@ pub fn momentum_keep(l: &LinkIn, k: &LevelConsts) -> (i64, bool) {
     // subtracting gravity (at most 2^62) stays inside i64.
     let mut c1 = (c0 + acc - g).clamp(-C_MAX, C_MAX);
 
-    // Semi-implicit Chezy friction (KERNEL.md section 7), which only
-    // shrinks |c|. It reads the old velocity: none while that is zero.
+    // Semi-implicit Chezy friction and the settle drag (KERNEL.md section
+    // 7): c1 / (1 + tau + lambda), which only shrinks |c|. Both read the old
+    // velocity: friction acts while it is not zero, the drag while it is
+    // under the settle speed (zero included; never with the drag off,
+    // where `settle_ct` is 0).
     let old = transport(c0).unsigned_abs();
-    if l.kf.0 != 0 && c1 != 0 && old != 0 {
-        let rh = rh.unwrap_or_else(|| Recip::of(h2 as u64));
-        let dec = decrement(c1.unsigned_abs(), tau(old, rh, l.kf)) as i64;
+    let lambda = if old < k.settle_ct { k.settle_lambda } else { 0 };
+    let fric = l.kf.0 != 0 && old != 0;
+    if c1 != 0 && (fric || lambda != 0) {
+        let tau = if fric {
+            tau(old, rh.unwrap_or_else(|| Recip::of(h2 as u64)), l.kf)
+        } else {
+            0
+        };
+        // tau <= 2^62 and lambda < 2^52: the sum saturates at 2^62.
+        let dec = decrement(c1.unsigned_abs(), (tau + lambda).min(1 << 62)) as i64;
         // c1 - sign(c1) dec, with no branch on the sign.
         let s = c1 >> 63;
         c1 -= (dec ^ s) - s;

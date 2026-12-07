@@ -134,6 +134,14 @@ impl TileSet {
         }
     }
 
+    /// Sets the settle drag (KERNEL.md section 7): the level's constants
+    /// with `s` converted to this level. Like any change of the level's
+    /// constants it queues every tile that holds anything at the next step.
+    /// `Settle::default()` turns it off, with the same bits as never set.
+    pub fn set_settle(&mut self, s: crate::units::Settle) {
+        self.consts = self.consts.with_settle(s);
+    }
+
     /// The tiles the last step visited, ascending (with skipping on).
     pub fn stepped(&self) -> &[u32] {
         &self.activity.stepped

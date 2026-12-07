@@ -11,12 +11,18 @@
 //! of `eta`, inside the static band `(K + 1) / 2` of its links
 //! (KERNEL.md section 5), and a face at rest within its band stays at rest.
 //! So every velocity stays 0, every flux 0, and the amounts never change.
+//!
+//! With the settle drag on (KERNEL.md section 7) the same holds: the drag
+//! only divides a nonzero `c*`. On a link between open segments `c*` is 0;
+//! on a cave's link it is under the band, and dividing it keeps it under.
 
 mod common;
 use common::*;
+use fluids_sim::Settle;
 
-fn check_rest(level: u32, nx: usize, ny: usize) {
+fn check_rest(level: u32, nx: usize, ny: usize, drag: Settle) {
     let (mut c, islands, caves) = rough_lake(level, nx, ny, fluids_sim::tiles::TILE);
+    c.set_settle(drag);
     assert!(islands > 50, "the bed must have dry islands: {islands}");
     assert!(caves > 50, "the lake must have submerged caves: {caves}");
     let dry = c
@@ -43,7 +49,7 @@ fn check_rest(level: u32, nx: usize, ny: usize) {
     assert_eq!(snapshot(&c), before, "level {level}: state changed");
     assert_eq!(c.ledger.boundary, 0);
     eprintln!(
-        "gate 1, level {level}: {nx}x{ny}, {} segments, {} links, {islands} island cells, {caves} caves: 10000 steps, all fluxes 0, bit-identical",
+        "gate 1, level {level}, settle {drag:?}: {nx}x{ny}, {} segments, {} links, {islands} island cells, {caves} caves: 10000 steps, all fluxes 0, bit-identical",
         c.n_segments(),
         c.n_links()
     );
@@ -51,10 +57,20 @@ fn check_rest(level: u32, nx: usize, ny: usize) {
 
 #[test]
 fn lake_at_rest_level_0() {
-    check_rest(0, 96, 64);
+    check_rest(0, 96, 64, Settle::OFF);
 }
 
 #[test]
 fn lake_at_rest_level_3() {
-    check_rest(3, 64, 48);
+    check_rest(3, 64, 48, Settle::OFF);
+}
+
+#[test]
+fn lake_at_rest_level_0_with_the_settle_drag() {
+    check_rest(0, 96, 64, settle(1 << 24));
+}
+
+#[test]
+fn lake_at_rest_level_3_with_the_settle_drag() {
+    check_rest(3, 64, 48, settle(1 << 24));
 }

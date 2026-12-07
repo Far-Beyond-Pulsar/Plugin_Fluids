@@ -148,6 +148,23 @@ most 2^43.3 at `C = 1`, 2^32.6 at `C = 40`), and a link gets
 relative precision 2^-31. The factor of a segment with several liquids is
 their volume-weighted mean (`SUBSTANCES.md` section 5.4).
 
+## Settle drag constants
+
+The settle drag (KERNEL.md section 7) has two settings of the tile set
+(`units::Settle`), both `u32`, in integer physical units:
+- the speed `u_s` in micrometres a second;
+- the rate `R` in parts per 2^24 a second.
+
+`LevelConsts::with_settle` converts them per level in `u128`:
+- `settle_ct = ceil(speed 2^30 / (15 n 10^6))`, the speed as a Q30
+  transport velocity (`u dt / dx = u / (15 n)` Courant at every level),
+  under 2^38.2;
+- `settle_lambda = floor(rate 2^(L + 8) / (60 n))`, `Lambda = R dt` in
+  Q32, under 2^51.1 (`u32::MAX` at level 17 and one substep), from below
+  by under one count.
+
+Zero in either setting makes both zero, the drag off.
+
 ## Components
 
 A segment's substances and its energy are components the step moves with
@@ -199,6 +216,7 @@ builds run the same gates.
 | Friction `W`, series (`tau < 2^25`): `x q` three times | `x < 2^25`, `q <= x` | 2^50, then `>> 32` | `u64` |
 | Friction `W = tau_n y`, reciprocal of `2^32 + tau` (`tau >= 2^25`) | 2^32 x 2^31 | 2^63, then `>> 30`: Q32, at most 2^32 | `u64` |
 | Friction decrement `hi W + ceil(lo W / 2^32)` | `|c*| < 2^61` in halves 2^29, 2^32; `W <= 2^32` | under 2^64 | `u64` |
+| Friction and settle drag `tau + Lambda` | `tau <= 2^62`, `Lambda < 2^51.1` | under 2^63, saturated at 2^62 | `u64` |
 | Component `phi` (`x0_n` times the reciprocal of `V`) | 2^32 x 2^31 | 2^63, then shifted to Q30, at most 2^30 | `u64` |
 | Component flux `a phi + r` | 2^31 x 2^30, 2^31 | under 2^62 | `i64` |
 | Energy with the volume `eps F` | 2^30.1 x (2^30 + 2) | 2^60.1, summed in `i128` | `i128` |
@@ -219,7 +237,7 @@ builds run the same gates.
 | Amount, totals | `i32` level units plus a base-unit remainder; `i128` base units | none; exact |
 | Depth | amount over the cell | none at the state's resolution (delta) |
 | Bed, floor, ceiling | `i32` delta | at most delta/2 when authored |
-| Velocity | Q62 Courant accumulator, Q30 transport | gravity rounded to 2^-63 a step with `G` to 6.8e-7 relative at most; advection weights under exact by at most 2^-28 relative, the update truncated toward zero; friction's `tau` under exact by four normalisations and a count, its factor `W` within `(-0.134, 1.0001)` counts of the exact quotient by the series while `tau < 2^-7`, else under it by up to `2 + 3 tau / 2^31` counts by the reciprocal, the decrement then rounded up (the steady velocity within 1.3e-6 relative at level 0, 2.8e-8 at level 8, 1e-8 at level 17: KERNEL.md section 7) |
+| Velocity | Q62 Courant accumulator, Q30 transport | gravity rounded to 2^-63 a step with `G` to 6.8e-7 relative at most; advection weights under exact by at most 2^-28 relative, the update truncated toward zero; friction's `tau` under exact by four normalisations and a count, its factor `W` within `(-0.134, 1.0001)` counts of the exact quotient by the series while `tau < 2^-7`, else under it by up to `2 + 3 tau / 2^31` counts by the reciprocal, the settle drag's `Lambda` added to `tau` from below by under one count, the decrement then rounded up (the steady velocity within 1.3e-6 relative at level 0, 2.8e-8 at level 8, 1e-8 at level 17: KERNEL.md section 7) |
 | Amount in transit | Q16 | under 2^-17 of a unit a link |
 | Delivered flux | integer, with a Q30 remainder | under one unit at any time, against the exact time integral of `h c_t` |
 | Time | step count | none |

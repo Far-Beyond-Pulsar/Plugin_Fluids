@@ -9,6 +9,8 @@
 //! `dt = 2^L / (60 n)` s, so the Courant number of a speed does not depend
 //! on the level.
 
+use crate::substance::Rate;
+
 /// log2 of the height quantum in metres: delta = 2^-14 m (0.061 mm).
 pub const HEIGHT_SHIFT: u32 = 14;
 /// Finest column cell side in metres is 2^-FINEST_CELL_SHIFT (0.25 m).
@@ -57,6 +59,31 @@ pub fn friction_factor(chezy: u32) -> u64 {
     ((G_NUM << FRICTION_SHIFT) / (G_DEN * c2)) as u64
 }
 
+/// The settle drag's two settings (KERNEL.md section 7, "The settle
+/// drag"), authored in integer physical units: while a link is slower than
+/// `speed_um_s` (micrometres a second) its velocity is also divided by
+/// `1 + rate dt`, `rate` in parts per 2^24 a second (SUBSTANCES.md 2.5).
+/// Zero in either is off, the default. The crate ships no values.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Settle {
+    pub speed_um_s: u32,
+    pub rate: Rate,
+}
+
+impl Settle {
+    /// The drag off.
+    pub const OFF: Self = Self {
+        speed_um_s: 0,
+        rate: Rate(0),
+    };
+}
+
+impl Default for Settle {
+    fn default() -> Self {
+        Self::OFF
+    }
+}
+
 /// One level's step constants, derived from the level and its substeps in
 /// integer arithmetic only.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -70,6 +97,13 @@ pub struct LevelConsts {
     /// `ceil(2^62 / g62)`: a head difference of this many delta changes the
     /// velocity by at least one Courant, which the clamp saturates.
     pub g_sat: u64,
+    /// The settle drag as authored ([`Settle`]), and per level: the speed
+    /// as a transport velocity (Q30, at most 2^38.2) and `Lambda = rate dt`
+    /// (Q32, at most 2^51.1); both 0 when the drag is off
+    /// ([`Self::with_settle`]).
+    pub settle: Settle,
+    pub settle_ct: u64,
+    pub settle_lambda: u64,
 }
 
 impl LevelConsts {
@@ -88,6 +122,30 @@ impl LevelConsts {
             substeps,
             g62: g62 as i64,
             g_sat: (1u128 << 62).div_ceil(g62) as u64,
+            settle: Settle::default(),
+            settle_ct: 0,
+            settle_lambda: 0,
+        }
+    }
+
+    /// These constants with the settle drag `s`, converted to this level
+    /// (KERNEL.md section 7): the speed as a transport velocity,
+    /// `settle_ct = ceil(speed 2^30 / (15 n 10^6))` in Q30 (`u dt / dx =
+    /// u / (15 n)` Courant at every level), so `|c_t| < settle_ct` exactly
+    /// when `|c_t|` is under the speed; and `settle_lambda = floor(rate
+    /// 2^(L + 8) / (60 n))`, `Lambda = rate dt` in Q32 with `dt = 2^L / (60
+    /// n)` s and the rate in parts per 2^24 a second. Both 0 when either
+    /// setting is 0.
+    pub fn with_settle(self, s: Settle) -> Self {
+        let on = s.speed_um_s != 0 && s.rate.0 != 0;
+        let n = u128::from(self.substeps);
+        let ct = (u128::from(s.speed_um_s) << CT_SHIFT).div_ceil(15 * n * 1_000_000);
+        let lambda = (u128::from(s.rate.0) << (self.level + 8)) / (u128::from(TICKS_PER_SECOND) * n);
+        Self {
+            settle: s,
+            settle_ct: if on { ct as u64 } else { 0 },
+            settle_lambda: if on { lambda as u64 } else { 0 },
+            ..self
         }
     }
 
@@ -261,6 +319,45 @@ mod tests {
                     u128::from(m) >> -sh
                 };
                 assert!(back <= r && (r - back) << 31 <= r, "C {c} level {level}");
+            }
+        }
+    }
+
+    /// The settle drag per level: the speed's transport velocity is the
+    /// smallest `c_t` at or above `speed / (15 n)` Courant, `Lambda` is
+    /// `rate dt` in Q32 from below by under one count, both 0 when either
+    /// setting is 0, and the widest values (`u32::MAX` each, level 17, one
+    /// substep) fit the widths the kernel assumes (2^38.2 and 2^51.1).
+    #[test]
+    fn settle_constants_match_their_definition() {
+        for (level, n) in [(0, 1u32), (8, 3), (MAX_LEVEL, 1), (MAX_LEVEL, MAX_SUBSTEPS)] {
+            for (speed, rate) in [(1u32, 1u32), (30_000, 1 << 22), (u32::MAX, u32::MAX)] {
+                let k = LevelConsts::new(level, n).with_settle(Settle {
+                    speed_um_s: speed,
+                    rate: Rate(rate),
+                });
+                let d = 15 * u128::from(n) * 1_000_000;
+                let ct = u128::from(k.settle_ct);
+                assert!(ct * d >= u128::from(speed) << 30 && (ct - 1) * d < u128::from(speed) << 30);
+                let l = u128::from(k.settle_lambda);
+                let num = u128::from(rate) << (level + 8);
+                let den = 60 * u128::from(n);
+                assert!(l * den <= num && (l + 1) * den > num);
+                assert!(ct < 1 << 39 && l < 1 << 52);
+            }
+            let k = LevelConsts::new(level, n);
+            for s in [
+                Settle {
+                    speed_um_s: 5,
+                    rate: Rate(0),
+                },
+                Settle {
+                    speed_um_s: 0,
+                    rate: Rate(5),
+                },
+            ] {
+                let w = k.with_settle(s);
+                assert_eq!((w.settle_ct, w.settle_lambda), (0, 0));
             }
         }
     }

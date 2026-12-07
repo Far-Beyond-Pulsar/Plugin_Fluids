@@ -327,6 +327,32 @@ band (`2K`) of faces between full segments. So the rule needs no change:
 the first kernel's chamber failure (no rest in 20,000 steps) was a window
 too short for that ring, not a state that never rests.
 
+**Rest with the settle drag.** With the drag on (section 7), the bound
+has two parts:
+- Friction alone takes every amplitude under the settle speed `u_s` by
+  the bound above with `c_th` replaced by `u_s`, `N1`.
+- From there every link is under `u_s` and every mode decays by `(1 +
+  Lambda)^(-1/2)` a step while underdamped. An amplitude `A` falls under
+  `c_th` within `N2 = 2 ln(A / c_th) / ln(1 + Lambda)` steps.
+
+So rest comes by `N1 + N2`. After the last step with a link at or above
+`u_s`, rest comes within `N2 + pi / omega`: the amplitude is at most `u_s`
+once the velocity has peaked, within half the slowest period.
+
+`tests/settle.rs` measures:
+- Gate 6's basins at 30 mm/s and a quarter a second (`Lambda = 2.1e-3`,
+  the slowest mode's `omega = 8.3e-3` a step) rest at step 26,102, against
+  213,744 without the drag:
+  - bound `N1 + N2` = 4,792,983 + 5,072;
+  - the last fast link is at step 24,868, rest 1,234 steps later
+    (bound 5,453).
+- A frictionless 32 m basin with a 1 cm seiche (22 mm/s, under `u_s`
+  from the start) rests at step 1,902 (`N2` = 2,288). Without the drag it
+  still moves after 22,880 steps.
+
+`N1` stays loose for the reasons given above. `N2` is close because the
+decay under `u_s` is exact for linear modes.
+
 **Stiction at turning points.** The rule is local, so it cannot tell a
 region that is flat to one unit at the turning point of a resolved wave
 from a region at rest. At each turning point of a seiche, the faces near
@@ -546,6 +572,148 @@ contents.
 **Rest.** Section 3 derives the step by which every state rests under this
 form; gate 6 asserts it.
 
+**The settle drag.** The law with the settle drag is
+
+```
+c' = c* / (1 + kappa |c_old| + lambda)
+lambda = Lambda   while |c_old| < u_s
+lambda = 0        otherwise
+```
+
+*Settings.* The settle speed `u_s` and the rate `R` (`Lambda = R dt`)
+belong to the tile set (`units::Settle { speed_um_s, rate }`,
+`TileSet::set_settle`):
+- the speed is in micrometres a second;
+- the rate is in parts per 2^24 a second, as every rate is
+  (`SUBSTANCES.md` 2.5);
+- the crate ships no values: zero in either setting is off, the
+  default;
+- off, the law is the one above with `lambda = 0`, bit for bit.
+
+They are not a substance's. The drag is how the set ends motion a
+presenter cannot show, and it is the same for every liquid. Like any
+change of the level's constants, setting it queues every tile that holds
+anything at the next step (section 10).
+
+*Per level* (`LevelConsts::with_settle`, beside the other constants, in
+integers):
+- The speed becomes a transport velocity. `u_s dt / dx = u_s / (15 n)`
+  Courant at every level, so `settle_ct = ceil(speed 2^30 / (15 n 10^6))`
+  in Q30, and `|c_t| < u_s` exactly when `|c_t| < settle_ct`.
+- `Lambda = R dt = rate 2^L / (2^24 60 n)`, so `settle_lambda =
+  floor(rate 2^(L + 8) / (60 n))` in Q32.
+
+At one substep and a rate of one a second, `Lambda` is 1/60 at level 0,
+4.3 at level 8 and 2,185 at level 17. It passes one at coarse levels,
+where one step is minutes long. The form is a division, stable for any
+`Lambda`: it only shrinks `|c|`.
+
+*Integer form.* `x = tau + Lambda` (Q32, saturating at 2^62) goes through
+the factor and the decrement of friction: `c' = c* - sign(c*) ceil(|c*|
+W(x) / 2^32)`. Nothing else changes. The test reads the old transport
+velocity that friction reads, so the drag is a pure function of the
+state before the step.
+
+It costs, a link:
+- one compare and one select when off;
+- one add and one minimum when on.
+
+A frictionless liquid (`kappa = 0`) takes `x = Lambda`.
+
+At coarse levels `x` passes 2^32 (`Lambda` over one). There the
+reciprocal form's error is no longer the one in section "Error".
+`D = 2^32 + x`, normalised by its shift `e`, is exactly `2^(32 - e) +
+(x >> e)`. So the form is never above the exact quotient, and under it
+by less than `2^64 2^e / (D (D - 2^e)) + 4 (x >> e) / 2^30 + 1` counts,
+at most 15. Relative to the result `c* / (1 + x)` that is `15 (1 + x) /
+2^32`: under 8e-6 at `Lambda` = 2,185.
+
+*At `c_old = 0`.* The drag acts there and friction does not (`tau` reads
+`|c_old|`). A link the static rule stopped, or one starting from rest, is
+the slowest link there is. If the drag skipped it, every restart from
+rest would take its first step undamped. With the drag, a link the static
+rule zeroes every few steps under a small residual force is damped on
+every restart.
+
+*Properties.*
+- The drag only shrinks `|c|` and never reverses a flow. It is odd in
+  the velocity, so a mirrored link gives the negated result
+  (`friction_is_mirror_symmetric` runs with it on).
+- Above `u_s` it is exactly absent: the same bits as with the drag off.
+- The decrement carries the factor's error (section "Error") at `x`.
+- Below `u_s` and away from the static rule, a link with no forcing
+  decays as `(1 + Lambda)^-n`. A linear mode of the forward-backward
+  step has a matrix of determinant `1 / (1 + Lambda)`, so its amplitude
+  falls by `(1 + Lambda)^(-1/2)` a step, exactly, while it is
+  underdamped (`Lambda / 2` under its `omega` a step).
+
+*What it gives up.* These are stated here so that a plugin choosing the
+settings knows them.
+
+- **The steady speed under `u_s`.** With heads held, the drag's fixed
+  point solves `kappa c^2 + Lambda c = G'`. In physical units, a steady
+  flow under the settle speed runs at `g S / (R + g |u| / (C^2 h))`, not
+  at Chezy's `C sqrt(h S)`. At `R` = 1/s a 1 m deep channel on a slope of
+  `1e-3` runs at 10 mm/s instead of 1.25 m/s. Seeps and creeping films
+  are slowed, by design.
+- **The two-speed band.** Chezy's speed `c_h = sqrt(G' / kappa)` holds at
+  or above `u_s`, and the drag's `c_l` under it. When `c_l < u_s <= c_h`,
+  that is when the driving acceleration `g S` lies between `g u_s^2 /
+  (C^2 h)` and `R u_s + g u_s^2 / (C^2 h)`, both are fixed points. A
+  flow that starts from rest stays at `c_l`, and one that arrives fast
+  stays at `c_h`. A slope steeper than `(R u_s + g u_s^2 / (C^2 h)) / g`
+  starts flowing from rest, and a gentler one does not:
+  - 0.31 % at `R` = 1/s and `u_s` = 30 mm/s;
+  - 1.2 % at 4/s.
+
+  The band is level-independent in physical units (`G'` and `Lambda` both
+  scale with `dt`).
+
+  A link with held forcing does not alternate between the branches while
+  `tau_s = kappa u_s <= 1`:
+  - The low map `(c + G') / (1 + kappa c + Lambda)` is increasing
+    (`kappa G' <= tau_s^2 + tau_s Lambda < 1 + Lambda` inside the band).
+    It maps `[0, u_s)` into itself when `c_l < u_s`.
+  - The high map `(c + G') / (1 + kappa c)` is increasing when `kappa G'
+    < 1`, and maps `[u_s, inf)` into itself when `c_h >= u_s`. Otherwise
+    it stays above `1 / kappa >= u_s`.
+
+  When `tau_s > 1` (a shallow film at a coarse level: `kappa` grows as
+  `2^L / h`), the high map is decreasing. Its iterate can overshoot under
+  `u_s`, where the drag acts, and alternate. This is derived only, not
+  tested.
+- **What fast waves lose.** A wave of velocity amplitude `A > u_s` passes
+  through `|c| < u_s` twice a period, and the drag acts there. With
+  `Lambda << 1` it loses `8 R u_s^3 / (3 A^3 omega)` of its energy a
+  period (`omega` in rad/s). Chezy's own loss is `16 kappa A / (3
+  omega_step)`, so the ratio is `Lambda u_s^3 / (2 kappa A^4)`. For a
+  0.3 m/s wave in 1 m of water at level 0 that is under 1e-4.
+
+  With `Lambda >= 1`, the drag is overdamped across the band. A wave
+  crosses zero only if its acceleration there, `A omega`, exceeds `R
+  u_s` (plus the friction term). Otherwise it stops at its first zero
+  crossing: a gentle swell at a coarse level does not oscillate.
+
+  Waves under `u_s` decay as linear modes, by `(1 + Lambda)^(-1/2)` a
+  step.
+
+*Gates* (`tests/settle.rs`; gates 1, 5 and mirror symmetry run again with
+the drag on in `gate1_lake_at_rest.rs`, `gate5_order.rs`, `friction.rs` and
+`skip.rs`):
+
+| Gate | Expected (derived) | Measured (release) |
+|---|---|---|
+| Off is off | `Settle::default()` and every hash recorded before the drag unchanged | every hash in `state_hash.rs` and `state_hash_components.rs` unchanged; a channel with `Settle::default()` set the same bits as one never set |
+| Threshold | `|c_t| = settle_ct` the same bits as off, one count under it different | both, at levels 0, 8 and 17, Chezy 0 and 40 |
+| The law below `u_s` | every step within the factor's derived interval of `|c*| / (1 + tau + Lambda)`; rest within one step of the exact law's; frictionless at `Lambda` = 1/60 the same bits at levels 0, 8 and 17 | within the interval every step, worst 3.3e-9 of the quotient; rest at the exact law's step in every case (285, 283, 102, 3 and 1 steps); the same 285 velocities at every level |
+| `c_old = 0` | the drag acts, friction does not: `x = Lambda` | within the interval at every level, `Lambda` from 1/60 to 2,185 |
+| Above `u_s` | a channel at 0.88 m/s: every link further than `3 t + 4` from the ends the same bits, drag on and off | equal for 100 steps over 1,000 columns; 501 slow link-steps near the ends |
+| The band | 1 m deep, slope 1.46e-3, `R` = 4/s: from rest the low branch, `c_l` = 3.591 mm/s, never at or above `u_s`; from `c_h` = 1.531 m/s the same bits as off | 3.591 mm/s (off 2.1e-9, bound 1.7e-8), never above `u_s`; the high branch the same bits for 100,000 steps |
+| Rest | section 3: basins by `N1 + N2`, and by `N2 + pi / omega` after the last fast link; a frictionless slosh by `N2` | 26,102 (1,234 after the last fast link, bound 5,453); slosh 1,902 (`N2` = 2,288) |
+| Lake at rest, ledger, mirror, order | as without the drag | gate 1 bit-identical for 10,000 steps at levels 0 and 3; the ledger after every step of every test; mirror symmetry at levels 0, 8 and 17; gate 5's one-liquid and mixed scenes bit-identical over every tile size, order and thread count (56,708 and 38,262 slow moving link-steps) |
+| Skipping | the same bits | gate 1 of `skip.rs` with the drag: every scene, tile size and schedule |
+| A lasting source | section 10 | section 10 |
+
 **Cost.** The semi-implicit form with the reciprocal of `2^32 + tau` took
 the waves scene (every link moving) from 123.5 to 152.6 ns a column-step
 against the explicit law; the reciprocal was 140 of friction's 230 cycles
@@ -724,7 +892,12 @@ while `tau < 2^25` in Q32 (three products of `tau` by a value at most
 (`u32 x u31`); the decrement from the two
 halves of `|c*|` against `W` (`u32 x u33` at most, under 2^64). The
 decrement is rounded up and clamped to `[1, |c*|]`, so friction never
-reverses a flow.
+reverses a flow. The settle drag adds `Lambda` (Q32, under 2^51.1: a
+`u32` rate at level 17 and one substep) to `tau` (at most 2^62) in a
+`u64`, saturating at 2^62, which `factor` takes (it accepts up to `2^63 -
+2^33`). Its speed `settle_ct` (Q30, under 2^38.2) is compared with the
+transport velocity's magnitude, both `u64`. Both are formed once a level
+in `u128` (`LevelConsts::with_settle`).
 
 **Static rule.** `2 h2 c_t^2 < band g62` is compared exactly: each side is
 two 64-bit words formed from four `u32 x u32` products (`fixed::mul_wide`),
@@ -822,8 +995,9 @@ nothing awake visits no tile and no per-tile array.
 `TileSet::edit_tile`, which queues the tile's window
 (`tests/skip.rs::every_edit_wakes_its_tile` applies each entry point to a
 sleeping set and compares the bits with a set that steps every tile). A
-change of the level's constants or of the table (public fields) is seen
-at the next step and queues every tile that holds anything.
+change of the level's constants (`TileSet::set_settle` included) or of the
+table (public fields) is seen at the next step and queues every tile that
+holds anything.
 `set_skipping(false)` steps every tile, as before; gate 1 needs it (the
 reference it compares against) and the throughput example uses it.
 
@@ -869,31 +1043,43 @@ one again:
 - The cause of all four: a quiesced state is not a fixed point of the step,
   so it can be held only by forcing.
 
-The decision (not built; the kernel's, a later step): the slow tail is a
-property of the friction law, not of scheduling, and it ends with a settle
-drag. The momentum update becomes `c' = c* / (1 + kappa |c_old| +
-lambda)`, with `lambda` nonzero only while the link's speed is under a
-settle speed (the speed a presenter cannot show); the speed and the rate
-are settings of the set, off by default in this crate and chosen by the
-plugin's service. It is not linear friction at every speed: a linear term
-strong enough to settle a lake in seconds would exceed Chezy's rate at
-river speeds and slow rivers. Flows above the settle speed are untouched;
-seeps under it are slowed, and the docs will say so. Small motion then
-decays exponentially, per link, down to the kernel's own rest rule, so a
-rested state is an exact fixed point and exact skipping puts it to sleep
-with no threshold, island or held set, while a far field under the rest
-band stays asleep beside a moving region. The drag is local to a link and
-a pure function of the state before the step, so skipping stays exact.
+The slow tail is a property of the friction law, not of scheduling, and
+it ends with the settle drag, built in the kernel (section 7).
+- It is not linear friction at every speed. A linear term strong enough
+  to settle a lake in seconds would exceed Chezy's rate at river speeds
+  and slow rivers.
+- Flows above the settle speed are untouched, bit for bit, and slower
+  ones are slowed (section 7, "What it gives up").
+- Small motion decays exponentially down to the kernel's own rest rule.
+  So a rested state is an exact fixed point, and exact skipping puts it
+  to sleep with no threshold, island or held set. A far field under the
+  rest band stays asleep beside a moving region.
+- The drag is local to a link and a pure function of the state before
+  the step and the level's constants, so skipping stays exact.
+
+Measured with the drag at 30 mm/s and a quarter a second:
+- The basins sleep at step 26,102 instead of 213,744.
+- A lasting source (`settle.rs`, gate 10) wakes a bounded region. On a 1
+  m flat lake the source adds or removes 32 units every 16 steps, with
+  `R` = 4/s.
+  - Derived: the waves fall under `c_th` within `N2` = 146 steps, so
+    within `D = sqrt(g H) dt / dx N2` = 30.5 columns.
+  - Over 10,000 steps the tiles stepped lie within tiles 2 to 13 of the
+    128-column world (the region within `D + 3`, and one tile around).
+  - They are the same tiles, translated, as in a world of 16 times as
+    many tiles: at most 16 tiles. Every link stays under `u_s`.
+  - Without the drag, up to 82 tiles step, reaching 5 tiles from the
+    source. The quantisation, not the friction, stops that run's waves.
 
 **Gates** (`tests/skip.rs`):
 
 | Gate | Expected (derived) | Measured (release) |
 |---|---|---|
-| 1. Same bits, skipping on and off | equal state hashes every step (section 10's induction); the basins asleep at exact rest | equal for gate 5's one-liquid and mixed scenes, the dam break, the slosh and the basins (to exact rest and on: 196,000 steps, 214,700 since the series factor), tiles of 4, 7 and 32, four schedules each; tile steps 35-70 % of all in the dam break, 85.1 / 89.3 / 99.6 % in the basins (to 214,700 steps; 91.6 / 97.1 / 99.5 % to 196,000 before the series factor) |
+| 1. Same bits, skipping on and off | equal state hashes every step (section 10's induction); the basins asleep at exact rest | equal for gate 5's one-liquid and mixed scenes, the dam break, the slosh and the basins (to exact rest and on: 196,000 steps, 214,700 since the series factor; with the settle drag on, 27,100), tiles of 4, 7 and 32, four schedules each, with the drag off and on; tile steps 35-70 % of all in the dam break, 85.1 / 89.3 / 99.6 % in the basins (to 214,700 steps; 91.6 / 97.1 / 99.5 % to 196,000 before the series factor) |
 | 2. Rest costs nothing | one step of every tile that holds anything, then 0 | every scene (Heat tiles included): one step each, then 0 tile steps for 10,000 steps |
 | 3. Cost follows what is awake | a translated scene steps the translated tiles | the same translated tiles for all 67 steps |
-| 4. Wake bound, sleep again | tiles of step `k` within one tile of `3 (k - 1)` columns; asleep by section 3's bound | bound held every step; asleep after 4,511 steps (bound 171,859,241); at most 39 of 48 tiles |
-| 5. Ledger through sleep and wake | total equals the ledger every step | held through rounds of 284, 648, 2, 93,407, 998 and 2 steps |
+| 4. Wake bound, sleep again | tiles of step `k` within one tile of `3 (k - 1)` columns; asleep by section 3's bound | bound held every step; asleep after 4,462 steps (bound 174,816,711; 4,511 and 171,859,241 before the series factor); at most 39 of 48 tiles |
+| 5. Ledger through sleep and wake | total equals the ledger every step | held through rounds of 284, 6,774, 2, 1,363, 9,794 and 2 steps (284, 648, 2, 93,407, 998 and 2 before the series factor) |
 | Every writer wakes | bits equal to stepping every tile after each entry point | equal |
 
 ## 11. What this kernel does not do (later steps)

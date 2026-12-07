@@ -48,4 +48,4 @@ pub use lanes::{Lane, Lanes};
 pub use process::{Effect, react};
 pub use substance::{Compiled, Phase, Rate, SubstanceId, Table, TableError};
 pub use tiles::{Fluid, GridSpec, Ledger, LinkId, LinkView, Schedule, SegmentSpec, TileSet, TileSummary};
-pub use units::LevelConsts;
+pub use units::{LevelConsts, Settle};

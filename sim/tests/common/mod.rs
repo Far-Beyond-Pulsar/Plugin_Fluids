@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use fluids_sim::substance::{Decay, Phase, Rate, ReactionRow, SubstanceId, SubstanceRow, Table, TransitionRow, When};
 use fluids_sim::units::{C_MAX, HEIGHT_SHIFT, OPEN};
-use fluids_sim::{Cell, Fluid, GridSpec, LevelConsts, Part, SegmentSpec, TileSet};
+use fluids_sim::{Cell, Fluid, GridSpec, LevelConsts, Part, SegmentSpec, Settle, TileSet};
 
 pub const G: f64 = 9.80665;
 pub const DELTA: f64 = 1.0 / (1u64 << HEIGHT_SHIFT) as f64;
@@ -34,6 +34,15 @@ pub fn water(chezy: u32) -> Fluid {
         table: Arc::new(table.compile().unwrap()),
         fill: 0,
         temperature_mk: 293_150,
+    }
+}
+
+/// The settle drag the gates run with (KERNEL.md section 7): 30 mm/s, at
+/// `rate` parts per 2^24 a second.
+pub fn settle(rate: u32) -> Settle {
+    Settle {
+        speed_um_s: 30_000,
+        rate: Rate(rate),
     }
 }
 
@@ -513,22 +522,32 @@ pub fn basins(t: usize) -> (TileSet, (usize, usize, usize)) {
     (c, (na, nw, nb))
 }
 
-/// The step by which every link is at rest (gate 6's header, KERNEL.md
-/// section 3):
+/// The step by which every link is at rest under friction alone (gate 6's
+/// header, KERNEL.md section 3):
 /// `N = 3 pi (1 + kappa / 2) / (4 kappa c_th (1 - eps))`,
 /// `kappa = Kf / h_max`, `c_th = sqrt(2 G / h_max)`, `h_max` the deepest
 /// opening in delta, `Kf` the water row's, and `eps` the most the kernel's
 /// decrement falls short of the exact one at `|c_old| = c_th`
 /// ([`friction_shortfall`]).
 pub fn rest_bound(k: &LevelConsts, h_max: i64) -> u64 {
+    amplitude_bound(k, h_max, rest_speed(k, h_max))
+}
+
+/// `c_th = sqrt(2 G / h_max)` (Courant): under it a face between two open
+/// segments meets the static rule (KERNEL.md section 5).
+pub fn rest_speed(k: &LevelConsts, h_max: i64) -> f64 {
+    (2.0 * (k.g62 as f64 / 2f64.powi(62)) / h_max as f64).sqrt()
+}
+
+/// The step by which friction alone (Chezy 40) has taken every velocity
+/// amplitude under `a` (Courant), whatever the start (gate 6's header):
+/// `3 pi (1 + kappa / 2) / (4 kappa a (1 - eps))`, `eps` at `a`.
+pub fn amplitude_bound(k: &LevelConsts, h_max: i64, a: f64) -> u64 {
     let r = water(40).table.get(0).friction;
     let kf = r as f64 * 2f64.powi(k.level as i32 - 28);
-    let g = k.g62 as f64 / 2f64.powi(62);
-    let h = h_max as f64;
-    let kappa = kf / h;
-    let c_th = (2.0 * g / h).sqrt();
-    let eps = friction_shortfall(kappa, c_th);
-    (3.0 * std::f64::consts::PI * (1.0 + kappa / 2.0) / (4.0 * kappa * c_th * (1.0 - eps))).ceil() as u64
+    let kappa = kf / h_max as f64;
+    let eps = friction_shortfall(kappa, a);
+    (3.0 * std::f64::consts::PI * (1.0 + kappa / 2.0) / (4.0 * kappa * a * (1.0 - eps))).ceil() as u64
 }
 
 /// The relative amount by which the kernel's friction decrement can fall

@@ -29,7 +29,7 @@ mod common;
 use common::*;
 use fluids_sim::kernel::{LinkIn, SERIES_LIMIT, Side, decrement, factor, factor_recip, factor_series, momentum_keep};
 use fluids_sim::units::{C_ONE, friction_factor};
-use fluids_sim::{GridSpec, LevelConsts, SegmentSpec, TileSet};
+use fluids_sim::{GridSpec, LevelConsts, SegmentSpec, Settle, TileSet};
 
 const CHEZY: u32 = 40;
 
@@ -306,11 +306,14 @@ fn the_two_forms_of_the_factor_agree() {
 
 /// The law is odd in the velocity: the mirrored link (sides swapped, every
 /// velocity and flux negated) gives the negated velocity, bit for bit, with
-/// friction at the series and the reciprocal forms.
+/// friction at the series and the reciprocal forms, and with the settle
+/// drag (KERNEL.md section 7) off and on (it reads `|c_old|`). With the
+/// drag on, each link from rest stays on its low branch, at about `g S / R`
+/// (10, 10 and 1 mm/s), under the settle speed of 30 mm/s.
 #[test]
 fn friction_is_mirror_symmetric() {
-    for (level, n, h, s) in CASES {
-        let k = LevelConsts::new(level, n);
+    for ((level, n, h, s), drag) in CASES.into_iter().flat_map(|c| [(c, Settle::OFF), (c, settle(1 << 24))]) {
+        let k = LevelConsts::new(level, n).with_settle(drag);
         let hd = i64::from(delta(h));
         let dp = (s * dx(level) / DELTA).round() as i64;
         let r = friction_factor(CHEZY);
@@ -335,7 +338,7 @@ fn friction_is_mirror_symmetric() {
                 ..l
             };
             let (x, y) = (momentum_keep(&l, &k), momentum_keep(&m, &k));
-            assert_eq!((x.0, x.1), (-y.0, y.1), "L{level} step {step}");
+            assert_eq!((x.0, x.1), (-y.0, y.1), "L{level} {drag:?} step {step}");
             c = x.0;
         }
     }
