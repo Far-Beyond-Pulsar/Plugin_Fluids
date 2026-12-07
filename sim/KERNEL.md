@@ -317,6 +317,48 @@ band (`2K`) of faces between full segments. So the rule needs no change:
 the first kernel's chamber failure (no rest in 20,000 steps) was a window
 too short for that ring, not a state that never rests.
 
+**A film the remainders owe (measured; open, the momentum round's).** The
+bound above assumes gravity stops forcing a face whose amplitude friction
+has brought down. A film breaks that. `tests/thin_film_drain.rs` (ignored
+in the suite) rebuilds the scene and reproduces ten consecutive steps of
+every link bit for bit through `momentum_keep`, `share`, `phi` and `carry`.
+The scene: level 2, one substep, a lake poured over rough ground. After
+60,000 steps a column with floor 9,491 holds 2 units (1 water, 1 dye) above
+a lake whose head is 9,080. Three wet links leave it, each with opening
+floor 9,491, `h2 = 2` and `|dp| = 2`. Its links' lane remainders already owe
+it 130,723 Q16 of its 131,072. Gravity and the share both read the effective
+head `e = 2 x 2^16 + transit`, which is 349 Q16, not the depth.
+
+- The share is `x0 = h_up c_t + trunc(transit c_t / 2^16)`, which is
+  `ceil(e c_t / 2^16)` to one count. At `c_t = 12,878` that gives 69.
+  `phi = x0 / V` gives 34, and each lane moves 34 Q30 a link a step.
+- `e` falls one Q16 count for every 2^14 Q30 the six lane-links gain, so
+  `de/dn = -6 phi / 2^14`. The film's flow and its head decay together,
+  e-folding in about `2^31 / (6 c_t)` steps. Measured `e`: 349, 192, 121,
+  85, 65, 51, 43, 36 at 20,000-step intervals, then 31 from step 400,000
+  on.
+- A whole unit leaves only when one lane's remainder on one link reaches
+  2^30. The nearest (dye toward the -y side) is at -820,400,182, which is
+  253,341,642 short. Everything the film can still pay before `e` reaches
+  0 is `e 2^14` = 5,718,016 Q30 over all lanes and links. No lane can get
+  there, so no unit ever leaves.
+- At `e = 31`, `c_t = 3,801`: `x0 = 2` and `phi(2, V = 2) = 0`, because the
+  reciprocal is taken from below. Every lane then moves 0 and the
+  remainders freeze. Gravity's `G e` (5,803,095,431 Q62) balances friction
+  where the transport velocity crosses 3,801 and 3,800. So `c` stays near
+  `3,801 x 2^32` for ever: -0.36 counts a step on average, measured over
+  3.2 million steps.
+- The static rule reads the integer heads (`2 |dp| = 4 > band 2`), so it
+  never applies. The film's links move for ever, carry nothing, and keep
+  four tiles awake.
+
+So step 3b's "one unit per 7.7e7 steps" was wrong: it divided 2^30 by a
+rate that decays to zero. The film does not drain at all. The law's rate is
+the measured rate step by step. What is open is the rule, not the
+arithmetic: the static rule ignores the amount in transit, which the
+gravity and share terms do read. The film's 2 units are owed in fractions
+spread over 3 links x 2 lanes, each below one unit.
+
 **Stiction at turning points.** The rule is local, so it cannot tell a
 region that is flat to one unit at the turning point of a resolved wave
 from a region at rest. At each turning point of a seiche, the faces near

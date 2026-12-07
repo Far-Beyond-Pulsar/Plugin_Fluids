@@ -128,12 +128,12 @@ pub(super) fn settle(
             let units = ((v as u128) << (2 * level)) + u128::from(r(ls));
             let e = energy::join(c.eps[ls], v, c.rho[ls], c.erem[ls], level);
             let per = units << energy::EPS_SHIFT;
+            // One division a wet segment; the product checks it is exact.
             let eps = if units == 0 {
                 (e == 0).then_some(None)
-            } else if e.is_multiple_of(per) {
-                u64::try_from(e / per).ok().map(Some)
             } else {
-                None
+                let q = e / per;
+                (q * per == e).then(|| u64::try_from(q).ok()).flatten().map(Some)
             };
             match (eps, eps0) {
                 (Some(None), _) => {}

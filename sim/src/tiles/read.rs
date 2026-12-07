@@ -229,6 +229,13 @@ impl TileSet {
         self.seg(i, j, k).2.floor
     }
 
+    /// Whether segment `k` of column `(i, j)` is a reservoir: its amount is
+    /// prescribed and restored after every step.
+    pub fn is_reservoir(&self, i: usize, j: usize, k: usize) -> bool {
+        let (ti, r) = self.seg_ref(i, j, k);
+        self.tiles[ti].fixed.iter().any(|&(s, _)| s == r)
+    }
+
     /// Whether every link touching a listed segment is at rest: no
     /// velocity, no last flux, and no remainder of volume, of any lane or
     /// of energy. A hand-over that folds the segments back needs it, so no
@@ -394,6 +401,58 @@ impl TileSet {
             .filter(|&p| self.table.get(c.pal[p]).phase == Phase::Liquid)
             .map(|p| i64::from(c.lr[p * nl_t + ll]))
             .sum()
+    }
+
+    /// Each lane of segment `k` of column `(i, j)` with its amount in
+    /// level units: the palette's lanes on a mixed tile, else the tile's
+    /// one substance with the segment's amount. Empty when the segment's
+    /// tile holds nothing.
+    pub fn segment_lanes(&self, i: usize, j: usize, k: usize) -> Vec<(SubstanceId, i32)> {
+        let (ti, ls) = self.seg_loc(i, j, k);
+        let tile = &self.tiles[ti];
+        let v = self.seg(i, j, k).0;
+        match tile.state.class {
+            Class::Empty => vec![],
+            Class::Uniform { s, .. } | Class::Heat { s } => vec![(s, v)],
+            Class::Mixed => {
+                let (ns_t, _) = counts(tile, self.tile);
+                let c = &tile.state.comp;
+                (0..c.pal.len()).map(|p| (c.pal[p], c.a[p * ns_t + ls])).collect()
+            }
+        }
+    }
+
+    /// Each lane's volume remainder (Q30) on link `v`, in the order of
+    /// [`Self::segment_lanes`]: the palette's lanes on a mixed tile, else
+    /// the kernel's one remainder.
+    pub fn link_lanes(&self, v: &LinkView) -> Vec<(SubstanceId, i32)> {
+        let t2 = self.tile * self.tile;
+        let (ti, ll, own) = match v.id {
+            LinkId::Dense { tile, q, axis } => {
+                let st = &self.tiles[tile as usize].state;
+                let q = q as usize;
+                if axis == 0 {
+                    (tile as usize, q, st.rx[q])
+                } else {
+                    (tile as usize, t2 + q, st.ry[q])
+                }
+            }
+            LinkId::General { tile, index } => (
+                tile as usize,
+                2 * t2 + index as usize,
+                self.tiles[tile as usize].state.gr[index as usize],
+            ),
+        };
+        let tile = &self.tiles[ti];
+        match tile.state.class {
+            Class::Empty => vec![],
+            Class::Uniform { s, .. } | Class::Heat { s } => vec![(s, own)],
+            Class::Mixed => {
+                let (_, nl_t) = counts(tile, self.tile);
+                let c = &tile.state.comp;
+                (0..c.pal.len()).map(|p| (c.pal[p], c.lr[p * nl_t + ll])).collect()
+            }
+        }
     }
 
     pub fn n_links(&self) -> usize {
