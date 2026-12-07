@@ -25,11 +25,13 @@
 //! as no link. No phase checks a tag.
 
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
 use crate::kernel::{
     self, LinkIn, NC_BACK, NC_DOWN, NC_FWD, NC_UP, NF_A_HI, NF_A_LO, NF_B_HI, NF_B_LO, NF_BACK, NF_FWD, Side,
 };
 use crate::levels;
+use crate::substance::{Compiled, SubstanceId};
 use crate::units::{HEIGHT_LIMIT, LevelConsts, OPEN};
 
 /// Columns on a tile's side (KERNEL.md section 8, "Tile size").
@@ -153,9 +155,30 @@ struct GLink {
     kb: u16,
 }
 
+/// What fills a set at construction: one substance of the table at one
+/// temperature.
+#[derive(Clone, Debug)]
+pub struct Fluid {
+    pub table: Arc<Compiled>,
+    pub fill: SubstanceId,
+    pub temperature_mk: u32,
+}
+
+/// What a tile holds, and so how it is stored and stepped.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum Class {
+    /// Nothing.
+    #[default]
+    Empty,
+    /// One liquid at one energy per unit everywhere: nothing per segment
+    /// beyond the kernel's amounts.
+    Uniform { s: SubstanceId, eps: u64 },
+}
+
 /// A tile's mutable state (one of its two buffers).
 #[derive(Clone, Debug, Default)]
 struct TileState {
+    class: Class,
     /// Dense amounts (0 where the column is not dense).
     v: Vec<i32>,
     /// Dense links on each column's `+x` and `+y` faces: velocity (Q62),
@@ -244,6 +267,7 @@ pub struct Tile {
 #[derive(Clone, Debug)]
 pub struct TileSet {
     pub consts: LevelConsts,
+    pub table: Arc<Compiled>,
     pub nx: usize,
     pub ny: usize,
     /// Columns on a tile's side.
@@ -346,7 +370,7 @@ impl Window {
 
     /// Phase B and C inputs of a link with explicit neighbours.
     #[inline(always)]
-    fn link_in(&self, ab: (u32, u32), z: (i32, i32), own: usize, nb: &[u32; 8]) -> LinkIn {
+    fn link_in(&self, ab: (u32, u32), z: (i32, i32), own: usize, nb: &[u32; 8], kf: (u64, i32)) -> LinkIn {
         // nb: BACK, FWD, DOWN, UP, A_LO, A_HI, B_LO, B_HI.
         let f = |i: usize| self.f[nb[i] as usize];
         let c = |i: usize| self.c[nb[i] as usize];
@@ -372,6 +396,7 @@ impl Window {
             flux: self.f[own],
             nf,
             nc,
+            kf,
         }
     }
 }
@@ -394,7 +419,13 @@ fn run_mut<T>(s: &mut [T], start: usize, len: usize) -> &mut [T] {
 /// selects the axis; `along` and `cross` are the strides along and across
 /// it.
 #[inline(always)]
-fn dense_links<const Y: bool>(win: &mut Window, k: &LevelConsts, (x0, x1): (usize, usize), (y0, y1): (usize, usize)) {
+fn dense_links<const Y: bool>(
+    win: &mut Window,
+    k: &LevelConsts,
+    kf: (u64, i32),
+    (x0, x1): (usize, usize),
+    (y0, y1): (usize, usize),
+) {
     let w = win.w;
     let n = w * w;
     let (along, cross) = if Y { (w, 1) } else { (1, w) };
@@ -469,6 +500,7 @@ fn dense_links<const Y: bool>(win: &mut Window, k: &LevelConsts, (x0, x1): (usiz
                 flux: f_own[i],
                 nf,
                 nc: ncv,
+                kf,
             };
             let (cn, rn) = kernel::momentum(&inp, k);
             let (fnew, rn) = kernel::flux(zf, OPEN, &sa, &sb, cn, rn);
@@ -553,6 +585,7 @@ fn step_tile(
     ti: usize,
     t: usize,
     k: &LevelConsts,
+    table: &Compiled,
     win: &mut Window,
     out: &mut TileState,
     summary: &mut TileSummary,
@@ -563,6 +596,24 @@ fn step_tile(
     let n = w * w;
     let h = HALO;
     let (ns, nl) = (g.seg.len(), g.link_src.len());
+    // The window's contents: one liquid at one energy everywhere it holds
+    // anything runs the kernel as it is.
+    let mut class = Class::Empty;
+    for &nb in &tile.nb {
+        if nb == NONE {
+            continue;
+        }
+        match (class, tiles[nb as usize].state.class) {
+            (_, Class::Empty) => {}
+            (Class::Empty, c) => class = c,
+            (a, b) => assert_eq!(a, b, "component windows are not built yet"),
+        }
+    }
+    let kf = match class {
+        Class::Uniform { s, .. } => k.kf(table.get(s).friction),
+        Class::Empty => (0, 0),
+    };
+    out.class = class;
     win.size(ns, nl);
     gather(tiles, tile, t, win);
     for (i, (&(st, si), sh)) in g.seg_src.iter().zip(&g.seg).enumerate() {
@@ -613,13 +664,13 @@ fn step_tile(
 
     // B and C: momentum and raw flux of every link touching a column within
     // 1 of the tile.
-    dense_links::<false>(win, k, (h - 2, h + t + 1), (h - 1, h + t + 1));
-    dense_links::<true>(win, k, (h - 1, h + t + 1), (h - 2, h + t + 1));
+    dense_links::<false>(win, k, kf, (h - 2, h + t + 1), (h - 1, h + t + 1));
+    dense_links::<true>(win, k, kf, (h - 1, h + t + 1), (h - 2, h + t + 1));
     for (l, nb) in &g.patches {
         let l = *l as usize;
         let (q, b) = if l >= n { (l - n, l - n + w) } else { (l, l + 1) };
         let zf = win.fl[q].max(win.fl[b]);
-        let inp = win.link_in((q as u32, b as u32), (zf, OPEN), l, nb);
+        let inp = win.link_in((q as u32, b as u32), (zf, OPEN), l, nb, kf);
         let (c, r) = kernel::momentum(&inp, k);
         let (f, r) = kernel::flux(zf, OPEN, &inp.a, &inp.b, c, r);
         (win.nc[l], win.ff[l], win.fr[l]) = (c, f, r);
@@ -627,7 +678,7 @@ fn step_tile(
     for (i, nb, _) in &g.raw {
         let i = *i as usize;
         let (z, ab, l) = (g.link_z[i], g.link_ab[i], 2 * n + i);
-        let inp = win.link_in(ab, z, l, nb);
+        let inp = win.link_in(ab, z, l, nb, kf);
         let (c, r) = kernel::momentum(&inp, k);
         let (f, r) = kernel::flux(z.0, z.1, &inp.a, &inp.b, c, r);
         (win.nc[l], win.ff[l], win.fr[l]) = (c, f, r);
@@ -788,9 +839,9 @@ struct LinkB {
 }
 
 impl TileSet {
-    /// The columns of `spec` in tiles of [`TILE`].
-    pub fn new(spec: &GridSpec, consts: LevelConsts) -> Self {
-        Self::with_tile(spec, consts, TILE)
+    /// The columns of `spec` in tiles of [`TILE`], filled with `fluid`.
+    pub fn new(spec: &GridSpec, consts: LevelConsts, fluid: &Fluid) -> Self {
+        Self::with_tile(spec, consts, fluid, TILE)
     }
 
     /// The columns of `spec` in tiles of `t` columns a side. The state after
@@ -799,7 +850,7 @@ impl TileSet {
     /// Refuses heights outside `+-HEIGHT_LIMIT` (a dense floor of exactly
     /// `HEIGHT_LIMIT` is the wall marker and is refused too), amounts past
     /// `i32`, and an initial head past `HEIGHT_LIMIT` (UNITS.md, "Heights").
-    pub fn with_tile(spec: &GridSpec, consts: LevelConsts, t: usize) -> Self {
+    pub fn with_tile(spec: &GridSpec, consts: LevelConsts, fluid: &Fluid, t: usize) -> Self {
         assert!(t >= HALO, "a tile must be at least the halo ({HALO}) wide");
         assert_eq!(spec.columns.len(), spec.nx * spec.ny);
         let (nx, ny) = (spec.nx, spec.ny);
@@ -884,6 +935,10 @@ impl TileSet {
 
         // Tiles.
         let with_rem = consts.level > 0;
+        let fill = Class::Uniform {
+            s: fluid.fill,
+            eps: crate::energy::eps_at(fluid.table.get(fluid.fill), fluid.temperature_mk),
+        };
         let mut tiles: Vec<Tile> = (0..ntx * nty)
             .map(|ti| {
                 let (tx, ty) = ((ti % ntx) as i64, (ti / ntx) as i64);
@@ -897,6 +952,7 @@ impl TileSet {
                     }
                 }
                 let st = TileState {
+                    class: fill,
                     v: vec![0; t * t],
                     cx: vec![0; t * t],
                     rx: vec![0; t * t],
@@ -1012,6 +1068,7 @@ impl TileSet {
 
         let mut set = Self {
             consts,
+            table: fluid.table.clone(),
             nx,
             ny,
             tile: t,
@@ -1074,11 +1131,11 @@ impl TileSet {
             self.scratch.push(Window::new(self.tile));
         }
         let mut results = vec![TileResult::default(); n];
-        let (all, k, t) = (&self.tiles, &self.consts, self.tile);
+        let (all, k, t, table) = (&self.tiles, &self.consts, self.tile, &*self.table);
         if threads == 1 {
             let win = &mut self.scratch[0];
             for ((ti, st, sum), res) in outs.iter_mut().zip(results.iter_mut()) {
-                *res = step_tile(all, *ti as usize, t, k, win, st, sum);
+                *res = step_tile(all, *ti as usize, t, k, table, win, st, sum);
             }
         } else {
             let chunk = n.div_ceil(threads);
@@ -1090,7 +1147,7 @@ impl TileSet {
                 {
                     s.spawn(move || {
                         for ((ti, st, sum), res) in o.iter_mut().zip(r.iter_mut()) {
-                            *res = step_tile(all, *ti as usize, t, k, win, st, sum);
+                            *res = step_tile(all, *ti as usize, t, k, table, win, st, sum);
                         }
                     });
                 }

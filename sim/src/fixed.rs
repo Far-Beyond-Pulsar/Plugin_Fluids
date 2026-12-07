@@ -2,7 +2,7 @@
 //! under negation, so a mirrored grid steps to the mirrored state, and none
 //! branches on the sign (a moving flow's signs are not predictable). Every
 //! product on the kernel's path is at most 64 bits wide (KERNEL.md section
-//! 9); the 128-bit arithmetic here is for constants built once a level.
+//! 9).
 
 /// `x / 2^s` rounded to nearest, halves away from zero. `1 <= s < 64`.
 ///
@@ -35,12 +35,6 @@ pub fn mul_wide(a: u64, b: u64) -> (u64, u64) {
 #[inline(always)]
 pub fn mul_less(a: u64, b: u64, c: u64, d: u64) -> bool {
     mul_wide(a, b) < mul_wide(c, d)
-}
-
-/// Number of significant bits of `x` (0 for 0).
-#[inline]
-pub fn bits_u128(x: u128) -> u32 {
-    128 - x.leading_zeros()
 }
 
 /// Seeds for [`recip_below`]: entry `i` is `floor(2^39 / (257 + i))`, at
@@ -108,33 +102,6 @@ impl Recip {
     }
 }
 
-/// `floor(n * 2^e / d)` as a mantissa `m` in `[2^61, 2^62)` and a shift
-/// `s` with `n 2^e / d ~= m / 2^s` (`m` exact to the floor). `n, d > 0`,
-/// `n < 2^64`, `d < 2^64`. `e` may be negative. Built once a level.
-pub fn mantissa(n: u128, e: i32, d: u128) -> (i64, i32) {
-    // Bring n 2^t / d near 2^61 by bit lengths, then fix up.
-    let mut t = (61 + bits_u128(d) as i32 - bits_u128(n) as i32 - 1).max(0);
-    loop {
-        let q = shifted_div(n, t, d);
-        if q >= 1u128 << 62 {
-            t -= 1;
-        } else if q < 1u128 << 61 {
-            t += 1;
-        } else {
-            return (q as i64, t - e);
-        }
-    }
-}
-
-/// `floor(n * 2^t / d)` for `t` possibly negative; `n 2^t` must fit 127 bits.
-fn shifted_div(n: u128, t: i32, d: u128) -> u128 {
-    if t >= 0 {
-        (n << t as u32) / d
-    } else {
-        n / (d << (-t) as u32)
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -195,16 +162,5 @@ mod tests {
             assert_eq!(mul_less(a, b, c, d), p < u128::from(c) * u128::from(d));
         }
         assert_eq!(mul_wide(u64::MAX, u64::MAX), (u64::MAX - 1, 1));
-    }
-
-    #[test]
-    fn mantissa_is_normalised_and_exact() {
-        let (m, s) = mantissa(3, 0, 1);
-        assert!((1i64 << 61..1i64 << 62).contains(&m));
-        assert_eq!(m, 3i64 << (s as u32));
-        let (m, s) = mantissa(980_665, -18, 360_000_000);
-        let back = (m as u128) * 360_000_000;
-        let want = 980_665u128 << (s as u32 - 18);
-        assert!(back <= want && want - back < 360_000_000);
     }
 }

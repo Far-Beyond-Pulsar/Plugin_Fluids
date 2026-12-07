@@ -2,11 +2,40 @@
 //! compare the integer state with analytic solutions.
 #![allow(dead_code)]
 
+use std::sync::Arc;
+
+use fluids_sim::substance::{Phase, SubstanceRow, Table};
 use fluids_sim::units::HEIGHT_SHIFT;
-use fluids_sim::{GridSpec, LevelConsts, SegmentSpec, TileSet};
+use fluids_sim::{Fluid, GridSpec, LevelConsts, SegmentSpec, TileSet};
 
 pub const G: f64 = 9.80665;
 pub const DELTA: f64 = 1.0 / (1u64 << HEIGHT_SHIFT) as f64;
+
+/// Water as a one-row table: 1000 kg/m^3, 4181.3 J/(kg K), Chezy `chezy`
+/// (0: frictionless), filling a set at 20 C.
+pub fn water(chezy: u32) -> Fluid {
+    let table = Table {
+        substances: vec![SubstanceRow {
+            name: "water".into(),
+            phase: Phase::Liquid,
+            density_g_m3: 1_000_000,
+            aerosol_unit_quanta: 0,
+            chezy,
+            diffusion_mm2_s: 0,
+            heat_capacity_mj_kg_k: 4_181_300,
+            energy_j_kg: 0,
+            decay: None,
+            optics: vec![],
+            tags: vec![],
+        }],
+        ..Default::default()
+    };
+    Fluid {
+        table: Arc::new(table.compile().unwrap()),
+        fill: 0,
+        temperature_mk: 293_150,
+    }
+}
 
 /// Metres to delta, nearest.
 pub fn delta(m: f64) -> i32 {
@@ -49,9 +78,15 @@ pub fn step(c: &mut TileSet) {
     );
 }
 
-/// A 1D channel of `n` open columns (ny = 1), closed at both ends, with a
+/// A 1D channel of `n` open columns (ny = 1) of `fluid`, closed at both ends, with a
 /// bed `bed(x)` and initial depth `depth(x)` in metres at cell centres.
-pub fn channel(k: LevelConsts, n: usize, bed: impl Fn(f64) -> f64, depth: impl Fn(f64) -> f64) -> TileSet {
+pub fn channel(
+    k: LevelConsts,
+    fluid: &Fluid,
+    n: usize,
+    bed: impl Fn(f64) -> f64,
+    depth: impl Fn(f64) -> f64,
+) -> TileSet {
     let h = dx(k.level);
     let columns = (0..n)
         .map(|i| {
@@ -59,7 +94,7 @@ pub fn channel(k: LevelConsts, n: usize, bed: impl Fn(f64) -> f64, depth: impl F
             vec![SegmentSpec::open(delta(bed(x)), amount_for_depth(depth(x).max(0.0)))]
         })
         .collect();
-    TileSet::new(&GridSpec { nx: n, ny: 1, columns }, k)
+    TileSet::new(&GridSpec { nx: n, ny: 1, columns }, k, fluid)
 }
 
 /// Deterministic integer hash noise in [0, 1).

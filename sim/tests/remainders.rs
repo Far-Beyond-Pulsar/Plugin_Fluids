@@ -15,7 +15,7 @@ use fluids_sim::{GridSpec, LevelConsts, SegmentSpec, TileSet};
 #[test]
 fn hand_overs_and_steps_keep_the_ledger_exact() {
     let level = 3;
-    let k = LevelConsts::new(level, 4, Some(40));
+    let k = LevelConsts::new(level, 4);
     let (nx, ny) = (24usize, 10usize);
     let mut columns = Vec::new();
     for j in 0..ny {
@@ -38,7 +38,7 @@ fn hand_overs_and_steps_keep_the_ledger_exact() {
             });
         }
     }
-    let mut c = TileSet::with_tile(&GridSpec { nx, ny, columns }, k, 8);
+    let mut c = TileSet::with_tile(&GridSpec { nx, ny, columns }, k, &water(40), 8);
     let unit = k.base_per_unit();
     let ids = c.segment_ids();
     let start = c.total();

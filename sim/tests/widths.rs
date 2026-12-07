@@ -15,17 +15,16 @@
 //! Expected: no arithmetic overflows (run in debug, where Rust checks every
 //! operation, as well as in release), the ledger holds after every step,
 //! no amount goes negative, and the step's bits do not depend on the
-//! thread count. At level 0 the ocean pressurises the cave.
+//! thread count. At both levels the ocean pressurises the cave.
 //!
-//! At level 17 it does not, and that is a known defect of the explicit
-//! friction, not of the widths: on the cave's 1 m opening a 32.8 km cell
-//! has `kappa = Kf / h_bar` = 200 a Courant, gravity gives the link
-//! `c` = 0.09 a step, and the explicit Chezy decrement `kappa c^2` = 1.7 is
-//! more than `c`, so the clamp that keeps friction from reversing a flow
-//! sets `c` to zero every step. The steady flow is `sqrt(G dP / kappa)` =
-//! 0.021. A semi-implicit decrement (`c / (1 + kappa |c_old|)`, Bates et
-//! al. 2010) reaches it at any `kappa`; KERNEL.md section 7 hands it to the
-//! friction law's change.
+//! At level 17 that needs the semi-implicit friction (KERNEL.md section
+//! 7). On the cave's 1 m opening a 32.8 km cell has `kappa = Kf / h_bar`
+//! = 200 a Courant and gravity gives the link `c` = 0.09 a step. The
+//! explicit decrement this replaced, `kappa c^2` = 1.7, was more than `c`,
+//! so the clamp that kept it from reversing the flow set `c` to zero every
+//! step and the cave never filled. The semi-implicit `c / (1 + kappa
+//! |c_old|)` reaches the steady `sqrt(G dP / kappa)` = 0.021 at any
+//! `kappa`.
 
 mod common;
 use common::*;
@@ -35,7 +34,7 @@ use fluids_sim::{GridSpec, LevelConsts, Schedule, SegmentSpec, TileSet};
 fn scene(level: u32) -> TileSet {
     // 11 km at (|u| + sqrt(g h)) dt / dx <= 1/2: sqrt(g 11 km) = 328 m/s and
     // dt / dx = 1 / (15 n) at every level, so n >= 44.
-    let k = LevelConsts::new(level, 64, Some(40));
+    let k = LevelConsts::new(level, 64);
     let deep = -HEIGHT_LIMIT + 1;
     let ocean = i64::from(delta(11_000.0));
     let roof = deep + delta(1.0);
@@ -59,7 +58,7 @@ fn scene(level: u32) -> TileSet {
             });
         }
     }
-    let mut c = TileSet::with_tile(&GridSpec { nx, ny, columns }, k, 4);
+    let mut c = TileSet::with_tile(&GridSpec { nx, ny, columns }, k, &water(40), 4);
     for l in c.links() {
         if l.a.0 < 4 {
             c.set_velocity(l.id, C_MAX);
@@ -88,11 +87,9 @@ fn the_ends_of_every_range_step_without_overflow() {
             "widths, level {level}: 300 steps, total {total} base units unchanged, cave head up to {} delta above its ceiling, {moving} links moving",
             cave_top - i64::from(-HEIGHT_LIMIT + 1 + delta(1.0))
         );
-        if level == 0 {
-            assert!(
-                cave_top > i64::from(-HEIGHT_LIMIT + 1 + delta(1.0)),
-                "the ocean must pressurise the cave"
-            );
-        }
+        assert!(
+            cave_top > i64::from(-HEIGHT_LIMIT + 1 + delta(1.0)),
+            "level {level}: the ocean must pressurise the cave"
+        );
     }
 }

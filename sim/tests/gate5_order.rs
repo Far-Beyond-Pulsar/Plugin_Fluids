@@ -31,7 +31,7 @@ const NY: usize = 32;
 
 fn spec() -> (GridSpec, LevelConsts) {
     let (nx, ny) = (NX, NY);
-    let k = LevelConsts::new(0, 2, Some(40));
+    let k = LevelConsts::new(0, 2);
     let mut columns = Vec::new();
     for j in 0..ny {
         for i in 0..nx {
@@ -77,7 +77,7 @@ fn spec() -> (GridSpec, LevelConsts) {
 /// it holds.
 fn scene(t: usize) -> TileSet {
     let (spec, k) = spec();
-    let mut c = TileSet::with_tile(&spec, k, t);
+    let mut c = TileSet::with_tile(&spec, k, &water(40), t);
     let links = c.links();
     for &s in c.segment_ids().iter().step_by(13) {
         let (i, j, kk) = s;

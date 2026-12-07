@@ -139,6 +139,9 @@ pub struct Substance {
     /// Energy quanta per mass quantum (= J/kg).
     pub energy: i64,
     pub chezy: u32,
+    /// The friction factor `floor(2^40 g / C^2)` of `chezy`
+    /// ([`crate::units::friction_factor`]); 0: frictionless.
+    pub friction: u64,
     pub diffusion_mm2_s: u32,
     pub tags: u128,
     pub optics: Vec<u8>,
@@ -311,6 +314,7 @@ impl Table {
                 heat_capacity: u64::from(s.heat_capacity_mj_kg_k),
                 energy: s.energy_j_kg,
                 chezy: s.chezy,
+                friction: crate::units::friction_factor(s.chezy),
                 diffusion_mm2_s: s.diffusion_mm2_s,
                 tags: mask,
                 optics: s.optics.clone(),

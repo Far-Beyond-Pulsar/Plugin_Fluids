@@ -21,7 +21,7 @@ use fluids_sim::{GridSpec, LevelConsts, SegmentSpec, TileSet};
 
 fn scene(shift: i32) -> TileSet {
     let (nx, ny) = (24usize, 20usize);
-    let k = LevelConsts::new(0, 2, Some(40));
+    let k = LevelConsts::new(0, 2);
     let mut columns = Vec::new();
     for j in 0..ny {
         for i in 0..nx {
@@ -46,7 +46,7 @@ fn scene(shift: i32) -> TileSet {
             }
         }
     }
-    TileSet::with_tile(&GridSpec { nx, ny, columns }, k, 8)
+    TileSet::with_tile(&GridSpec { nx, ny, columns }, k, &water(40), 8)
 }
 
 #[test]

@@ -73,10 +73,10 @@ struct Run {
 }
 
 fn run(level: u32, substeps: u32, hr: f64, front_level: f64) -> Run {
-    let k = LevelConsts::new(level, substeps, None);
+    let k = LevelConsts::new(level, substeps);
     let h = dx(level);
     let n = (LENGTH / h) as usize;
-    let mut c = channel(k, n, |_| 0.0, |x| if x < DAM { H0 } else { hr });
+    let mut c = channel(k, &water(0), n, |_| 0.0, |x| if x < DAM { H0 } else { hr });
     let steps = (T_END / dt(&k)).round() as u64;
     for _ in 0..steps {
         step(&mut c);

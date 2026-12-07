@@ -46,10 +46,10 @@ struct Slosh {
 }
 
 fn slosh(basin: f64, depth: f64, amp: f64, substeps: u32, periods: f64) -> Slosh {
-    let k = LevelConsts::new(0, substeps, None);
+    let k = LevelConsts::new(0, substeps);
     let h = dx(0);
     let n = (basin / h) as usize;
-    let mut c = channel(k, n, |_| 0.0, |x| depth + amp * (PI * x / basin).cos());
+    let mut c = channel(k, &water(0), n, |_| 0.0, |x| depth + amp * (PI * x / basin).cos());
     let step_s = dt(&k);
     let t_cont = 2.0 * basin / (G * depth).sqrt();
     let nu = (G * depth).sqrt() * step_s / h;

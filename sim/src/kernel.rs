@@ -138,6 +138,9 @@ pub struct LinkIn {
     pub flux: i32,
     pub nf: [i32; 6],
     pub nc: [i64; 4],
+    /// Chezy friction of the link, `Kf = m / 2^e` per delta of depth
+    /// ([`LevelConsts::kf`]); `m = 0` for none.
+    pub kf: (u64, i32),
 }
 
 /// Gravity's change of the velocity for a head difference `x` (Q16 delta):
@@ -158,13 +161,22 @@ pub fn gravity(x: i64, k: &LevelConsts) -> i64 {
 /// Phase B: a link's new velocity (Q62) and the remainder it keeps.
 #[inline(always)]
 pub fn momentum(l: &LinkIn, k: &LevelConsts) -> (i64, i32) {
+    let (c, keep) = momentum_keep(l, k);
+    (c, if keep { l.r } else { 0 })
+}
+
+/// Phase B: a link's new velocity (Q62), and whether the link keeps its
+/// remainders (false at rest and over a dry opening). A link moving
+/// several components keeps or clears all of their remainders together.
+#[inline(always)]
+pub fn momentum_keep(l: &LinkIn, k: &LevelConsts) -> (i64, bool) {
     let (zf, zc) = (l.zf, l.zc);
     // Hydrostatic reconstruction against the opening's floor.
     let pa = l.a.head.max(zf);
     let pb = l.b.head.max(zf);
     if pa == zf && pb == zf {
         // A dry opening: nothing to move, nothing owed.
-        return (0, 0);
+        return (0, false);
     }
     // Heads lie within +-HEIGHT_LIMIT, so depths and differences fit i32;
     // their sums are taken in i64.
@@ -215,12 +227,12 @@ pub fn momentum(l: &LinkIn, k: &LevelConsts) -> (i64, i32) {
     // subtracting gravity (at most 2^62) stays inside i64.
     let mut c1 = (c0 + acc - g).clamp(-C_MAX, C_MAX);
 
-    // Chezy friction (which only shrinks |c|).
-    if let Some(fr) = k.friction
-        && c1 != 0
-    {
+    // Semi-implicit Chezy friction (KERNEL.md section 7), which only
+    // shrinks |c|. It reads the old velocity: none while that is zero.
+    let old = transport(c0).unsigned_abs();
+    if l.kf.0 != 0 && c1 != 0 && old != 0 {
         let rh = rh.unwrap_or_else(|| Recip::of(h2 as u64));
-        let dec = friction(c1.unsigned_abs(), rh, fr) as i64;
+        let dec = friction(c1.unsigned_abs(), old, rh, l.kf) as i64;
         c1 = if c1 > 0 { c1 - dec } else { c1 + dec };
     }
 
@@ -231,37 +243,44 @@ pub fn momentum(l: &LinkIn, k: &LevelConsts) -> (i64, i32) {
     let band_ab = l.a.fall() + l.b.rise();
     let band_ba = l.b.fall() + l.a.rise();
     if -2 * dp <= band_ab && 2 * dp <= band_ba && below_band_energy(c1, h2, band_ab.min(band_ba), k) {
-        return (0, 0);
+        return (0, false);
     }
-    (c1, l.r)
+    (c1, true)
 }
 
-/// The Chezy decrement of `|c| = mag` (Q62) on a link whose `2 h_bar` has
-/// the reciprocal `rh`: `ceil(8 Kf c_t^2 / h2)` in Q62, with `c_t` the
-/// transport velocity (Q30). Computed from 32-bit mantissas of `c_t^2`, `Kf`
-/// and `1 / h2` (KERNEL.md section 9), at least one count and never past
-/// zero.
+/// The semi-implicit Chezy decrement (Bates, Horritt and Fewtrell 2010):
+/// `c' = c / (1 + tau)` with `tau = kappa |c_old|`, `kappa = Kf / h_bar`,
+/// so the decrement of `|c| = mag` (Q62) is `mag tau / (1 + tau)`.
+/// `old` is `|c_old|` as a transport velocity (Q30), `rh` the reciprocal
+/// of `h2 = 2 h_bar`. With `c_t = c 2^30`, `tau` in Q32 is
+/// `8 Kf c_t / h2`; the factor `W = tau / (1 + tau)` in Q32 comes from one
+/// more reciprocal. Every product is at most 64 bits (KERNEL.md section
+/// 9); every truncation is from below and the decrement is rounded up, at
+/// least one count and never past zero.
 #[inline(always)]
-fn friction(mag: u64, rh: Recip, (fm, fe): (u64, i32)) -> u64 {
-    let ct = mag >> (C_SHIFT - CT_SHIFT); // <= 2^29
-    let sq = ct * ct; // <= 2^58
-    let es = (64 - sq.leading_zeros()).saturating_sub(32);
-    let sm = sq >> es; // < 2^32
-    let p = sm * fm; // < 2^64
-    let q = (p >> 32) * rh.m; // < 2^63
-    // dec = 8 sm 2^es (fm / 2^fe) (rh.m / 2^(62 + rh.e)) = q 2^(es + 35 - 62 - fe - rh.e).
-    let s = 27 + fe + rh.e - es as i32;
-    let dec = if s <= 0 {
-        if q.leading_zeros() as i32 <= -s {
-            u64::MAX
-        } else {
-            q << -s
-        }
+fn friction(mag: u64, old: u64, rh: Recip, (fm, fe): (u64, i32)) -> u64 {
+    let p = fm * old; // < 2^32 x 2^29
+    let es = (64 - p.leading_zeros()).saturating_sub(32);
+    let q = (p >> es) * rh.m; // < 2^32 x 2^31
+    // tau = 8 (p / 2^fe) (rh.m / 2^(62 + rh.e)) = q 2^(es + 3 - 62 - fe - rh.e).
+    let s = 59 + fe + rh.e - es as i32;
+    let tau = if s <= 0 {
+        if (q.leading_zeros() as i32) < 2 - s { 1u64 << 62 } else { q << -s }
     } else if s >= 64 {
-        u64::from(q > 0)
+        0
     } else {
-        (q >> s) + u64::from(q & ((1u64 << s) - 1) != 0)
+        q >> s
     };
+    if tau == 0 {
+        return 1;
+    }
+    // W = tau / (2^32 + tau) in Q32, at most 2^32: tau normalised with
+    // the denominator, as the advection weights are.
+    let r = Recip::of((1u64 << 32) + tau);
+    let w = (r.norm(tau) * r.m) >> 30;
+    // ceil(mag W / 2^32) in two halves: mag < 2^61.
+    let (hi, lo) = (mag >> 32, mag & 0xFFFF_FFFF);
+    let dec = hi * w + ((lo * w + 0xFFFF_FFFF) >> 32);
     dec.clamp(1, mag)
 }
 
@@ -274,27 +293,59 @@ fn below_band_energy(c: i64, h2: i64, band: i64, k: &LevelConsts) -> bool {
     mul_less(2 * h2 as u64, ct * ct, band as u64, k.g62 as u64)
 }
 
-/// Phase C: raw flux (positive from `a` to `b`) and remainder: with the
-/// transport velocity `c_t`, `X = h_up c_t + r` (Q30), `F = trunc(X / 2^30)`,
-/// `r' = X - F 2^30`, the upwind depth including its amount in transit
-/// while its surface is inside the opening.
+/// What phase C finds on a link before any remainder is added.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Share {
+    /// No transport velocity: nothing whole moves, every remainder stays.
+    Still,
+    /// The upwind side is dry within the opening: nothing moves and every
+    /// remainder is cleared.
+    Dry,
+    /// The link carries `x0 = h_up c_t` (Q30, signed, the upwind depth
+    /// including its amount in transit while its surface is inside the
+    /// opening) out of `a` if `up_a`, else out of `b`.
+    Move { x0: i64, up_a: bool },
+}
+
+/// Phase C, first half: the link's share of its upwind segment.
 #[inline(always)]
-pub fn flux(zf: i32, zc: i32, a: &Side, b: &Side, c: i64, r: i32) -> (i32, i32) {
+pub fn share(zf: i32, zc: i32, a: &Side, b: &Side, c: i64) -> Share {
     let ct = transport(c);
     if ct == 0 {
-        // |r| < 2^30: nothing whole is owed.
-        return (0, r);
+        return Share::Still;
     }
     let up = if c > 0 { a } else { b };
     let p = up.head;
     let h_up = i64::from(p.max(zf).min(zc)) - i64::from(zf);
     if h_up == 0 {
-        return (0, 0);
+        return Share::Dry;
     }
     let frac = if p < zc { i64::from(up.transit) } else { 0 };
-    let x = h_up * ct + shr_trunc(frac * ct, T_SHIFT) + i64::from(r);
+    Share::Move {
+        x0: h_up * ct + shr_trunc(frac * ct, T_SHIFT),
+        up_a: c > 0,
+    }
+}
+
+/// Phase C, second half: a component's flux and remainder from its share
+/// `x` (Q30, signed) and its remainder `r`: `X = x + r`, `F = trunc(X / 2^30)`,
+/// `r' = X - F 2^30`.
+#[inline(always)]
+pub fn carry(x: i64, r: i32) -> (i32, i32) {
+    let x = x + i64::from(r);
     let f = shr_trunc(x, R_SHIFT);
     (f as i32, (x - (f << R_SHIFT)) as i32)
+}
+
+/// Phase C: raw flux (positive from `a` to `b`) and remainder of a link
+/// that moves one component, the whole amount: [`share`] then [`carry`].
+#[inline(always)]
+pub fn flux(zf: i32, zc: i32, a: &Side, b: &Side, c: i64, r: i32) -> (i32, i32) {
+    match share(zf, zc, a, b, c) {
+        Share::Still => (0, r),
+        Share::Dry => (0, 0),
+        Share::Move { x0, .. } => carry(x0, r),
+    }
 }
 
 /// Phase D1: what a raw flux adds to the outflow of its source (`a` if
@@ -352,7 +403,7 @@ mod tests {
         assert_eq!(head(-HEIGHT_LIMIT, -HEIGHT_LIMIT + 1, 1, 1 << 30, 2), 2);
         assert_eq!(open_head(HEIGHT_LIMIT - 1, i32::MAX), HEIGHT_LIMIT);
         for n in [1, crate::units::MAX_SUBSTEPS] {
-            let k = LevelConsts::new(0, n, None);
+            let k = LevelConsts::new(0, n);
             // |dP| < 2^31 delta in Q16, plus the widest transit head: the
             // rounded product, saturated at one Courant (at n = 1; at
             // n = 4096 it is 2^52.8).

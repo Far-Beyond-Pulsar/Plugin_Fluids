@@ -17,7 +17,7 @@ use common::*;
 use fluids_sim::{GridSpec, LevelConsts, SegmentSpec, TileSet};
 
 fn rough_lake(level: u32, nx: usize, ny: usize) -> (TileSet, usize, usize) {
-    let k = LevelConsts::new(level, 1, Some(40));
+    let k = LevelConsts::new(level, 1);
     let eta = delta(1.0);
     let mut columns = Vec::new();
     let (mut islands, mut caves) = (0, 0);
@@ -65,7 +65,7 @@ fn rough_lake(level: u32, nx: usize, ny: usize) -> (TileSet, usize, usize) {
             columns.push(vec![SegmentSpec::open(bed, wet(bed))]);
         }
     }
-    (TileSet::new(&GridSpec { nx, ny, columns }, k), islands, caves)
+    (TileSet::new(&GridSpec { nx, ny, columns }, k, &water(40)), islands, caves)
 }
 
 fn check_rest(level: u32, nx: usize, ny: usize) {

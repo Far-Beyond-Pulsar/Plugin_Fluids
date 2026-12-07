@@ -14,8 +14,36 @@
 //!
 //! Pin the process to as many cores as threads when measuring.
 
-use fluids_sim::{GridSpec, LevelConsts, Schedule, SegmentSpec, TileSet};
+use fluids_sim::substance::{Phase, SubstanceRow, Table};
+use fluids_sim::{Fluid, GridSpec, LevelConsts, Schedule, SegmentSpec, TileSet};
+use std::sync::Arc;
 use std::time::Instant;
+
+/// Water (Chezy 40) at 20 C.
+fn water() -> Fluid {
+    let row = SubstanceRow {
+        name: "water".into(),
+        phase: Phase::Liquid,
+        density_g_m3: 1_000_000,
+        aerosol_unit_quanta: 0,
+        chezy: 40,
+        diffusion_mm2_s: 0,
+        heat_capacity_mj_kg_k: 4_181_300,
+        energy_j_kg: 0,
+        decay: None,
+        optics: vec![],
+        tags: vec![],
+    };
+    let table = Table {
+        substances: vec![row],
+        ..Default::default()
+    };
+    Fluid {
+        table: Arc::new(table.compile().unwrap()),
+        fill: 0,
+        temperature_mk: 293_150,
+    }
+}
 
 const N: usize = 512;
 
@@ -28,7 +56,7 @@ enum Scene {
 }
 
 fn grid(scene: Scene) -> TileSet {
-    let k = LevelConsts::new(0, 1, Some(40));
+    let k = LevelConsts::new(0, 1);
     let d = |m: f64| (m * 16384.0).round() as i32;
     let mut columns = Vec::with_capacity(N * N);
     for j in 0..N {
@@ -60,7 +88,7 @@ fn grid(scene: Scene) -> TileSet {
             }
         }
     }
-    TileSet::new(&GridSpec { nx: N, ny: N, columns }, k)
+    TileSet::new(&GridSpec { nx: N, ny: N, columns }, k, &water())
 }
 
 fn measure(name: &str, mut c: TileSet, steps: u32, threads: usize) {
