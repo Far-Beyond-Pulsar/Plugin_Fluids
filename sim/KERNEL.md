@@ -785,7 +785,16 @@ and its region wakes as an island.
 
 **Gates** (`tests/skip.rs`):
 
-GATES_TABLE
+| Gate | Expected (derived) | Measured (release) |
+|---|---|---|
+| 1. Same bits, skipping on and off | equal state hashes every step (section 10's induction) | equal for gate 5's one-liquid and mixed scenes, the dam break, the slosh and the basins (196,000 steps), tiles of 4, 7 and 32, four schedules each; tile steps 35-70 % of all in the dam break, 91.6 / 97.1 / 99.5 % in the basins |
+| 2. Rest costs nothing | one step of every tile that holds anything, then 0 | every scene (Heat tiles included): one step each, then 0 tile steps for 10,000 steps |
+| 3. Cost follows what is awake | a translated scene steps the translated tiles | the same translated tiles for all 67 steps |
+| 4. Wake bound, sleep again | tiles of step `k` within one tile of `3 (k - 1)` columns; asleep by section 3's bound | bound held every step; asleep after 4,511 steps (bound 171,859,241); at most 39 of 48 tiles |
+| 5. Ledger through sleep and wake | total equals the ledger every step | held through rounds of 284, 648, 2, 93,407, 998 and 2 steps |
+| Every writer wakes | bits equal to stepping every tile after each entry point | equal |
+| 6. Quiesce, basins (tiles of 4) | asleep by `N(s) + 2 + T m` (19,609,285); amounts equal to the policy-off step every step; total unchanged | first quiesce at 24,701, asleep at 136,668 (exact rest: 195,051); amounts and ledger equal every step; an edit woke all 12 tiles (one island) and they slept again after 7,314 steps |
+| 6. Order and threads | equal state hashes and stepped lists for four schedules | basins: 143,982 steps; lake drop (`head` 897 derived from its caves' slots): asleep at 1,442, edited, asleep again 1,468 steps later (bound 2,504,280) |
 
 ## 11. What this kernel does not do (later steps)
 
