@@ -27,7 +27,7 @@
 //!
 //! Gate 1 runs again with the settle drag on (KERNEL.md section 7): it is
 //! part of the step's pure function and of the level's constants, so the
-//! same induction holds. With it the basins rest at step 26,102
+//! same induction holds. With it the basins rest at step 34,922
 //! (`settle.rs`, gate 7), and the run goes on past it.
 
 mod common;
@@ -148,8 +148,8 @@ fn skipping_gives_the_same_bits_with_the_settle_drag() {
 }
 
 /// With the drag at 30 mm/s and a quarter a second the basins rest at step
-/// 26,102 (`settle.rs`, gate 7); the run goes about a thousand steps past it.
-const BASIN_REST_STEPS: u64 = 27_100;
+/// 34,922 (`settle.rs`, gate 7); the run goes about a thousand steps past it.
+const BASIN_REST_STEPS: u64 = 35_900;
 
 /// Gate 1's scenes with the settle drag `drag`, the basins for `basin`
 /// steps.

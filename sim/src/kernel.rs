@@ -228,12 +228,18 @@ pub fn momentum_keep(l: &LinkIn, k: &LevelConsts) -> (i64, bool) {
     let mut c1 = (c0 + acc - g).clamp(-C_MAX, C_MAX);
 
     // Semi-implicit Chezy friction and the settle drag (KERNEL.md section
-    // 7): c1 / (1 + tau + lambda), which only shrinks |c|. Both read the old
-    // velocity: friction acts while it is not zero, the drag while it is
-    // under the settle speed (zero included; never with the drag off,
-    // where `settle_ct` is 0).
+    // 7): c1 / (1 + tau + lambda), which only shrinks |c|. Friction acts
+    // while the old velocity is not zero. The drag acts on a link that is
+    // moving, under the settle speed, and not driven: not accelerated in
+    // its direction of motion (c1 of c0's sign and larger). Never with the
+    // drag off, where `settle_ct` is 0.
     let old = transport(c0).unsigned_abs();
-    let lambda = if old < k.settle_ct { k.settle_lambda } else { 0 };
+    let driven = (c1 ^ c0) >= 0 && c1.unsigned_abs() > c0.unsigned_abs();
+    let lambda = if c0 != 0 && old < k.settle_ct && !driven {
+        k.settle_lambda
+    } else {
+        0
+    };
     let fric = l.kf.0 != 0 && old != 0;
     if c1 != 0 && (fric || lambda != 0) {
         let tau = if fric {

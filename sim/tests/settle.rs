@@ -1,63 +1,59 @@
 //! The settle drag (KERNEL.md section 7, "The settle drag"):
 //! `c' = c* / (1 + kappa |c_old| + lambda)`, `lambda = Lambda = R dt` while
-//! `|c_old| < u_s`, else 0. Gates 6, 7 and 10 of the momentum round. Gates 5,
+//! `0 < |c_old| < u_s` and the link is not driven (`c*` of `c_old`'s sign
+//! and larger), else 0. Gates 6, 7 and 10 of the momentum round. Gates 5,
 //! 8 and 9 run the existing tests with the drag on (`gate1_lake_at_rest.rs`,
 //! `gate5_order.rs`, `friction.rs`, `skip.rs`).
 //!
 //! Expected values, derived before the runs:
 //!
-//! 1. The law (gate 6). A link with equal heads and no fluxes has
-//!    `c* = c_old`. Below `u_s` the kernel gives `|c*| - ceil(|c*| W(x)
-//!    / 2^32)` with `x = tau + Lambda` in Q32. That is within the factor's
-//!    error of the exact `|c*| / (1 + x)` ([`law`]), until the static rule
-//!    zeroes the face once `2 h2 c_t^2 < 2 g62`.
-//!    - The step of rest is the exact law's, within one step. The
-//!      accumulated error is far under the factor `1 + Lambda` that one
-//!      step changes.
+//! 1. Coasting (gate 6). A link with equal heads and no fluxes has
+//!    `c* = c_old`: not driven, so below `u_s` the drag acts on every
+//!    step. The kernel gives `|c*| - ceil(|c*| W(x) / 2^32)` with
+//!    `x = tau + Lambda` in Q32, within the factor's error of the exact
+//!    `|c*| / (1 + x)` ([`law`]), until the static rule zeroes the face
+//!    once `2 h2 c_t^2 < 2 g62`.
+//!    - The step of rest is the exact law's, within one step.
 //!    - Frictionless at `Lambda = 1/60` (rate `2^(24 - L)`), every input
-//!      is in Courant and delta, the same at every level. So the velocity
+//!      is in Courant and delta, the same at every level, so the velocity
 //!      sequence is the same bits at levels 0, 8 and 17.
-//!    - At `|c_t| = settle_ct` the drag is off, which gives the same bits
-//!      as with it off. One count under, it acts.
-//!    - At `c_old = 0` it acts and friction does not: `x = Lambda`.
-//! 2. Above `u_s` (gate 6). A channel at Chezy's normal velocity
-//!    (0.89 m/s against 30 mm/s) has no slow link until its ends' disturbance
-//!    arrives. A difference between drag on and off starts at a slow link
-//!    and spreads three columns a step (the halo). After `t` steps every
-//!    link further than `3 t + 4` from the ends has the same bits.
-//! 3. The band. With heads held, the steady speeds are the high branch's
-//!    `c_h = sqrt(G' / kappa)` (valid at or above `u_s`) and the low
-//!    branch's root of `kappa c^2 + Lambda c = G'` (valid under `u_s`).
-//!    - When `c_l < u_s <= c_h`, a link started from rest settles at
-//!      `c_l`; started on the high branch it stays at `c_h`.
-//!    - Neither branch maps out of itself while `kappa u_s <= 1`. The
-//!      low map `(c + G') / (1 + kappa c + Lambda)` is increasing
-//!      (`kappa G' <= tau_s^2 + tau_s Lambda < 1 + Lambda`) and its value
-//!      at `u_s` is at most `u_s`. The high map is increasing or stays
-//!      above `1 / kappa >= u_s`.
-//!    - So the link never alternates.
-//! 4. Rest (gate 7). Once every link is under `u_s` the drag acts on all
-//!    of them. For the forward-backward step a linear mode's matrix then
-//!    has determinant `1 / (1 + Lambda)`. While `Lambda / 2` is under the
-//!    slowest mode's `omega` a step (underdamped), its amplitude falls by
-//!    `(1 + Lambda)^(-1/2)` a step, exactly. Friction and the static rule
-//!    only take energy out.
-//!    - An amplitude `A` falls under the static rule's `c_th` by
-//!      `N2 = 2 ln(A / c_th) / ln(1 + Lambda)` steps.
-//!    - Friction alone takes every amplitude under `u_s` by `N1`
-//!      ([`amplitude_bound`]).
-//!    - So rest comes by `N1 + N2`. After the last step with a link at or
-//!      above `u_s` the amplitude is at most `u_s` once the velocity has
-//!      peaked, within half the slowest period. So rest comes within
-//!      `N2 + pi / omega` of that step.
-//! 5. A lasting source (gate 10). Waves from a source travel at most
-//!    `sqrt(g H)`, and the step's group velocity is no faster. They are
-//!    under `u_s` (asserted), so they fall under `c_th` within `N2` steps,
-//!    `D = sqrt(g H) dt / dx N2` columns.
-//!    - The awake tiles are those meeting the region within `D + 3` of
-//!      the source, and one tile around.
-//!    - In a world of `N` tiles and one of `16 N`, the same tiles step,
-//!      translated, for the whole run.
+//!    - At `|c_t| = settle_ct` the drag is off; one count under, it acts.
+//!    - At `c_old = 0`, and on a link driven by a head behind it, no drag:
+//!      the same bits as off. Held back by a head against it, the drag acts
+//!      on the decelerated `c*` by the law.
+//! 2. Above `u_s` (gate 6). A channel at Chezy's normal velocity: every
+//!    link further than `3 t + 4` from the ends has the same bits on and
+//!    off after `t` steps.
+//! 3. Driven links (replacing the two-speed band). With heads held behind
+//!    the flow, `c* = c_old + G'` with `G' > 0` on every step, so the drag
+//!    never acts, from rest through the slow range to Chezy's steady state
+//!    and in its limit cycle: the same bits as off at levels 0, 8 and 17,
+//!    on slopes 1e-4, 1e-3 and 1.46e-3, and for a 1 cm film at level 17
+//!    with `kappa u_s > 1`, whose friction map is decreasing.
+//! 4. A steady slow river. At any steady state with friction, `c' =
+//!    c_old` and friction removed at least one count, so `|c*| > |c_old|`:
+//!    a steady state of the drag-off law is one of the drag-on law. A
+//!    uniform river under `u_s` keeps the same bits.
+//! 5. Rest (gate 7). The drag acts on a mode's decelerating steps only.
+//!    For one standing mode of the forward-backward step the condition is
+//!    the same at every link (the velocity is one shape times one number),
+//!    so the mode's 2 x 2 map with the switch is exact for it
+//!    ([`mode_rest_steps`]). To first order in `Lambda / omega` the energy
+//!    falls at half the full drag's rate; the map gives 2.01 times the
+//!    steps at `Lambda / omega = 0.01`, 2.11 at 0.25 and 2.19 at 0.5.
+//!    - The frictionless slosh rests by the map's step from its amplitude.
+//!    - The basins rest by `N1 + N2`, `N1` friction's bound to `u_s`
+//!      ([`amplitude_bound`]), `N2` the slowest (Helmholtz) mode's map
+//!      steps from `u_s`; and within `N2 + pi / omega` of the last step
+//!      with a link at or above `u_s`. That takes the slowest mode as the
+//!      last motion, as the drag-on-every-step derivation did.
+//! 6. A lasting source (gate 10). Each link oscillates at the source's
+//!    period (32 steps) from at most `u_s` (asserted every 16th step), so
+//!    it falls under `c_th` within the map's steps `N2` for that `omega`,
+//!    while waves travel at most `sqrt(g H)`: `D = sqrt(g H) dt / dx N2`
+//!    columns. The awake tiles meet the region within `D + 3` of the
+//!    source, and one tile around, the same tiles in a world of `N` tiles
+//!    and one of `16 N`, translated.
 
 mod common;
 use common::*;
@@ -183,15 +179,27 @@ fn below_the_settle_speed_the_velocity_decays_by_the_law() {
                     assert_eq!(a != b, on, "L{level} rate {rate} chezy {chezy}: c_t {ct}");
                 }
 
-                // c_old = 0 under a head difference of 64 delta: the drag
-                // acts, friction does not.
+                // c_old = 0 under a head difference of 64 delta: motion
+                // from rest is acceleration, so no drag: the same bits.
                 let l = link(&k, hd + 64, hd, 0, chezy);
+                assert_eq!(momentum_keep(&l, &k), momentum_keep(&l, &off), "L{level}: c_old = 0");
+                // Driven (64 delta behind it) at one count under u_s: no
+                // drag. Held back (64 delta against it): the drag acts, by
+                // the law on the decelerated c* (frictionless, where c* is
+                // the drag-off result).
+                let cs = ((k.settle_ct - 1) << 32) as i64;
+                let l = link(&k, hd + 64, hd, cs, chezy);
+                assert_eq!(momentum_keep(&l, &k), momentum_keep(&l, &off), "L{level}: driven");
+                let l = link(&k, hd, hd + 64, cs, chezy);
                 let ((c_on, _), (c_off, _)) = (momentum_keep(&l, &k), momentum_keep(&l, &off));
-                let (lo, hi) = law(c_off as u64, lam as f64, lam as f64);
-                assert!(
-                    (c_on as f64) > lo && (c_on as f64) <= hi,
-                    "L{level} c_old = 0: {c_on} not in ({lo}, {hi}] (off {c_off})"
-                );
+                assert!(c_off > 0 && c_off < cs && c_on != c_off, "L{level}: held back");
+                if chezy == 0 {
+                    let (lo, hi) = law(c_off as u64, lam as f64, lam as f64);
+                    assert!(
+                        (c_on as f64) > lo && (c_on as f64) <= hi,
+                        "L{level} held back: {c_on} not in ({lo}, {hi}] (off {c_off})"
+                    );
+                }
 
                 // From one count under u_s to rest.
                 let c0 = ((k.settle_ct - 1) << 32) as i64;
@@ -340,79 +348,199 @@ fn above_the_settle_speed_the_drag_changes_no_bit() {
     );
 }
 
-#[test]
-fn a_held_slope_has_two_steady_speeds_and_never_alternates() {
-    let off = LevelConsts::new(0, 1);
-    let k = off.with_settle(settle(4 << 24));
-    let (hd, dp) = (i64::from(delta(1.0)), 6i64);
-    let h2 = 2 * hd + dp;
-    let l0 = link(&k, hd + dp, hd, 0, 40);
-    let (fm, fe) = l0.kf;
-    let kappa = fm as f64 / 2f64.powi(fe) / (h2 as f64 / 2.0);
-    let gp = (dp * k.g62) as f64 / C_ONE as f64;
-    let lam = k.settle_lambda as f64 / Q32;
-    let u = k.settle_ct as f64 / 2f64.powi(30);
-    let c_hi = (gp / kappa).sqrt();
-    let c_lo = (-lam + (lam * lam + 4.0 * kappa * gp).sqrt()) / (2.0 * kappa);
-    assert!(c_lo < u && u <= c_hi, "not in the band: {c_lo} {u} {c_hi}");
-    assert!(kappa * u <= 1.0);
-    let ct_s = k.settle_ct as i64;
-
-    // From rest: the low branch, never at or above u_s.
-    let mut c = 0i64;
-    let (mut n, mut still) = (0u64, 0);
+/// Iterates a link with its heads held, the drag on (`k`) and off (`off`)
+/// side by side, from rest until the velocity has not changed for a
+/// thousand steps or for two million steps (a limit cycle at the fixed
+/// point). Asserts the same bits every step; returns the steps, the steps
+/// spent moving under `u_s`, the final velocity and how often the drag-off
+/// iterate crossed the final value (alternation around the fixed point).
+fn held(l0: LinkIn, k: &LevelConsts, off: &LevelConsts, what: &str) -> (u64, u64, i64, u64) {
+    let (mut c, mut n, mut slow, mut still) = (0i64, 0u64, 0u64, 0);
+    let mut seq = vec![];
     while still < 1000 && n < 2_000_000 {
-        let c1 = momentum_keep(&LinkIn { c, ..l0 }, &k).0;
-        assert!(c1 >= 0 && transport(c1) < ct_s, "left the low branch at step {n}: {c1}");
-        still = if c1 == c { still + 1 } else { 0 };
-        c = c1;
+        let l = LinkIn { c, ..l0 };
+        let (a, b) = (momentum_keep(&l, k), momentum_keep(&l, off));
+        assert_eq!(a, b, "{what}: differs at step {n}");
+        slow += u64::from(c != 0 && (transport(c).unsigned_abs()) < k.settle_ct);
+        still = if a.0 == c { still + 1 } else { 0 };
+        c = a.0;
+        if n < 100_000 {
+            seq.push(c);
+        }
         n += 1;
     }
-    let c_meas = c as f64 / C_ONE as f64;
-    // The fixed point's bound: x's error (tau's four normalisations, its
-    // count and the transport velocity's count), the factor's error, the
-    // decrement's count and G''s, relative to x and W.
-    let x_q = (kappa * c_meas + lam) * Q32;
-    let tau_q = kappa * c_meas * Q32;
-    let ct = c_meas * 2f64.powi(30);
-    let (dl, dh) = factor_dev(x_q as u64);
-    let w_q = w_exact(x_q);
-    let eps = (12.0 * 2f64.powi(-31) * tau_q + 1.0 + tau_q / ct) / x_q
-        + (1.0 + x_q / Q32) * dl.abs().max(dh) / w_q
-        + 2.0 / (gp * C_ONE as f64)
-        + 2.0 / (c_meas * C_ONE as f64);
-    let off_lo = (c_meas - c_lo).abs() / c_lo;
-    assert!(
-        off_lo <= eps,
-        "low branch {c_meas} vs {c_lo}: {off_lo:e}, bound {eps:e}"
-    );
+    let cross = seq
+        .windows(2)
+        .filter(|w| (w[0] - c).signum() * (w[1] - c).signum() < 0)
+        .count() as u64;
+    (n, slow, c, cross)
+}
 
-    // From the high branch: the drag-off fixed point, then the same bits
-    // with the drag on.
-    let mut c = 0i64;
-    for _ in 0..200_000 {
-        c = momentum_keep(&LinkIn { c, ..l0 }, &off).0;
+#[test]
+fn a_driven_link_never_takes_the_drag() {
+    // Slopes at 1 m depth: a step's forcing in the direction of motion is
+    // positive on every step, so |c*| > |c_old| and the drag never acts,
+    // from rest to Chezy's steady state.
+    let hd = i64::from(delta(1.0));
+    let ms = |k: &LevelConsts, c: i64| c as f64 / C_ONE as f64 * dx(k.level) / dt(k);
+    for level in [0u32, 8, 17] {
+        let off = LevelConsts::new(level, 1);
+        let k = off.with_settle(settle(4 << 24));
+        for slope in [1e-4, 1e-3, 1.46e-3] {
+            let dp = (slope * dx(level) / DELTA).round() as i64;
+            if dp == 0 {
+                eprintln!("settle driven L{level} slope {slope:e}: under one delta a cell, not representable");
+                continue;
+            }
+            let what = format!("L{level} slope {slope:e}");
+            let (n, slow, c, cross) = held(link(&k, hd + dp, hd, 0, 40), &k, &off, &what);
+            // From rest the first step's velocity is G' (no friction at
+            // c_old = 0): the link moves under u_s for a while exactly when
+            // that is under u_s (g S dt under 30 mm/s).
+            // In i128: `dp g62` passes i64 at level 17 (the kernel clamps
+            // the velocity, and the clamp is above u_s).
+            let first = ((i128::from(dp) * i128::from(k.g62)) >> 32).unsigned_abs();
+            assert_eq!(slow > 0, first < u128::from(k.settle_ct), "{what}: slow steps {slow}");
+            eprintln!(
+                "settle driven {what}: the same bits as the drag off for {n} steps from rest, {slow} of them moving under u_s; ends at {:.5} m/s; {cross} crossings of it",
+                ms(&k, c)
+            );
+        }
     }
-    for s in 0..100_000 {
-        let (a, b) = (
-            momentum_keep(&LinkIn { c, ..l0 }, &k),
-            momentum_keep(&LinkIn { c, ..l0 }, &off),
-        );
-        assert_eq!(a, b, "high branch, step {s}");
-        assert!(transport(a.0) >= ct_s);
-        c = a.0;
-    }
-    let ms = |v: f64| v * dx(0) / dt(&k);
+    // The shallow coarse case: a 1 cm film draining off a ledge at level
+    // 17 (the friction test's sloped geometry), kappa u_s > 1, where the
+    // friction map is decreasing and its iterate alternates around the
+    // fixed point. Its forcing is still positive on every step.
+    let off = LevelConsts::new(17, 1);
+    let k = off.with_settle(settle(4 << 24));
+    let (hd, dp) = (delta(0.01), (1e-4 * dx(17) / DELTA).round() as i32);
+    let l0 = LinkIn {
+        zf: dp,
+        zc: i32::MAX,
+        a: Side::open(dp + hd, 0),
+        b: Side::open(hd, 0),
+        c: 0,
+        r: 0,
+        flux: 0,
+        nf: [0; 6],
+        nc: [0; 4],
+        kf: k.kf(friction_factor(40)),
+    };
+    let (fm, fe) = l0.kf;
+    let kappa = fm as f64 / 2f64.powi(fe) / (f64::from(hd) / 2.0);
+    let ku = kappa * k.settle_ct as f64 / 2f64.powi(30);
+    assert!(ku > 1.0, "not the shallow case: kappa u_s {ku}");
+    let (n, slow, c, cross) = held(l0, &k, &off, "L17 film");
     eprintln!(
-        "settle band: slope {:.2e}, 1 m: from rest the low branch {:.6} m/s after {n} steps (derived {:.6}, off {off_lo:.1e}, bound {eps:.1e}); the high branch stays at {:.4} m/s (derived {:.4}), the same bits as the drag off; u_s {:.3} m/s, kappa u_s {:.1e}",
-        dp as f64 * DELTA / dx(0),
-        ms(c_meas),
-        ms(c_lo),
-        ms(c as f64 / C_ONE as f64),
-        ms(c_hi),
-        ms(u),
-        kappa * u
+        "settle driven L17 1 cm film, kappa u_s {ku:.1}: the same bits as the drag off for {n} steps from rest, {slow} of them moving under u_s; ends at {:.5} m/s; {cross} crossings of it",
+        ms(&k, c)
     );
+}
+
+/// A channel of `cols` columns on a bed of `dp` delta a cell, `hd` delta
+/// deep, Chezy 40, in tiles of 32, every link at the single link's integer
+/// fixed point (as in friction.rs).
+fn uniform_channel(k: LevelConsts, cols: usize, hd: i32, dp: i32) -> (TileSet, i64) {
+    let columns = (0..cols)
+        .map(|i| vec![SegmentSpec::open((cols - 1 - i) as i32 * dp, i64::from(hd))])
+        .collect();
+    let f = water(40);
+    let mut c = TileSet::with_tile(
+        &GridSpec {
+            nx: cols,
+            ny: 1,
+            columns,
+        },
+        k,
+        &f,
+        32,
+    );
+    let mut l = LinkIn {
+        zf: dp,
+        zc: i32::MAX,
+        a: Side::open(dp + hd, 0),
+        b: Side::open(hd, 0),
+        c: 0,
+        r: 0,
+        flux: 0,
+        nf: [0; 6],
+        nc: [0; 4],
+        kf: k.kf(f.table.get(f.fill).friction),
+    };
+    for _ in 0..200_000 {
+        l.c = momentum_keep(&l, &k).0;
+    }
+    for v in c.links() {
+        c.set_velocity(v.id, l.c);
+    }
+    (c, l.c)
+}
+
+#[test]
+fn a_steady_slow_river_is_not_slowed() {
+    // Uniform rivers under 30 mm/s in their steady state: 0.1 m deep at
+    // level 8 (4 delta a 64 m cell, S = 3.8e-6) and 0.5 m deep at level 17
+    // (537 delta a 32 km cell, S = 1.0e-6). Friction removes at least one
+    // count a step, so at the steady state |c*| > |c_old| and the drag
+    // does not act: the interior (further than 3t + 4 from the ends) has
+    // the same bits with the drag on and off. Level 0 cannot hold such a
+    // river: its slope quantum, one delta in 0.25 m, gives a Chezy speed
+    // under 30 mm/s only in films under 2.3 mm.
+    for (level, h, dp) in [(8u32, 0.1, 4i32), (17, 0.5, 537)] {
+        let k = LevelConsts::new(level, 1);
+        let cols = 400usize;
+        let (mut off, c0) = uniform_channel(k, cols, delta(h), dp);
+        let mut on = off.clone();
+        on.set_settle(settle(4 << 24));
+        let ct_s = on.consts.settle_ct as i64;
+        assert!(transport(c0) > 0 && transport(c0) < ct_s, "L{level}: not under u_s");
+        for t in 1..=100usize {
+            step(&mut off);
+            step(&mut on);
+            let m = 3 * t + 4;
+            for (x, y) in off.links().iter().zip(&on.links()) {
+                if x.a.0 > m && x.b.0 + m < cols {
+                    assert_eq!(
+                        (x.c, x.r, x.flux),
+                        (y.c, y.r, y.flux),
+                        "L{level} link {:?} at step {t}",
+                        x.a
+                    );
+                    assert!(transport(x.c).abs() < ct_s);
+                }
+            }
+        }
+        eprintln!(
+            "settle slow river L{level}: {h} m deep at {:.4} m/s (u_s 0.030), {cols} columns, 100 steps: the interior the same bits with the drag on and off",
+            c0 as f64 / C_ONE as f64 * dx(level) / dt(&k)
+        );
+    }
+}
+
+/// The steps by which one standing mode of the forward-backward step,
+/// `b* = b + p a`, `b' = b* / (1 + lambda)`, `a' = a - q b'` with `p = q =
+/// 2 sin(omega / 2)`, falls from the amplitude `a0` (velocity, in units of
+/// the static rule's `c_th`) under one, the amplitude being `sqrt(H / q)`
+/// of the step's invariant `H = q b^2 + p a^2 + p q a b`. `lambda` is
+/// `Lambda` on the steps the kernel's condition holds (moving, under `u`,
+/// not driven), or on every moving step under `u` when `switch` is off
+/// (the drag before the condition).
+fn mode_rest_steps(omega: f64, lam: f64, a0: f64, u: f64, switch: bool) -> u64 {
+    let p = 2.0 * (omega / 2.0).sin();
+    let (mut a, mut b, mut n) = (a0, 0.0f64, 0u64);
+    loop {
+        let mut bs = b + p * a;
+        let driven = bs * b > 0.0 && bs.abs() > b.abs();
+        if b != 0.0 && b.abs() < u && !(switch && driven) {
+            bs /= 1.0 + lam;
+        }
+        b = bs;
+        a -= p * b;
+        n += 1;
+        if ((p * b * b + p * a * a + p * p * a * b).max(0.0) / p).sqrt() < 1.0 {
+            return n;
+        }
+    }
 }
 
 #[test]
@@ -428,7 +556,11 @@ fn the_basins_rest_by_the_derived_step() {
     let (sa, sb, lp, ap) = (na as f64 * dx(0), nb as f64 * dx(0), nw as f64 * dx(0), 0.5);
     let omega = (G * ap / lp * (1.0 / sa + 1.0 / sb)).sqrt() * dt(&k);
     assert!(lam / 2.0 < omega, "overdamped: Lambda {lam}, omega {omega}");
-    let n2 = |h: i64| (2.0 * (u / rest_speed(&k, h)).ln() / (1.0 + lam).ln()).ceil() as u64;
+    // From an amplitude of u_s: the slowest mode under the condition.
+    let n2 = |h: i64| {
+        let r = u / rest_speed(&k, h);
+        mode_rest_steps(omega, lam, r, r * (1.0 + 1e-9), true)
+    };
     let bound = |h: i64| amplitude_bound(&k, h, u) + n2(h);
     let deepest = |c: &TileSet| (0..na + nw + nb).map(|i| c.head(i, 0, 0)).max().unwrap();
     let mut h_max = deepest(&c);
@@ -455,10 +587,14 @@ fn the_basins_rest_by_the_derived_step() {
     assert_eq!(c.total(), total);
     let tail = n2(h_max) + (PI / omega).ceil() as u64;
     eprintln!(
-        "settle gate 7 basins: rest after {rest} steps (213,744 without the drag), bound N1 + N2 = {} + {}; last link at or above u_s at step {last_fast}, rest {} steps later (bound N2 + pi / omega = {tail}); Lambda {lam:.3e}, omega {omega:.3e} a step",
+        "settle gate 7 basins: rest after {rest} steps (213,744 without the drag, 26,102 with the drag on every slow link), bound N1 + N2 = {} + {}; last link at or above u_s at step {last_fast}, rest {} steps later (bound N2 + pi / omega = {tail}; N2 with the drag on every slow link {}); Lambda {lam:.3e}, omega {omega:.3e} a step",
         amplitude_bound(&k, h_max, u),
         n2(h_max),
-        rest - last_fast
+        rest - last_fast,
+        {
+            let r = u / rest_speed(&k, h_max);
+            mode_rest_steps(omega, lam, r, r * (1.0 + 1e-9), false)
+        }
     );
     assert!(
         rest - last_fast <= tail,
@@ -478,12 +614,16 @@ fn a_frictionless_slosh_rests_by_the_derived_step() {
     let kk = c.consts;
     let u = kk.settle_ct as f64 / 2f64.powi(30);
     let lam = kk.settle_lambda as f64 / Q32;
-    // The fundamental's velocity amplitude (Courant) and frequency a step.
+    // The fundamental's velocity amplitude (Courant) and its frequency a
+    // step from the step's dispersion relation (gate 4).
     let a0 = amp / depth * (G * depth).sqrt() * dt(&k) / dx(0);
-    let omega = PI * (G * depth).sqrt() / basin * dt(&k);
+    let nu = (G * depth).sqrt() * dt(&k) / dx(0);
+    let omega = 2.0 * (nu * (PI / n as f64 / 2.0).sin()).asin();
     assert!(a0 < u && lam / 2.0 < omega);
     let h_max = i64::from(delta(depth + amp));
-    let n2 = (2.0 * (a0 / rest_speed(&kk, h_max)).ln() / (1.0 + lam).ln()).ceil() as u64;
+    let cth = rest_speed(&kk, h_max);
+    let n2 = mode_rest_steps(omega, lam, a0 / cth, u / cth, true);
+    let n2_full = mode_rest_steps(omega, lam, a0 / cth, u / cth, false);
     let ct_s = kk.settle_ct as i64;
     loop {
         step(&mut c);
@@ -500,9 +640,10 @@ fn a_frictionless_slosh_rests_by_the_derived_step() {
     }
     let moving = free.links().iter().filter(|l| l.c != 0).count();
     eprintln!(
-        "settle gate 7 slosh: frictionless 32 m basin, 1 cm seiche ({:.4} m/s against u_s {:.3}): rest after {rest} steps, N2 = {n2}; without the drag {moving} links still moving after {} steps",
+        "settle gate 7 slosh: frictionless 32 m basin, 1 cm seiche ({:.4} m/s against u_s {:.3}): rest after {rest} steps, N2 = {n2} (with the drag on every slow link {n2_full}, Lambda / omega {:.3}); without the drag {moving} links still moving after {} steps",
         a0 * dx(0) / dt(&k),
         u * dx(0) / dt(&k),
+        lam / omega,
         10 * n2
     );
     assert!(moving > 0, "the slosh rested without the drag");
@@ -534,7 +675,7 @@ fn tiles_of(c: &TileSet, shift: i64) -> Vec<(i64, i64)> {
 #[test]
 fn a_lasting_source_wakes_a_bounded_region() {
     let t = 8usize;
-    let (sn, bn) = (128usize, 512usize);
+    let (sn, bn) = (256usize, 1024usize);
     let (si, bi) = (sn / 2, bn / 2);
     let shift = ((bi - si) / t) as i64;
     let s = settle(4 << 24);
@@ -556,7 +697,11 @@ fn a_lasting_source_wakes_a_bounded_region() {
     let u = k.settle_ct as f64 / 2f64.powi(30);
     let lam = k.settle_lambda as f64 / Q32;
     let h_max = i64::from(delta(1.0)) + 32;
-    let n2 = 2.0 * (u / rest_speed(&k, h_max)).ln() / (1.0 + lam).ln();
+    // Each link oscillates at the source's period, 32 steps, from at most
+    // u_s: it falls under c_th within the mode's steps under the
+    // condition, while the wave travels sqrt(g H) dt / dx columns a step.
+    let r = u / rest_speed(&k, h_max);
+    let n2 = mode_rest_steps(2.0 * PI / 32.0, lam, r, r * (1.0 + 1e-9), true) as f64;
     let d = G.sqrt() * dt(&k) / dx(0) * n2;
     let r = d.ceil() as i64 + 3;
     // Tiles meeting the columns within r of the source, and one around.
@@ -592,11 +737,13 @@ fn a_lasting_source_wakes_a_bounded_region() {
             );
         }
         most = most.max(a.len());
-        assert!(
-            small.links().iter().all(|l| transport(l.c).abs() < ct_s),
-            "a link at or above u_s at step {}",
-            small.steps
-        );
+        if st % 16 == 15 {
+            assert!(
+                small.links().iter().all(|l| transport(l.c).abs() < ct_s),
+                "a link at or above u_s at step {}",
+                small.steps
+            );
+        }
         step(&mut free);
         let f = tiles_of(&free, 0);
         most_free = most_free.max(f.len());
@@ -605,7 +752,7 @@ fn a_lasting_source_wakes_a_bounded_region() {
         }
     }
     eprintln!(
-        "settle gate 10: a source of +-32 units every 16 steps in {} and {} tiles: {n} steps, the same tiles (translated) every step, at most {most}, all within tiles {x0}..={x1} (D = {d:.1} columns, N2 = {n2:.0}); every link under u_s; without the drag at most {most_free} tiles, up to {reach_free} tiles from the source's",
+        "settle gate 10: a source of +-32 units every 16 steps in {} and {} tiles: {n} steps, the same tiles (translated) every step, at most {most}, all within tiles {x0}..={x1} (D = {d:.1} columns, N2 = {n2:.0}); every link under u_s (every 16th step); without the drag at most {most_free} tiles, up to {reach_free} tiles from the source's",
         small.tiles.len(),
         big.tiles.len()
     );

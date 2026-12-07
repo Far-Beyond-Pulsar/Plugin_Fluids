@@ -307,9 +307,14 @@ fn the_two_forms_of_the_factor_agree() {
 /// The law is odd in the velocity: the mirrored link (sides swapped, every
 /// velocity and flux negated) gives the negated velocity, bit for bit, with
 /// friction at the series and the reciprocal forms, and with the settle
-/// drag (KERNEL.md section 7) off and on (it reads `|c_old|`). With the
-/// drag on, each link from rest stays on its low branch, at about `g S / R`
-/// (10, 10 and 1 mm/s), under the settle speed of 30 mm/s.
+/// drag (KERNEL.md section 7) off and on (it reads `|c_old|` and compares
+/// `|c*|` with it). The head drives the link for 1,000 steps, is level for
+/// 4,000, then turns against it for 1,000. Level, the link coasts and
+/// friction slows it under the settle speed, where the drag acts (at level
+/// 8, Chezy's `c / (1 + kappa c t)` takes about 2,500 steps from 1.8 m/s to
+/// 30 mm/s); turned, the flow reverses. A reversal alone may not show the
+/// drag: at level 8 one step's head term is larger than the settle speed,
+/// so the reversing link is never both under it and decelerating.
 #[test]
 fn friction_is_mirror_symmetric() {
     for ((level, n, h, s), drag) in CASES.into_iter().flat_map(|c| [(c, Settle::OFF), (c, settle(1 << 24))]) {
@@ -318,12 +323,18 @@ fn friction_is_mirror_symmetric() {
         let dp = (s * dx(level) / DELTA).round() as i64;
         let r = friction_factor(CHEZY);
         let mut c = 0i64;
-        for step in 0..2000 {
+        let mut dragged = 0;
+        for step in 0..6000 {
+            let (ha, hb) = match step {
+                0..1000 => (hd + dp, hd),
+                1000..5000 => (hd, hd),
+                _ => (hd, hd + dp),
+            };
             let l = LinkIn {
                 zf: 0,
                 zc: i32::MAX,
-                a: Side::open((hd + dp) as i32, 0),
-                b: Side::open(hd as i32, 0),
+                a: Side::open(ha as i32, 0),
+                b: Side::open(hb as i32, 0),
                 c,
                 r: 0,
                 flux: 0,
@@ -339,7 +350,9 @@ fn friction_is_mirror_symmetric() {
             };
             let (x, y) = (momentum_keep(&l, &k), momentum_keep(&m, &k));
             assert_eq!((x.0, x.1), (-y.0, y.1), "L{level} {drag:?} step {step}");
+            dragged += usize::from(x != momentum_keep(&l, &LevelConsts::new(level, n)));
             c = x.0;
         }
+        assert_eq!(dragged > 0, drag != Settle::OFF, "L{level}: the drag must act when on");
     }
 }

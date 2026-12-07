@@ -331,9 +331,11 @@ too short for that ring, not a state that never rests.
 has two parts:
 - Friction alone takes every amplitude under the settle speed `u_s` by
   the bound above with `c_th` replaced by `u_s`, `N1`.
-- From there every link is under `u_s` and every mode decays by `(1 +
-  Lambda)^(-1/2)` a step while underdamped. An amplitude `A` falls under
-  `c_th` within `N2 = 2 ln(A / c_th) / ln(1 + Lambda)` steps.
+- From there every link is under `u_s`. A linear mode is dragged on its
+  decelerating steps, so its amplitude falls by about `(1 +
+  Lambda)^(-1/4)` a step, half the rate of a drag on every step. `N2` is
+  the step count of the mode's exact 2 x 2 map with that switch
+  (section 7, "Oscillations") from `u_s` to `c_th`.
 
 So rest comes by `N1 + N2`. After the last step with a link at or above
 `u_s`, rest comes within `N2 + pi / omega`: the amplitude is at most `u_s`
@@ -341,17 +343,20 @@ once the velocity has peaked, within half the slowest period.
 
 `tests/settle.rs` measures:
 - Gate 6's basins at 30 mm/s and a quarter a second (`Lambda = 2.1e-3`,
-  the slowest mode's `omega = 8.3e-3` a step) rest at step 26,102, against
+  the slowest mode's `omega = 8.3e-3` a step) rest at step 34,922, against
   213,744 without the drag:
-  - bound `N1 + N2` = 4,792,983 + 5,072;
-  - the last fast link is at step 24,868, rest 1,234 steps later
-    (bound 5,453).
+  - bound `N1 + N2` = 4,788,755 + 10,552 (a drag on every slow step
+    would give `N2` = 5,129);
+  - the last fast link is at step 32,692, rest 2,230 steps later
+    (bound 10,933).
 - A frictionless 32 m basin with a 1 cm seiche (22 mm/s, under `u_s`
-  from the start) rests at step 1,902 (`N2` = 2,288). Without the drag it
-  still moves after 22,880 steps.
+  from the start, `Lambda / omega` = 0.575) rests at step 3,704 (`N2` =
+  5,074; 2,361 with the drag on every slow step). Without the drag it
+  still moves after 50,740 steps.
 
-`N1` stays loose for the reasons given above. `N2` is close because the
-decay under `u_s` is exact for linear modes.
+`N1` stays loose for the reasons given above. `N2` is an upper count: the
+measured rests come sooner, since the static rule and friction also act
+and the modes the drag leaves behind are not all the slowest one.
 
 **Stiction at turning points.** The rule is local, so it cannot tell a
 region that is flat to one unit at the turning point of a resolved wave
@@ -576,9 +581,30 @@ form; gate 6 asserts it.
 
 ```
 c' = c* / (1 + kappa |c_old| + lambda)
-lambda = Lambda   while |c_old| < u_s
+lambda = Lambda   while 0 < |c_old| < u_s and the link is not driven
 lambda = 0        otherwise
+driven: c* has c_old's sign and |c*| > |c_old|
 ```
+
+with `c*` the velocity after gravity, advection and the clamp, before
+friction.
+
+*What it is for.* The drag removes residual motion. That is a link
+coasting with no driving head, or against one: the decelerating half of an
+oscillation, or a current left in flat water. A link the head drives is
+never touched. That covers a river from rest, a steady slow river, and a
+film draining down a slope. Gravity adds in the direction of motion before
+friction removes, so `|c*| > |c_old|` on every step of such a link, at any
+speed and from rest.
+
+*The condition before this one.* The first law built took `lambda =
+Lambda` at every speed under `u_s`, `c_old = 0` included. A flow from rest
+then settled at `g S / R` whenever that was under `u_s`. At `u_s` = 30
+mm/s that froze every slope under 0.31 % at `R` = 1/s, and under 1.2 % at
+4/s, which includes lowland rivers (slopes 1e-4 to 1e-3). It also had a
+second fixed point above `u_s` (a two-speed band). Both are gone. A
+driven link only ever sees the drag-off law, so under steady forcing
+there is one fixed point, Chezy's.
 
 *Settings.* The settle speed `u_s` and the rate `R` (`Lambda = R dt`)
 belong to the tile set (`units::Settle { speed_um_s, rate }`,
@@ -608,15 +634,19 @@ At one substep and a rate of one a second, `Lambda` is 1/60 at level 0,
 where one step is minutes long. The form is a division, stable for any
 `Lambda`: it only shrinks `|c|`.
 
-*Integer form.* `x = tau + Lambda` (Q32, saturating at 2^62) goes through
-the factor and the decrement of friction: `c' = c* - sign(c*) ceil(|c*|
-W(x) / 2^32)`. Nothing else changes. The test reads the old transport
-velocity that friction reads, so the drag is a pure function of the
-state before the step.
+*Integer form.* The test is exact on the Q62 values:
+`(c* ^ c_old) >= 0 && |c*| > |c_old|` is "driven". Together with `c_old !=
+0` and `|c_t,old| < settle_ct` it selects `Lambda` or 0.
+`x = tau + Lambda` (Q32, saturating at 2^62) goes through the factor and
+the decrement of friction: `c' = c* - sign(c*) ceil(|c*| W(x) / 2^32)`.
+Nothing else changes. Every input is the link's own state before the
+step, so the drag is a pure function of the window. It is symmetric
+under negation, since the test compares signs and magnitudes.
 
 It costs, a link:
-- one compare and one select when off;
-- one add and one minimum when on.
+- the speed compare and a select when off;
+- the compare of `c*` with `c_old` when on;
+- an add and a minimum on the links it acts on.
 
 A frictionless liquid (`kappa = 0`) takes `x = Lambda`.
 
@@ -628,74 +658,83 @@ by less than `2^64 2^e / (D (D - 2^e)) + 4 (x >> e) / 2^30 + 1` counts,
 at most 15. Relative to the result `c* / (1 + x)` that is `15 (1 + x) /
 2^32`: under 8e-6 at `Lambda` = 2,185.
 
-*At `c_old = 0`.* The drag acts there and friction does not (`tau` reads
-`|c_old|`). A link the static rule stopped, or one starting from rest, is
-the slowest link there is. If the drag skipped it, every restart from
-rest would take its first step undamped. With the drag, a link the static
-rule zeroes every few steps under a small residual force is damped on
-every restart.
+*At `c_old = 0`.* No drag acts: any motion from rest is acceleration.
+A restart is damped from its first decelerating step.
 
 *Properties.*
-- The drag only shrinks `|c|` and never reverses a flow. It is odd in
-  the velocity, so a mirrored link gives the negated result
-  (`friction_is_mirror_symmetric` runs with it on).
-- Above `u_s` it is exactly absent: the same bits as with the drag off.
-- The decrement carries the factor's error (section "Error") at `x`.
-- Below `u_s` and away from the static rule, a link with no forcing
-  decays as `(1 + Lambda)^-n`. A linear mode of the forward-backward
-  step has a matrix of determinant `1 / (1 + Lambda)`, so its amplitude
-  falls by `(1 + Lambda)^(-1/2)` a step, exactly, while it is
-  underdamped (`Lambda / 2` under its `omega` a step).
+- **No flow is reversed.** The drag only shrinks `|c|` and never reverses
+  a flow. A mirrored link gives the negated result:
+  `friction_is_mirror_symmetric` runs with the drag on, through a
+  deceleration and a reversal.
+- **Absent above `u_s`, at rest and on a driven link.** In those cases
+  the result is the same bits as with the drag off.
+- **Steady states are kept.** At a steady state with friction, `c' =
+  c_old` and friction removed at least one count (the decrement is at
+  least 1), so `|c*| = |c_old| + dec > |c_old|`: the link is driven. So
+  every steady state of the drag-off law is one of the drag-on law,
+  uniform or not. Under steady forcing the condition cannot alternate:
+  - with any positive forcing in the direction of motion it is false on
+    every step;
+  - with none (`c* = c_old`), it is true on every step;
+  - against the motion, it is true until the flow reverses, then false.
+- **Coasting decays geometrically.** A coasting link (`c* = c_old`)
+  decays as `c_old / (1 + Lambda)^k` (plus friction) to the static rule.
+
+*Oscillations.* A linear standing mode is dragged on its decelerating
+steps only. For one mode of the forward-backward step the condition is
+the same at every link: the velocity is one shape times one number, and
+the drag divides that number. So the mode's 2 x 2 map with the switch,
+`b* = b + p a`, `b' = b* / (1 + lambda)`, `a' = a - q b'`, is exact for
+it.
+- **The rate.** The energy falls at half the full drag's rate, to first
+  order in `Lambda / omega`. The decelerating steps are half of each
+  period, and `c^2` is symmetric about the peak. So the amplitude falls
+  by about `(1 + Lambda)^(-1/4)` a step.
+- **The map's step counts**, against the drag on every slow step: 2.01
+  times at `Lambda / omega = 0.01`, 2.03 at 0.1, 2.11 at 0.25, 2.19 at
+  0.5 and 2.27 at 1. The damping shortens the decelerating quarter, so
+  the ratio grows.
+- **The steps to rest.** Tests use the map's step count from an
+  amplitude `A` to the static rule's `c_th`, in place of `N2 = 2 ln(A /
+  c_th) / ln(1 + Lambda)`.
 
 *What it gives up.* These are stated here so that a plugin choosing the
 settings knows them.
 
-- **The steady speed under `u_s`.** With heads held, the drag's fixed
-  point solves `kappa c^2 + Lambda c = G'`. In physical units, a steady
-  flow under the settle speed runs at `g S / (R + g |u| / (C^2 h))`, not
-  at Chezy's `C sqrt(h S)`. At `R` = 1/s a 1 m deep channel on a slope of
-  `1e-3` runs at 10 mm/s instead of 1.25 m/s. Seeps and creeping films
-  are slowed, by design.
-- **The two-speed band.** Chezy's speed `c_h = sqrt(G' / kappa)` holds at
-  or above `u_s`, and the drag's `c_l` under it. When `c_l < u_s <= c_h`,
-  that is when the driving acceleration `g S` lies between `g u_s^2 /
-  (C^2 h)` and `R u_s + g u_s^2 / (C^2 h)`, both are fixed points. A
-  flow that starts from rest stays at `c_l`, and one that arrives fast
-  stays at `c_h`. A slope steeper than `(R u_s + g u_s^2 / (C^2 h)) / g`
-  starts flowing from rest, and a gentler one does not:
-  - 0.31 % at `R` = 1/s and `u_s` = 30 mm/s;
-  - 1.2 % at 4/s.
-
-  The band is level-independent in physical units (`G'` and `Lambda` both
-  scale with `dt`).
-
-  A link with held forcing does not alternate between the branches while
-  `tau_s = kappa u_s <= 1`:
-  - The low map `(c + G') / (1 + kappa c + Lambda)` is increasing
-    (`kappa G' <= tau_s^2 + tau_s Lambda < 1 + Lambda` inside the band).
-    It maps `[0, u_s)` into itself when `c_l < u_s`.
-  - The high map `(c + G') / (1 + kappa c)` is increasing when `kappa G'
-    < 1`, and maps `[u_s, inf)` into itself when `c_h >= u_s`. Otherwise
-    it stays above `1 / kappa >= u_s`.
-
-  When `tau_s > 1` (a shallow film at a coarse level: `kappa` grows as
-  `2^L / h`), the high map is decreasing. Its iterate can overshoot under
-  `u_s`, where the drag acts, and alternate. This is derived only, not
-  tested.
-- **What fast waves lose.** A wave of velocity amplitude `A > u_s` passes
-  through `|c| < u_s` twice a period, and the drag acts there. With
-  `Lambda << 1` it loses `8 R u_s^3 / (3 A^3 omega)` of its energy a
-  period (`omega` in rad/s). Chezy's own loss is `16 kappa A / (3
-  omega_step)`, so the ratio is `Lambda u_s^3 / (2 kappa A^4)`. For a
-  0.3 m/s wave in 1 m of water at level 0 that is under 1e-4.
-
-  With `Lambda >= 1`, the drag is overdamped across the band. A wave
-  crosses zero only if its acceleration there, `A omega`, exceeds `R
-  u_s` (plus the friction term). Otherwise it stops at its first zero
-  crossing: a gentle swell at a coarse level does not oscillate.
-
-  Waves under `u_s` decay as linear modes, by `(1 + Lambda)^(-1/2)` a
-  step.
+- **Driven flow is never slowed.** That includes the steady speed under
+  `u_s`: a river at 1e-4 or 1e-3 from rest, a slow uniform river, and a
+  film on a slope all keep the drag-off bits for the whole run.
+- **What is still slowed** is motion that decelerates while under
+  `u_s`:
+  - Oscillations under `u_s` decay at about half the full drag's rate,
+    as above.
+  - A current with no driving head decays as `(1 + Lambda)^-k`.
+  - A flow whose forcing drops (an inflow that stops, a river whose
+    head falls) is slowed on each decelerating step while under `u_s`.
+    It cannot be held below its new steady speed. Below that speed the
+    link is driven again, so the drag stops. It only speeds the approach
+    from above.
+  - A non-uniform flow whose advection makes `|c*| < |c_old|` (a river
+    widening and slowing downstream) is not slowed in its steady state.
+    There friction's decrement keeps `|c*| > |c_old|`, as above. While
+    it settles from above, it is slowed by at most `Lambda |c|` a step.
+  - A frictionless liquid has no steady flow under `u_s` except at zero
+    forcing, which is coasting, so it is slowed.
+- **Fast waves.** A wave of velocity amplitude `A > u_s` passes through
+  `|c| < u_s` twice a period. The drag acts on its decelerating side of
+  the zero crossing only, before the velocity reverses. With `Lambda <<
+  1` it loses `4 R u_s^3 / (3 A^3 omega)` of its energy a period (`omega`
+  in rad/s), half of the earlier law's.
+- **Overdamped reversals.** With `Lambda >= 1` the drag is overdamped on
+  those steps. A wave decelerating through `u_s` is cut almost to rest
+  on its first dragged step, then driven again by the head. A gentle
+  swell at a coarse level loses most of its energy each half period.
+- **Shallow films at coarse levels** (`kappa u_s > 1`: `kappa` grows as
+  `2^L / h`). Friction's own map is decreasing there, and its iterate
+  alternates around Chezy's speed. The forcing is still positive on
+  every step, so the drag never acts and nothing alternates because of
+  it. Tested: a 1 cm film at level 17, `kappa u_s` = 80, with 25
+  crossings of its fixed point, keeps the drag-off bits.
 
 *Gates* (`tests/settle.rs`; gates 1, 5 and mirror symmetry run again with
 the drag on in `gate1_lake_at_rest.rs`, `gate5_order.rs`, `friction.rs` and
@@ -703,14 +742,15 @@ the drag on in `gate1_lake_at_rest.rs`, `gate5_order.rs`, `friction.rs` and
 
 | Gate | Expected (derived) | Measured (release) |
 |---|---|---|
-| Off is off | `Settle::default()` and every hash recorded before the drag unchanged | every hash in `state_hash.rs` and `state_hash_components.rs` unchanged; a channel with `Settle::default()` set the same bits as one never set |
-| Threshold | `|c_t| = settle_ct` the same bits as off, one count under it different | both, at levels 0, 8 and 17, Chezy 0 and 40 |
-| The law below `u_s` | every step within the factor's derived interval of `|c*| / (1 + tau + Lambda)`; rest within one step of the exact law's; frictionless at `Lambda` = 1/60 the same bits at levels 0, 8 and 17 | within the interval every step, worst 3.3e-9 of the quotient; rest at the exact law's step in every case (285, 283, 102, 3 and 1 steps); the same 285 velocities at every level |
-| `c_old = 0` | the drag acts, friction does not: `x = Lambda` | within the interval at every level, `Lambda` from 1/60 to 2,185 |
-| Above `u_s` | a channel at 0.88 m/s: every link further than `3 t + 4` from the ends the same bits, drag on and off | equal for 100 steps over 1,000 columns; 501 slow link-steps near the ends |
-| The band | 1 m deep, slope 1.46e-3, `R` = 4/s: from rest the low branch, `c_l` = 3.591 mm/s, never at or above `u_s`; from `c_h` = 1.531 m/s the same bits as off | 3.591 mm/s (off 2.1e-9, bound 1.7e-8), never above `u_s`; the high branch the same bits for 100,000 steps |
-| Rest | section 3: basins by `N1 + N2`, and by `N2 + pi / omega` after the last fast link; a frictionless slosh by `N2` | 26,102 (1,234 after the last fast link, bound 5,453); slosh 1,902 (`N2` = 2,288) |
-| Lake at rest, ledger, mirror, order | as without the drag | gate 1 bit-identical for 10,000 steps at levels 0 and 3; the ledger after every step of every test; mirror symmetry at levels 0, 8 and 17; gate 5's one-liquid and mixed scenes bit-identical over every tile size, order and thread count (56,708 and 38,262 slow moving link-steps) |
+| Off is off | every hash recorded before the drag unchanged; `Settle::default()` the same bits as never set | both |
+| Threshold | `|c_t| = settle_ct` the same bits as off, one count under it different, coasting | both, at levels 0, 8 and 17, Chezy 0 and 40 |
+| Coasting below `u_s` | every step within the factor's derived interval of `|c*| / (1 + tau + Lambda)`; rest within one step of the exact law's; frictionless at `Lambda` = 1/60 the same bits at levels 0, 8 and 17 | within the interval every step, worst 3.3e-9 of the quotient; rest at the exact law's step in every case (285, 283, 102, 3 and 1 steps); the same 285 velocities at every level |
+| `c_old = 0`; driven; held back | the same bits as off; the same bits; the drag by the law on the decelerated `c*` | all three, at every level, `Lambda` from 1/60 to 2,185 |
+| Above `u_s` | a channel at 0.88 m/s: every link further than `3 t + 4` from the ends the same bits, drag on and off | equal for 100 steps over 1,000 columns |
+| Driven from rest | slopes 1e-4, 1e-3, 1.46e-3 at 1 m, levels 0, 8, 17 (1e-4 is under one delta a cell at level 0), and a 1 cm film at level 17: the same bits as off every step to Chezy's steady state or two million steps; moving under `u_s` exactly when `g S dt` is | all equal, including 187 and 125 steps under `u_s` at level 0 and the film's 1,039 |
+| A steady slow river | uniform, under `u_s`, at the integer fixed point (level 8: 0.1 m, 24.7 mm/s; level 17: 0.5 m, 27.8 mm/s): the interior the same bits | equal for 100 steps |
+| Rest | section 3 | section 3 |
+| Lake at rest, ledger, mirror, order | as without the drag | gate 1 bit-identical for 10,000 steps at levels 0 and 3; the ledger after every step of every test; mirror symmetry through coasting and a reversal at levels 0, 8 and 17; gate 5's one-liquid and mixed scenes bit-identical over every tile size, order and thread count |
 | Skipping | the same bits | gate 1 of `skip.rs` with the drag: every scene, tile size and schedule |
 | A lasting source | section 10 | section 10 |
 
@@ -1051,9 +1091,11 @@ it ends with the settle drag, built in the kernel (section 7).
 - It is not linear friction at every speed. A linear term strong enough
   to settle a lake in seconds would exceed Chezy's rate at river speeds
   and slow rivers.
-- Flows above the settle speed are untouched, bit for bit, and slower
-  ones are slowed (section 7, "What it gives up").
-- Small motion decays exponentially down to the kernel's own rest rule.
+- Flows above the settle speed are untouched, bit for bit, and so is any
+  link the head drives, at any speed. Coasting and decelerating motion
+  under it is slowed (section 7, "What it gives up").
+- Small oscillations decay exponentially down to the kernel's own rest
+  rule.
   So a rested state is an exact fixed point, and exact skipping puts it
   to sleep with no threshold, island or held set. A far field under the
   rest band stays asleep beside a moving region.
@@ -1061,16 +1103,18 @@ it ends with the settle drag, built in the kernel (section 7).
   the step and the level's constants, so skipping stays exact.
 
 Measured with the drag at 30 mm/s and a quarter a second:
-- The basins sleep at step 26,102 instead of 213,744.
+- The basins sleep at step 34,922 instead of 213,744.
 - A lasting source (`settle.rs`, gate 10) wakes a bounded region. On a 1
   m flat lake the source adds or removes 32 units every 16 steps, with
   `R` = 4/s.
-  - Derived: the waves fall under `c_th` within `N2` = 146 steps, so
-    within `D = sqrt(g H) dt / dx N2` = 30.5 columns.
-  - Over 10,000 steps the tiles stepped lie within tiles 2 to 13 of the
-    128-column world (the region within `D + 3`, and one tile around).
-  - They are the same tiles, translated, as in a world of 16 times as
-    many tiles: at most 16 tiles. Every link stays under `u_s`.
+  - Derived: the waves fall under `c_th` within `N2` = 333 steps (the
+    mode map of section 7 at the source's frequency, `2 pi / 32` a step),
+    so within `D = sqrt(g H) dt / dx N2` = 69.5 columns.
+  - Over 10,000 steps the tiles stepped lie within tiles 5 to 26 of the
+    256-column world (the region within `D + 3`, and one tile around).
+  - They are the same tiles, translated, as in a 1,024-column world (16
+    times as many tiles): at most 30 tiles. Every link stays under `u_s`
+    (checked every 16th step).
   - Without the drag, up to 82 tiles step, reaching 5 tiles from the
     source. The quantisation, not the friction, stops that run's waves.
 
@@ -1078,7 +1122,7 @@ Measured with the drag at 30 mm/s and a quarter a second:
 
 | Gate | Expected (derived) | Measured (release) |
 |---|---|---|
-| 1. Same bits, skipping on and off | equal state hashes every step (section 10's induction); the basins asleep at exact rest | equal for gate 5's one-liquid and mixed scenes, the dam break, the slosh and the basins (to exact rest and on: 196,000 steps, 214,700 since the series factor; with the settle drag on, 27,100), tiles of 4, 7 and 32, four schedules each, with the drag off and on; tile steps 35-70 % of all in the dam break, 85.1 / 89.3 / 99.6 % in the basins (to 214,700 steps; 91.6 / 97.1 / 99.5 % to 196,000 before the series factor) |
+| 1. Same bits, skipping on and off | equal state hashes every step (section 10's induction); the basins asleep at exact rest | equal for gate 5's one-liquid and mixed scenes, the dam break, the slosh and the basins (to exact rest and on: 196,000 steps, 214,700 since the series factor; with the settle drag on, 35,900), tiles of 4, 7 and 32, four schedules each, with the drag off and on; tile steps 35-70 % of all in the dam break, 85.1 / 89.3 / 99.6 % in the basins (to 214,700 steps; 91.6 / 97.1 / 99.5 % to 196,000 before the series factor) |
 | 2. Rest costs nothing | one step of every tile that holds anything, then 0 | every scene (Heat tiles included): one step each, then 0 tile steps for 10,000 steps |
 | 3. Cost follows what is awake | a translated scene steps the translated tiles | the same translated tiles for all 67 steps |
 | 4. Wake bound, sleep again | tiles of step `k` within one tile of `3 (k - 1)` columns; asleep by section 3's bound | bound held every step; asleep after 4,462 steps (bound 174,816,711; 4,511 and 171,859,241 before the series factor); at most 39 of 48 tiles |

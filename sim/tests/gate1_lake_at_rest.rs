@@ -13,8 +13,8 @@
 //! So every velocity stays 0, every flux 0, and the amounts never change.
 //!
 //! With the settle drag on (KERNEL.md section 7) the same holds: the drag
-//! only divides a nonzero `c*`. On a link between open segments `c*` is 0;
-//! on a cave's link it is under the band, and dividing it keeps it under.
+//! acts only on a link whose old velocity is not zero, and every velocity
+//! here stays zero.
 
 mod common;
 use common::*;

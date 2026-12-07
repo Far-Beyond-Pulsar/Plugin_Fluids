@@ -60,9 +60,10 @@ pub fn friction_factor(chezy: u32) -> u64 {
 }
 
 /// The settle drag's two settings (KERNEL.md section 7, "The settle
-/// drag"), authored in integer physical units: while a link is slower than
-/// `speed_um_s` (micrometres a second) its velocity is also divided by
-/// `1 + rate dt`, `rate` in parts per 2^24 a second (SUBSTANCES.md 2.5).
+/// drag"), authored in integer physical units: while a link is moving,
+/// slower than `speed_um_s` (micrometres a second) and not driven (not
+/// accelerated in its direction of motion), its velocity is also divided
+/// by `1 + rate dt`, `rate` in parts per 2^24 a second (SUBSTANCES.md 2.5).
 /// Zero in either is off, the default. The crate ships no values.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Settle {
