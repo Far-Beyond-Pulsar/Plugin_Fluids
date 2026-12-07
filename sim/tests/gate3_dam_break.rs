@@ -16,7 +16,9 @@
 //!   `h0`.
 //! - Substeps keep the Courant number of the fastest characteristic
 //!   (`|u| + sqrt(g h)`, at most `2 sqrt(g h0)` at Ritter's front) the same
-//!   at every resolution (KERNEL.md section 4): n = 4, 2, 1.
+//!   at every resolution (KERNEL.md section 4). A level's step is
+//!   `2^L / (60 n)` s on cells of `2^(L - 2)` m, so `dt / dx = 1 / (15 n)` at
+//!   every level and n = 4 at all three.
 
 mod common;
 use common::*;
@@ -71,10 +73,10 @@ struct Run {
 }
 
 fn run(level: u32, substeps: u32, hr: f64, front_level: f64) -> Run {
-    let k = LevelConsts::new(level, substeps, None);
+    let k = LevelConsts::new(level, substeps);
     let h = dx(level);
     let n = (LENGTH / h) as usize;
-    let mut c = channel(k, n, |_| 0.0, |x| if x < DAM { H0 } else { hr });
+    let mut c = channel(k, &water(0), n, |_| 0.0, |x| if x < DAM { H0 } else { hr });
     let steps = (T_END / dt(&k)).round() as u64;
     for _ in 0..steps {
         step(&mut c);
@@ -115,7 +117,7 @@ fn run(level: u32, substeps: u32, hr: f64, front_level: f64) -> Run {
 }
 
 fn check(name: &str, hr: f64, front_level: f64, h_level: f64) {
-    let runs: Vec<Run> = [(2, 1), (1, 2), (0, 4)]
+    let runs: Vec<Run> = [(2, 4), (1, 4), (0, 4)]
         .iter()
         .map(|&(l, n)| run(l, n, hr, front_level))
         .collect();
