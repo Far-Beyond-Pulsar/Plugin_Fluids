@@ -1,4 +1,4 @@
-//! The substance table (SUBSTANCES.md sections 2 to 5): a project's
+//! The substance table (SUBSTANCES.md sections 2, 3 and 8): a project's
 //! substances, transitions and reactions, authored in integer SI sub-units,
 //! validated and compiled once. No code names a substance: every row is data.
 
@@ -532,7 +532,7 @@ impl Table {
 
 /// Refuses a set of processes that can all run at one temperature and lead
 /// back to where they started: mass would cycle for ever without any
-/// energy put in (SUBSTANCES.md 5.3). The active set is constant between
+/// energy put in (SUBSTANCES.md 8.3). The active set is constant between
 /// consecutive thresholds, so each threshold and each gap between them is
 /// tested once. Tag conditions are taken as met (the conservative side).
 fn find_cycles(processes: &[Process], errors: &mut Vec<TableError>) {

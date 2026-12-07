@@ -46,7 +46,12 @@ fn frictionless_scenes_keep_their_bits() {
         gate5_scene(LevelConsts::new(0, 2), &w, 32),
         400,
         100,
-        &["0377d5cadfc8abe7", "cf172b72d3af33e8", "2f3fd8ff1619fcbb", "c16effa9a98c94b7"],
+        &[
+            "0377d5cadfc8abe7",
+            "cf172b72d3af33e8",
+            "2f3fd8ff1619fcbb",
+            "c16effa9a98c94b7",
+        ],
     );
     for level in [0u32, 3] {
         check(
@@ -75,14 +80,26 @@ fn frictionless_scenes_keep_their_bits() {
     let pi = std::f64::consts::PI;
     check(
         "slosh_res",
-        channel(LevelConsts::new(0, 1), &w, 128, |_| 0.0, |x| 2.0 + 0.01 * (pi * x / 32.0).cos()),
+        channel(
+            LevelConsts::new(0, 1),
+            &w,
+            128,
+            |_| 0.0,
+            |x| 2.0 + 0.01 * (pi * x / 32.0).cos(),
+        ),
         3000,
         1000,
         &["1462a2c9903c59a3", "c8fd83088b432668", "ccdaf710d1257acf"],
     );
     check(
         "slosh_lin",
-        channel(LevelConsts::new(0, 2), &w, 128, |_| 0.0, |x| 20.0 + 0.25 * (pi * x / 32.0).cos()),
+        channel(
+            LevelConsts::new(0, 2),
+            &w,
+            128,
+            |_| 0.0,
+            |x| 20.0 + 0.25 * (pi * x / 32.0).cos(),
+        ),
         3000,
         1000,
         &["c5a0c59cf97ad096", "3c2643b8082ff3c4", "b6b903cd65a21a2b"],

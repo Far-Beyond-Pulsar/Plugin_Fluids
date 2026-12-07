@@ -1,5 +1,5 @@
 //! Substance gate 6: table validation. Each class of bad row is refused,
-//! and the error names the row and the reason (SUBSTANCES.md section 2).
+//! and the error names the row and the reason (SUBSTANCES.md section 8.3).
 //! Each case starts from the valid sample table and breaks one thing.
 
 mod common;

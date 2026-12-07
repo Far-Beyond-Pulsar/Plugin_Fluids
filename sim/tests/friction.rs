@@ -116,9 +116,16 @@ fn one_link_settles_at_the_normal_velocity() {
         eprintln!(
             "friction L{level}: c = {c:.9e} Courant ({:.6} m/s) after {steps} steps; fixed point {cs:.9e} (off {dfix:.2e}, bound {eps_c:.2e}); physical C sqrt(h S) {want:.9e} (off {dphys:.2e}, bound {eps:.2e}){}",
             c * dx(level) / dt(&k),
-            if hi > 0.0 { format!("; cycle over {} counts", hi - lo) } else { String::new() }
+            if hi > 0.0 {
+                format!("; cycle over {} counts", hi - lo)
+            } else {
+                String::new()
+            }
         );
-        assert!(dfix <= eps_c, "L{level}: {dfix:e} from the fixed point, bound {eps_c:e}");
+        assert!(
+            dfix <= eps_c,
+            "L{level}: {dfix:e} from the fixed point, bound {eps_c:e}"
+        );
         assert!(dphys <= eps, "L{level}: {dphys:e} from C sqrt(h S), bound {eps:e}");
     }
 }
@@ -138,7 +145,16 @@ fn a_sloped_channel_keeps_the_normal_velocity() {
                 vec![SegmentSpec::open(bed, i64::from(hd))]
             })
             .collect();
-        let mut c = TileSet::with_tile(&GridSpec { nx: cols, ny: 1, columns }, k, &f, 32);
+        let mut c = TileSet::with_tile(
+            &GridSpec {
+                nx: cols,
+                ny: 1,
+                columns,
+            },
+            k,
+            &f,
+            32,
+        );
         // A link's opening floor is the higher bed: depths h and h - dP,
         // a face depth of h - dP / 2.
         let h2 = 2 * i64::from(hd) - i64::from(dp);

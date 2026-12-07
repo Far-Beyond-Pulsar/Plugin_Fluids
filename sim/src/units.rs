@@ -255,7 +255,11 @@ mod tests {
                 assert!((1u64 << 31..1u64 << 32).contains(&m));
                 // Kf 2^(28 - L) = m 2^(28 - L - e) = m 2^sh.
                 let sh = 28 - level as i32 - e;
-                let back = if sh >= 0 { u128::from(m) << sh } else { u128::from(m) >> -sh };
+                let back = if sh >= 0 {
+                    u128::from(m) << sh
+                } else {
+                    u128::from(m) >> -sh
+                };
                 assert!(back <= r && (r - back) << 31 <= r, "C {c} level {level}");
             }
         }

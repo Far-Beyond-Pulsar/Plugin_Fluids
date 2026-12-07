@@ -133,15 +133,30 @@ Resolution: `c` to 2^-62 of a cell a step; `c_t` to 2^-30, which is
 1.4e-8 m/s at level 0 with `n = 1`.
 
 Truncation: gravity is rounded to the nearest count (symmetric), advection
-truncated toward zero (dissipative), friction rounded up and clamped at
-`|c|` (KERNEL.md section 9).
+truncated toward zero (dissipative), friction's decrement rounded up and
+clamped to `[1, |c|]` (KERNEL.md section 7).
 
 ## Friction constant
 
-Chezy friction is `dc = -Kf c |c| / h_bar` with `h_bar` in delta and
-`Kf = g 2^(L + 12) / C^2` per delta of depth (`C` in m^(1/2)/s): 25.1 at
-level 0 and 3.29e6 at level 17 for `C = 40`. It is stored as a 32-bit
-mantissa and a shift (`LevelConsts::friction`), relative precision 2^-31.
+Chezy friction (KERNEL.md section 7) is `c' = c* / (1 + kappa |c_old|)`
+with `kappa = Kf / h_bar`, `h_bar` in delta and `Kf = g 2^(L + 12) / C^2`
+per delta of depth (`C` in m^(1/2)/s): 25.1 at level 0 and 3.29e6 at level
+17 for `C = 40`. `C` belongs to a substance: its row carries the friction
+factor `r = floor(2^40 g / C^2)` (`units::friction_factor`, a `u64`, at
+most 2^43.3 at `C = 1`, 2^32.6 at `C = 40`), and a link gets
+`Kf = r 2^(L - 28)` as a 32-bit mantissa and a shift (`LevelConsts::kf`),
+relative precision 2^-31. The factor of a segment with several liquids is
+their volume-weighted mean (`SUBSTANCES.md` section 5.4).
+
+## Components
+
+A segment's substances and its energy are components the step moves with
+the volume's flux (`SUBSTANCES.md` section 5). Their units and widths per
+level are in `SUBSTANCES.md` sections 3 and 4: a lane's amount is in the
+level's units (`i32`) with its own base remainder (`u64`) and mass under a
+unit (`u32`), its link remainder is Q30 (`i32`), and the energy is `eps V +
+rho` energy level units of `2^(16 + 2L)` energy quanta plus a remainder in
+quanta (`u64`, `u64`, `u128`).
 
 ## Flux and its remainder
 
@@ -179,8 +194,13 @@ builds run the same gates.
 | Advection weight `m_n y` | `m_n < 2^32`, `y <= 2^31` | 2^63, then `>> 30`: Q32, at most 2^32 | `u64` |
 | Advection term `w (c_k - c) >> 32` | Q32, `(c_k - c) >> 32 <= 2^30` | 2^62; four sum to 2^62 | `i64` |
 | Accumulator `c + adv - gravity` | `C_MAX`, 2^62 | under 2^63 | `i64` |
-| Friction `c_t^2` | 2^29 | 2^58, top 32 bits kept | `u64` |
-| Friction `sm Kf_m`, `(p >> 32) y` | 2^32 x 2^32, 2^32 x 2^31 | 2^64, 2^63 | `u64` |
+| Friction `p = Kf_m c_t,old` | 2^32 x 2^29 | 2^61, then normalised to 32 bits | `u64` |
+| Friction `p_n y` (reciprocal of `2 h_bar`) | 2^32 x 2^31 | 2^63, then shifted to Q32 `tau`, saturating at 2^62 | `u64` |
+| Friction `W = tau_n y` (reciprocal of `2^32 + tau`) | 2^32 x 2^31 | 2^63, then `>> 30`: Q32, at most 2^32 | `u64` |
+| Friction decrement `hi W + ceil(lo W / 2^32)` | `|c*| < 2^61` in halves 2^29, 2^32; `W <= 2^32` | under 2^64 | `u64` |
+| Component `phi` (`x0_n` times the reciprocal of `V`) | 2^32 x 2^31 | 2^63, then shifted to Q30, at most 2^30 | `u64` |
+| Component flux `a phi + r` | 2^31 x 2^30, 2^31 | under 2^62 | `i64` |
+| Energy with the volume `eps F` | 2^30.1 x (2^30 + 2) | 2^60.1, summed in `i128` | `i128` |
 | Rest rule `2 h2 c_t^2` vs `band g62` | 2^33 x 2^58, 2^32 x 2^44 | 2^91 | two 64-bit words from `u32 x u32` products (`fixed::mul_less`) |
 | Flux `h_up c_t + r` | 2^31 x 2^29, 2^30 | under 2^61 | `i64` |
 | Flux transit `frac c_t >> 16` | 2^18 x 2^29 | 2^47 | `i64` |
@@ -198,7 +218,7 @@ builds run the same gates.
 | Amount, totals | `i32` level units plus a base-unit remainder; `i128` base units | none; exact |
 | Depth | amount over the cell | none at the state's resolution (delta) |
 | Bed, floor, ceiling | `i32` delta | at most delta/2 when authored |
-| Velocity | Q62 Courant accumulator, Q30 transport | gravity rounded to 2^-63 a step with `G` to 6.8e-7 relative at most; advection weights under exact by at most 2^-28 relative, the update truncated toward zero; friction under exact by at most 2^-28 relative, then rounded up |
+| Velocity | Q62 Courant accumulator, Q30 transport | gravity rounded to 2^-63 a step with `G` to 6.8e-7 relative at most; advection weights under exact by at most 2^-28 relative, the update truncated toward zero; friction's factor `W` under exact by under 2^-27 relative plus a count each of `tau` and `W` in Q32, the decrement then rounded up (the steady velocity within 2.6e-6 relative at level 0, 2.8e-8 at level 8, 1e-8 at level 17: KERNEL.md section 7) |
 | Amount in transit | Q16 | under 2^-17 of a unit a link |
 | Delivered flux | integer, with a Q30 remainder | under one unit at any time, against the exact time integral of `h c_t` |
 | Time | step count | none |

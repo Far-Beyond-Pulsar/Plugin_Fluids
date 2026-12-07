@@ -27,12 +27,12 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
+use crate::cell::{Booked, Cell};
 use crate::components;
+use crate::energy;
 use crate::kernel::{
     self, LinkIn, NC_BACK, NC_DOWN, NC_FWD, NC_UP, NF_A_HI, NF_A_LO, NF_B_HI, NF_B_LO, NF_BACK, NF_FWD, Share, Side,
 };
-use crate::cell::{Booked, Cell};
-use crate::energy;
 use crate::lanes::{Lane, Lanes};
 use crate::levels;
 use crate::process;
@@ -725,7 +725,12 @@ fn step_tile(
             _ => None,
         };
     }
-    let restores = |c: Class| c == Class::Uniform { s: fill.s, eps: fill.eps };
+    let restores = |c: Class| {
+        c == Class::Uniform {
+            s: fill.s,
+            eps: fill.eps,
+        }
+    };
     match class {
         Some(c) if tile.fixed.is_empty() || restores(c) => step_dense(tiles, ti, t, k, table, c, win, out, summary),
         _ => step_comp(tiles, ti, t, k, table, fill, win, out, summary),
@@ -970,7 +975,7 @@ fn step_dense(
             let m = d * i128::from(sub.mass_per_unit);
             res.booked += Booked {
                 mass: m,
-                energy: (d * i128::from(eps) << energy::EPS_SHIFT) + m * i128::from(sub.energy),
+                energy: ((d * i128::from(eps)) << energy::EPS_SHIFT) + m * i128::from(sub.energy),
             };
         }
         *cur = v;
@@ -1016,6 +1021,10 @@ fn lane_map(pal: &[SubstanceId], st: &TileState) -> Vec<usize> {
 fn counts(tile: &Tile, t: usize) -> (usize, usize) {
     (t * t + tile.gseg.len(), 2 * t * t + tile.glink.len())
 }
+
+/// A link the limit visits: its index, its endpoints, and its endpoints
+/// restricted to the tile (else the sink).
+type Touching = (usize, (usize, usize), (usize, usize));
 
 /// The step of a window with components (SUBSTANCES.md section 5): the
 /// kernel's phases with every amount a sum of lanes, through
@@ -1063,7 +1072,8 @@ fn step_comp(
     let pl = win.pal.len();
     let np = pl + 1;
     win.liq.clear();
-    win.liq.extend(win.pal.iter().map(|&id| table.get(id).phase == Phase::Liquid));
+    win.liq
+        .extend(win.pal.iter().map(|&id| table.get(id).phase == Phase::Liquid));
     for (a, len) in [(&mut win.la, np * ns_w), (&mut win.lr, np * nl_w)] {
         a.clear();
         a.resize(len, 0);
@@ -1104,7 +1114,13 @@ fn step_comp(
     let maps: Vec<Vec<usize>> = tile
         .nb
         .iter()
-        .map(|&nb| if nb == NONE { vec![] } else { lane_map(&win.pal, &tiles[nb as usize].state) })
+        .map(|&nb| {
+            if nb == NONE {
+                vec![]
+            } else {
+                lane_map(&win.pal, &tiles[nb as usize].state)
+            }
+        })
         .collect();
     let seg_in = |win: &mut Window, src: &Tile, map: &[usize], ls: usize, s: usize| {
         let st = &src.state;
@@ -1221,14 +1237,30 @@ fn step_comp(
         for x in h - 2..h + t + 1 {
             let q = y * w + x;
             let zf = win.fl[q].max(win.fl[q + 1]);
-            comp_link(win, k, table, q, (q as u32, (q + 1) as u32), (zf, OPEN), &slots_read(q, 0, w));
+            comp_link(
+                win,
+                k,
+                table,
+                q,
+                (q as u32, (q + 1) as u32),
+                (zf, OPEN),
+                &slots_read(q, 0, w),
+            );
         }
     }
     for y in h - 2..h + t + 1 {
         for x in h - 1..h + t + 1 {
             let q = y * w + x;
             let zf = win.fl[q].max(win.fl[q + w]);
-            comp_link(win, k, table, n + q, (q as u32, (q + w) as u32), (zf, OPEN), &slots_read(q, 1, w));
+            comp_link(
+                win,
+                k,
+                table,
+                n + q,
+                (q as u32, (q + w) as u32),
+                (zf, OPEN),
+                &slots_read(q, 1, w),
+            );
         }
     }
     for (l, nb) in &g.patches {
@@ -1266,7 +1298,7 @@ fn step_comp(
     // the tile; the volume flux is the liquids' sum.
     // Each link: (index, endpoints, endpoints restricted to the tile, else
     // the sink). The limit reads the true endpoints, the net the tile's.
-    let mut touching: Vec<(usize, (usize, usize), (usize, usize))> = Vec::with_capacity(2 * (t + 1) * t + g.lim.len());
+    let mut touching: Vec<Touching> = Vec::with_capacity(2 * (t + 1) * t + g.lim.len());
     for y in h..h + t {
         for x in h - 1..h + t {
             let q = y * w + x;
@@ -1281,7 +1313,11 @@ fn step_comp(
     }
     for (i, (a, b)) in &g.lim {
         let (ta, tb) = g.link_ab[*i as usize];
-        touching.push((2 * n + *i as usize, (ta as usize, tb as usize), (*a as usize, *b as usize)));
+        touching.push((
+            2 * n + *i as usize,
+            (ta as usize, tb as usize),
+            (*a as usize, *b as usize),
+        ));
     }
     for &(l, (a, b), (ra, rb)) in &touching {
         let mut f = 0i32;
@@ -1472,14 +1508,26 @@ fn step_comp(
 
 /// Phases B and C of one link in component mode: its velocity, its share
 /// and fraction `phi`, and every lane's raw flux.
-fn comp_link(win: &mut Window, k: &LevelConsts, _table: &Compiled, l: usize, ab: (u32, u32), z: (i32, i32), nb: &[u32; 8]) {
+fn comp_link(
+    win: &mut Window,
+    k: &LevelConsts,
+    _table: &Compiled,
+    l: usize,
+    ab: (u32, u32),
+    z: (i32, i32),
+    nb: &[u32; 8],
+) {
     let (ns_w, nl_w) = (win.v.len(), win.c.len());
     let (a, b) = (ab.0 as usize, ab.1 as usize);
     let r = components::link_friction((win.fric[a], win.v[a]), (win.fric[b], win.v[b]));
     let inp = win.link_in(ab, z, l, nb, k.kf(r));
     let (c, keep) = kernel::momentum_keep(&inp, k);
     win.nc[l] = c;
-    let sh = if keep { kernel::share(z.0, z.1, &inp.a, &inp.b, c) } else { Share::Dry };
+    let sh = if keep {
+        kernel::share(z.0, z.1, &inp.a, &inp.b, c)
+    } else {
+        Share::Dry
+    };
     let (up, phi) = match sh {
         Share::Move { x0, up_a } => {
             let u = if up_a { a } else { b };
@@ -1499,8 +1547,7 @@ fn comp_link(win: &mut Window, k: &LevelConsts, _table: &Compiled, l: usize, ab:
         let liquid = p < pl && win.liq[p];
         let a_up = win.la[p * ns_w + up];
         let li = p * nl_w + l;
-        (win.lf[li], win.lfr[li]) =
-            components::flux(sh, phi, a_up, v_up, liquid, aa == 0 && bb == 0, win.lr[li]);
+        (win.lf[li], win.lfr[li]) = components::flux(sh, phi, a_up, v_up, liquid, aa == 0 && bb == 0, win.lr[li]);
     }
 }
 
@@ -1596,7 +1643,13 @@ fn seg_totals(c: &Comp, ns_t: usize, ls: usize, v: i32, level: u32, table: &Comp
 /// remainders (dense, then general) when the class keeps them in the
 /// kernel's place (Uniform, Heat) and the tile is past level 0, or zeros
 /// when it keeps them in its lanes.
-fn settle(st: &mut TileState, (ns_t, nl_t): (usize, usize), t: usize, level: u32, table: &Compiled) -> Option<Vec<u64>> {
+fn settle(
+    st: &mut TileState,
+    (ns_t, nl_t): (usize, usize),
+    t: usize,
+    level: u32,
+    table: &Compiled,
+) -> Option<Vec<u64>> {
     let c = &mut st.comp;
     let pl = c.pal.len();
     let lane_present = |c: &Comp, p: usize| {
@@ -1609,12 +1662,22 @@ fn settle(st: &mut TileState, (ns_t, nl_t): (usize, usize), t: usize, level: u32
     let energy_left = c.rho.iter().any(|&x| x != 0) || c.erem.iter().any(|&x| x != 0) || c.er.iter().any(|&x| x != 0);
     // Compact the lanes.
     if keep.len() < pl {
-        let pick = |v: &Vec<i32>, len: usize| -> Vec<i32> { keep.iter().flat_map(|&p| v[p * len..(p + 1) * len].iter().copied()).collect() };
+        let pick = |v: &Vec<i32>, len: usize| -> Vec<i32> {
+            keep.iter()
+                .flat_map(|&p| v[p * len..(p + 1) * len].iter().copied())
+                .collect()
+        };
         c.a = pick(&c.a, ns_t);
         c.lr = pick(&c.lr, nl_t);
-        c.frac = keep.iter().flat_map(|&p| c.frac[p * ns_t..(p + 1) * ns_t].iter().copied()).collect();
+        c.frac = keep
+            .iter()
+            .flat_map(|&p| c.frac[p * ns_t..(p + 1) * ns_t].iter().copied())
+            .collect();
         if level > 0 {
-            c.rem = keep.iter().flat_map(|&p| c.rem[p * ns_t..(p + 1) * ns_t].iter().copied()).collect();
+            c.rem = keep
+                .iter()
+                .flat_map(|&p| c.rem[p * ns_t..(p + 1) * ns_t].iter().copied())
+                .collect();
         }
         c.pal = keep.iter().map(|&p| c.pal[p]).collect();
     }
@@ -1743,12 +1806,21 @@ fn lanes_of(tile: &Tile, t: usize, ls: usize, level: u32) -> Lanes {
         lanes: (0..c.pal.len())
             .map(|p| Lane {
                 id: c.pal[p],
-                units: levels::join(c.a[p * ns_t + ls], if level > 0 { c.rem[p * ns_t + ls] } else { 0 }, level) as u128,
+                units: levels::join(
+                    c.a[p * ns_t + ls],
+                    if level > 0 { c.rem[p * ns_t + ls] } else { 0 },
+                    level,
+                ) as u128,
                 frac: u64::from(c.frac[p * ns_t + ls]),
             })
             .collect(),
         energy: energy::join(c.eps[ls], v, c.rho[ls], c.erem[ls], level),
-        rems: c.prem.iter().filter(|x| x.0 as usize == ls).map(|x| (x.1, x.2)).collect(),
+        rems: c
+            .prem
+            .iter()
+            .filter(|x| x.0 as usize == ls)
+            .map(|x| (x.1, x.2))
+            .collect(),
     }
 }
 
@@ -1815,23 +1887,25 @@ fn may_run(table: &Compiled, s: SubstanceId, e: u128, hc: u128) -> bool {
     use crate::lanes::hotter_than;
     use crate::substance::{Condition, ProcessKind};
     use core::cmp::Ordering;
-    table.keyed[s as usize].iter().any(|&p| match &table.processes[p as usize].kind {
-        ProcessKind::Transition { when, .. } => match *when {
-            Condition::Always => true,
-            Condition::Above(t) => hotter_than(e, hc, t) == Ordering::Greater,
-            Condition::Below(t) => hotter_than(e, hc, t) == Ordering::Less,
-        },
-        ProcessKind::Reaction {
-            reactants,
-            min_temperature_mk,
-            requires_tags,
-            ..
-        } => {
-            reactants.len() == 1
-                && min_temperature_mk.is_none_or(|t| hotter_than(e, hc, t) != Ordering::Less)
-                && (*requires_tags == 0 || table.get(s).tags & requires_tags != 0)
-        }
-    })
+    table.keyed[s as usize]
+        .iter()
+        .any(|&p| match &table.processes[p as usize].kind {
+            ProcessKind::Transition { when, .. } => match *when {
+                Condition::Always => true,
+                Condition::Above(t) => hotter_than(e, hc, t) == Ordering::Greater,
+                Condition::Below(t) => hotter_than(e, hc, t) == Ordering::Less,
+            },
+            ProcessKind::Reaction {
+                reactants,
+                min_temperature_mk,
+                requires_tags,
+                ..
+            } => {
+                reactants.len() == 1
+                    && min_temperature_mk.is_none_or(|t| hotter_than(e, hc, t) != Ordering::Less)
+                    && (*requires_tags == 0 || table.get(s).tags & requires_tags != 0)
+            }
+        })
 }
 
 /// A segment while building: delta and level units.
@@ -1971,7 +2045,10 @@ impl TileSet {
                     }
                 }
                 let st = TileState {
-                    class: Class::Uniform { s: fill.s, eps: fill.eps },
+                    class: Class::Uniform {
+                        s: fill.s,
+                        eps: fill.eps,
+                    },
                     v: vec![0; t * t],
                     cx: vec![0; t * t],
                     rx: vec![0; t * t],
@@ -2230,7 +2307,14 @@ impl TileSet {
     fn seg_loc(&self, i: usize, j: usize, k: usize) -> (usize, usize) {
         let (ti, s) = self.seg_ref(i, j, k);
         let t2 = self.tile * self.tile;
-        (ti, if s & GEN == 0 { s as usize } else { t2 + (s & !GEN) as usize })
+        (
+            ti,
+            if s & GEN == 0 {
+                s as usize
+            } else {
+                t2 + (s & !GEN) as usize
+            },
+        )
     }
 
     /// (amount, remainder, shape) of segment `k` of column `(i, j)`: the
@@ -2310,7 +2394,8 @@ impl TileSet {
                 let m = d * i128::from(sub.mass_per_unit);
                 self.ledger.boundary += d;
                 self.ledger.mass_boundary += m;
-                self.ledger.energy_boundary += (d * i128::from(eps) << energy::EPS_SHIFT) + m * i128::from(sub.energy);
+                self.ledger.energy_boundary +=
+                    ((d * i128::from(eps)) << energy::EPS_SHIFT) + m * i128::from(sub.energy);
             }
             Class::Heat { s: id } => {
                 let (ti, ls) = self.seg_loc(i, j, k);
@@ -2362,7 +2447,11 @@ impl TileSet {
         let tile = &self.tiles[ti];
         let t2 = self.tile * self.tile;
         let level = self.consts.level;
-        let v = if ls < t2 { tile.state.v[ls] } else { tile.state.gv[ls - t2] };
+        let v = if ls < t2 {
+            tile.state.v[ls]
+        } else {
+            tile.state.gv[ls - t2]
+        };
         let base_rem = if level > 0 {
             if ls < t2 { tile.rem[ls] } else { tile.grem[ls - t2] }
         } else {
@@ -2404,7 +2493,12 @@ impl TileSet {
                         })
                         .collect(),
                     energy: energy::join(c.eps[ls], v, c.rho[ls], c.erem[ls], level),
-                    rems: c.prem.iter().filter(|x| x.0 as usize == ls).map(|x| (x.1, x.2)).collect(),
+                    rems: c
+                        .prem
+                        .iter()
+                        .filter(|x| x.0 as usize == ls)
+                        .map(|x| (x.1, x.2))
+                        .collect(),
                 }
             }
         }
@@ -2501,13 +2595,20 @@ impl TileSet {
             let t2 = t * t;
             let may = match tile.state.class {
                 Class::Empty => false,
-                Class::Uniform { s, eps } => {
-                    may_run(&table, s, u128::from(eps) << energy::EPS_SHIFT, table.get(s).unit_heat())
-                }
+                Class::Uniform { s, eps } => may_run(
+                    &table,
+                    s,
+                    u128::from(eps) << energy::EPS_SHIFT,
+                    table.get(s).unit_heat(),
+                ),
                 Class::Heat { s } => {
                     !table.keyed[s as usize].is_empty()
                         && (0..ns_t).any(|ls| {
-                            let v = if ls < t2 { tile.state.v[ls] } else { tile.state.gv[ls - t2] };
+                            let v = if ls < t2 {
+                                tile.state.v[ls]
+                            } else {
+                                tile.state.gv[ls - t2]
+                            };
                             let r = if level > 0 {
                                 if ls < t2 { tile.rem[ls] } else { tile.grem[ls - t2] }
                             } else {
@@ -2743,7 +2844,13 @@ impl TileSet {
             let v: i128 = tile.state.v.iter().chain(&tile.state.gv).map(|&v| i128::from(v)).sum();
             (v << (2 * level)) + tile.rem.iter().chain(&tile.grem).map(|&r| i128::from(r)).sum::<i128>()
         };
-        let v_at = |ls: usize| if ls < t2 { tile.state.v[ls] } else { tile.state.gv[ls - t2] };
+        let v_at = |ls: usize| {
+            if ls < t2 {
+                tile.state.v[ls]
+            } else {
+                tile.state.gv[ls - t2]
+            }
+        };
         let c = &tile.state.comp;
         let sensible = || -> i128 {
             (0..ns_t)
@@ -2756,7 +2863,10 @@ impl TileSet {
                 let sub = self.table.get(s);
                 let u = units();
                 let m = u * i128::from(sub.mass_per_unit);
-                (m, (u * i128::from(eps) << energy::EPS_SHIFT) + m * i128::from(sub.energy))
+                (
+                    m,
+                    ((u * i128::from(eps)) << energy::EPS_SHIFT) + m * i128::from(sub.energy),
+                )
             }
             Class::Heat { s } => {
                 let sub = self.table.get(s);
@@ -2768,7 +2878,13 @@ impl TileSet {
                 for (p, &id) in c.pal.iter().enumerate() {
                     let sub = self.table.get(id);
                     let a: i128 = c.a[p * ns_t..(p + 1) * ns_t].iter().map(|&x| i128::from(x)).sum();
-                    let r: i128 = c.rem.get(p * ns_t..(p + 1) * ns_t).unwrap_or(&[]).iter().map(|&x| i128::from(x)).sum();
+                    let r: i128 = c
+                        .rem
+                        .get(p * ns_t..(p + 1) * ns_t)
+                        .unwrap_or(&[])
+                        .iter()
+                        .map(|&x| i128::from(x))
+                        .sum();
                     let f: i128 = c.frac[p * ns_t..(p + 1) * ns_t].iter().map(|&x| i128::from(x)).sum();
                     let lm = ((a << (2 * level)) + r) * i128::from(sub.mass_per_unit) + f;
                     m += lm;

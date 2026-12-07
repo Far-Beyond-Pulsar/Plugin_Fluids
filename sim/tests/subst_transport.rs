@@ -85,7 +85,14 @@ fn identical_rows_stay_bit_identical() {
     let id = |n: &str| f.table.id(n).unwrap();
     let (nx, ny) = (60usize, 5usize);
     let columns = (0..ny)
-        .flat_map(|_| (0..nx).map(|i| vec![SegmentSpec::open(0, if i < 20 { delta(1.0) } else { delta(0.3) }.into())]))
+        .flat_map(|_| {
+            (0..nx).map(|i| {
+                vec![SegmentSpec::open(
+                    0,
+                    if i < 20 { delta(1.0) } else { delta(0.3) }.into(),
+                )]
+            })
+        })
         .collect();
     let mut c = TileSet::with_tile(&GridSpec { nx, ny, columns }, LevelConsts::new(0, 2), &f, 7);
     for j in 0..ny {
@@ -110,7 +117,10 @@ fn identical_rows_stay_bit_identical() {
             }
         }
     }
-    eprintln!("gate 3: {ny} equal rows of a mixed dam break in tiles of 7, 400 steps, every row bit-identical; classes {:?}", c.class_counts());
+    eprintln!(
+        "gate 3: {ny} equal rows of a mixed dam break in tiles of 7, 400 steps, every row bit-identical; classes {:?}",
+        c.class_counts()
+    );
 }
 
 /// Every segment of `c` to water and dye in `num : den - num` units,
@@ -121,7 +131,10 @@ fn mix(c: &mut TileSet, nx: usize, num: i64, den: i64) {
     let mpu = u128::from(t.get(w).mass_per_unit);
     for i in 0..nx {
         let a = c.amount(i, 0, 0) / den * den;
-        let parts = [(w, (a - a / den * num) as u128 * mpu), (d, (a / den * num) as u128 * mpu)];
+        let parts = [
+            (w, (a - a / den * num) as u128 * mpu),
+            (d, (a / den * num) as u128 * mpu),
+        ];
         c.set_cell(i, 0, 0, &cell_of(&parts, 0));
         c.set_temperature(i, 0, 0, 293_150);
     }
@@ -134,8 +147,18 @@ fn a_uniform_mixture_stays_uniform() {
     let k1 = LevelConsts::new(1, 4);
     let k0 = LevelConsts::new(0, 2);
     let scenes: [(&str, TileSet, usize, usize); 2] = [
-        ("dam break", channel(k1, &f, 200, |_| 0.0, |x| if x < 50.0 { 1.0 } else { 0.1 }), 200, 900),
-        ("slosh", channel(k0, &f, 128, |_| 0.0, |x| 2.0 + 0.25 * (PI * x / 32.0).cos()), 128, 3000),
+        (
+            "dam break",
+            channel(k1, &f, 200, |_| 0.0, |x| if x < 50.0 { 1.0 } else { 0.1 }),
+            200,
+            900,
+        ),
+        (
+            "slosh",
+            channel(k0, &f, 128, |_| 0.0, |x| 2.0 + 0.25 * (PI * x / 32.0).cos()),
+            128,
+            3000,
+        ),
     ];
     for (name, base, nx, steps) in scenes {
         for (num, den) in [(1i64, 2i64), (3, 10)] {
@@ -156,7 +179,9 @@ fn a_uniform_mixture_stays_uniform() {
             if num * 2 == den {
                 eprintln!("gate 3: {name}, water and dye 1:1, {steps} steps: equal in every segment after every step");
             } else {
-                eprintln!("gate 3: {name}, water and dye 7:3, {steps} steps: dye fraction at most {worst:.2e} from 0.3 (measured)");
+                eprintln!(
+                    "gate 3: {name}, water and dye 7:3, {steps} steps: dye fraction at most {worst:.2e} from 0.3 (measured)"
+                );
             }
         }
     }
@@ -179,16 +204,18 @@ fn uniform(c: &TileSet, n: usize, h: i32, ct: i64) -> std::ops::Range<usize> {
     let t = c.steps as usize;
     let links = c.links();
     let flux = links[t + 2].flux;
-    for i in t + 2..n - t - 2 {
+    for (i, l) in links.iter().enumerate().take(n - t - 2).skip(t + 2) {
         assert_eq!(c.amount(i, 0, 0), i64::from(h), "step {t}: cell {i}");
-        assert_eq!((links[i].c, links[i].flux), (ct << 32, flux), "step {t}: link {i}");
+        assert_eq!((l.c, l.flux), (ct << 32, flux), "step {t}: link {i}");
     }
     t + 3..n - t - 3
 }
 
 /// The exact upwind step.
 fn upwind(a: &[f64], phi: f64) -> Vec<f64> {
-    (0..a.len()).map(|i| (1.0 - phi) * a[i] + if i > 0 { phi * a[i - 1] } else { 0.0 }).collect()
+    (0..a.len())
+        .map(|i| (1.0 - phi) * a[i] + if i > 0 { phi * a[i - 1] } else { 0.0 })
+        .collect()
 }
 
 /// `B(T)` for every `T` up to `steps`.
@@ -238,21 +265,30 @@ fn a_tracer_follows_exact_upwind_in_a_uniform_translation() {
     let mut worst = 0f64;
     let mut worst_ratio = 0f64;
     let mut fronts = (0.0, 0.0);
-    for t in 1..=steps {
+    for (t, &bt) in b.iter().enumerate().skip(1) {
         step(&mut c);
         exact = upwind(&exact, phi);
         let range = uniform(&c, n, h, ct);
         let a: Vec<f64> = (0..n).map(|i| units(&c, gas, i, 0) as f64).collect();
         for i in range.clone() {
             let e = (a[i] - exact[i]).abs();
-            assert!(e <= b[t], "step {t} cell {i}: {} against exact {}, bound {}", a[i], exact[i], b[t]);
-            assert!(a[i] >= bg as f64 - b[t] && a[i] <= top as f64 + b[t]);
+            assert!(
+                e <= bt,
+                "step {t} cell {i}: {} against exact {}, bound {}",
+                a[i],
+                exact[i],
+                bt
+            );
+            assert!(a[i] >= bg as f64 - bt && a[i] <= top as f64 + bt);
             worst = worst.max(e);
-            worst_ratio = worst_ratio.max(e / b[t]);
+            worst_ratio = worst_ratio.max(e / bt);
         }
         if t == steps {
             let half = (bg + top) as f64 / 2.0;
-            fronts = (front(&a, range.start + 100, half), front(&exact, range.start + 100, half));
+            fronts = (
+                front(&a, range.start + 100, half),
+                front(&exact, range.start + 100, half),
+            );
         }
     }
     eprintln!(
@@ -267,7 +303,13 @@ fn a_dilute_tracer_advances_at_the_flow_speed() {
     let gas = f.table.id("exhaust").unwrap();
     let (n, steps) = (1600usize, 600usize);
     let h = delta(0.25);
-    for (ct, amount) in [(322_122_547i64, 7u128), (322_122_547, 1), (322_122_547, 50), (75_161_927, 7), (483_183_820, 3)] {
+    for (ct, amount) in [
+        (322_122_547i64, 7u128),
+        (322_122_547, 1),
+        (322_122_547, 50),
+        (75_161_927, 7),
+        (483_183_820, 3),
+    ] {
         let phi = ct as f64 / (1u64 << 30) as f64;
         let mut c = translation(&f, n, h, ct);
         let mpu = u128::from(c.table.get(gas).mass_per_unit);
@@ -282,10 +324,19 @@ fn a_dilute_tracer_advances_at_the_flow_speed() {
         assert!(range.contains(&lo) && range.contains(&hi));
         let total: i64 = a.iter().sum();
         assert_eq!(total as u128, amount);
-        let moved = a.iter().enumerate().map(|(i, &x)| (i as f64 - 700.0) * x as f64).sum::<f64>() / total as f64;
+        let moved = a
+            .iter()
+            .enumerate()
+            .map(|(i, &x)| (i as f64 - 700.0) * x as f64)
+            .sum::<f64>()
+            / total as f64;
         let lag = phi * steps as f64 - moved;
         let l = (hi - lo + 2) as f64;
-        assert!(lag >= -1e-9 && lag < l / total as f64, "phi {phi}, {amount} units: lag {lag}, bound {}", l / total as f64);
+        assert!(
+            lag >= -1e-9 && lag < l / total as f64,
+            "phi {phi}, {amount} units: lag {lag}, bound {}",
+            l / total as f64
+        );
         eprintln!(
             "gate 3: dilute {amount} units at phi = {phi:.3}: centroid moved {moved:.3} cells in {steps} steps against {:.3} (lag {lag:.3}, bound {:.3})",
             phi * steps as f64,
@@ -300,10 +351,16 @@ fn a_warm_inflow_mixes_to_the_exact_temperature() {
     let w = f.table.id("water").unwrap();
     let k = LevelConsts::new(0, 2);
     let (nx, ny) = (24usize, 8usize);
-    let columns = (0..nx * ny).map(|_| vec![SegmentSpec::open(0, i64::from(delta(0.5)))]).collect();
+    let columns = (0..nx * ny)
+        .map(|_| vec![SegmentSpec::open(0, i64::from(delta(0.5)))])
+        .collect();
     let mut c = TileSet::with_tile(&GridSpec { nx, ny, columns }, k, &f, 8);
     let e0 = c.energy();
-    let m0: u128 = c.segment_ids().iter().map(|&(i, j, s)| mass_in(&c.cell(i, j, s), w)).sum();
+    let m0: u128 = c
+        .segment_ids()
+        .iter()
+        .map(|&(i, j, s)| mass_in(&c.cell(i, j, s), w))
+        .sum();
     let (t0, t_in) = (283_150u128, 323_150u128);
     let dm: u128 = 400 * 1_000_000; // 400 units a step
     let mut sources = 0u128;
@@ -333,7 +390,10 @@ fn a_warm_inflow_mixes_to_the_exact_temperature() {
     let short = want - e as f64;
     let fill_units: i64 = c.segment_ids().len() as i64 * i64::from(delta(0.5));
     let allowed = (fill_units as f64) * 65536.0 + sources as f64 + 1.0;
-    assert!(short >= -1.0 && short <= allowed, "energy short by {short} quanta, allowed {allowed}");
+    assert!(
+        short >= -1.0 && short <= allowed,
+        "energy short by {short} quanta, allowed {allowed}"
+    );
     let mean = 1e6 * e as f64 / hc as f64;
     let exact = (m0 * t0 + m_in * t_in) as f64 / (m0 + m_in) as f64;
     assert!((mean - exact).abs() <= allowed * 1e6 / hc as f64 + 1e-6);

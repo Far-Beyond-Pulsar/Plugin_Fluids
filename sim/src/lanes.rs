@@ -96,7 +96,10 @@ impl Lanes {
 
     /// Takes `m` quanta of `id` (at most what it holds).
     pub fn take(&mut self, table: &Compiled, id: SubstanceId, m: u128) {
-        let i = self.lanes.binary_search_by_key(&id, |l| l.id).expect("taking a substance not present");
+        let i = self
+            .lanes
+            .binary_search_by_key(&id, |l| l.id)
+            .expect("taking a substance not present");
         let mpu = u128::from(table.get(id).mass_per_unit);
         let left = self.mass_at(table, i) - m;
         self.lanes[i].units = left / mpu;
@@ -141,7 +144,12 @@ impl Lanes {
             return Booked::default();
         }
         let sub = table.get(id);
-        let e = mul_div(self.energy, m * u128::from(sub.heat_capacity), self.heat_capacity(table)).0;
+        let e = mul_div(
+            self.energy,
+            m * u128::from(sub.heat_capacity),
+            self.heat_capacity(table),
+        )
+        .0;
         self.take(table, id, m);
         self.energy -= e;
         Booked {

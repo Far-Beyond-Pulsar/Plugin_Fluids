@@ -1,6 +1,6 @@
 //! 256-bit intermediates for the substance and heat arithmetic
-//! (SUBSTANCES.md section 3, "Intermediate widths"). A cell's heat capacity
-//! times a temperature, or its energy times a packet's heat capacity, can
+//! (SUBSTANCES.md section 3). A segment's heat capacity
+//! times a temperature, or its energy times a part's heat capacity, can
 //! pass 2^128 at the coarsest level; these helpers keep those products
 //! exact. Every fast path is taken only when the operands fit 128 bits, so
 //! the result never depends on which path ran.
@@ -55,10 +55,6 @@ impl U256 {
             hi: self.hi - o.hi - u128::from(b),
             lo,
         }
-    }
-
-    pub fn is_zero(self) -> bool {
-        self.hi == 0 && self.lo == 0
     }
 
     /// `(self / d, self % d)` with the quotient known to fit 128 bits
@@ -140,144 +136,9 @@ pub fn mul_div(a: u128, b: u128, d: u128) -> (u128, u128) {
     U256::mul(a, b).div_rem(d)
 }
 
-/// Compares `a * b` with `c * d` exactly.
-#[inline]
-pub fn cmp_products(a: u128, b: u128, c: u128, d: u128) -> Ordering {
-    U256::mul(a, b).cmp(&U256::mul(c, d))
-}
-
-/// Division by an invariant 64-bit divisor with no division instruction
-/// (Moller and Granlund, "Improved division by invariant integers", IEEE
-/// TC 2011, algorithms 2 and 4). Building it costs a table lookup and three
-/// Newton steps; each [`Recip::div_rem`] is two multiplications and at most
-/// two corrections. The results are exact: the reciprocal only replaces the
-/// division, it does not round.
-#[derive(Clone, Copy, Debug)]
-pub struct Recip {
-    /// The divisor shifted so its top bit is set.
-    dn: u64,
-    shift: u32,
-    /// `floor((2^128 - 1) / dn) - 2^64`.
-    v: u64,
-}
-
-/// `floor((2^19 - 3 x 2^8) / d9)` for `d9` in `[256, 512)`.
-const RECIP_TABLE: [u16; 256] = {
-    let mut t = [0u16; 256];
-    let mut i = 0;
-    while i < 256 {
-        t[i] = (523_520 / (i as u32 + 256)) as u16;
-        i += 1;
-    }
-    t
-};
-
-impl Recip {
-    /// `d > 0`.
-    pub fn new(d: u64) -> Self {
-        assert!(d > 0, "division by zero");
-        let shift = d.leading_zeros();
-        let dn = d << shift;
-        Self {
-            dn,
-            shift,
-            v: reciprocal_word(dn),
-        }
-    }
-
-    /// The divisor.
-    pub fn divisor(&self) -> u64 {
-        self.dn >> self.shift
-    }
-
-    /// `(n / d, n % d)` for `n < d x 2^64` (the quotient fits 64 bits).
-    #[inline]
-    pub fn div_rem(&self, n: u128) -> (u64, u64) {
-        debug_assert!(n >> 64 < u128::from(self.dn >> self.shift), "quotient past 64 bits");
-        let n = n << self.shift;
-        let (u1, u0) = ((n >> 64) as u64, n as u64);
-        let q = (u128::from(self.v) * u128::from(u1)).wrapping_add(n);
-        let mut q1 = ((q >> 64) as u64).wrapping_add(1);
-        let q0 = q as u64;
-        let mut r = u0.wrapping_sub(q1.wrapping_mul(self.dn));
-        if r > q0 {
-            q1 = q1.wrapping_sub(1);
-            r = r.wrapping_add(self.dn);
-        }
-        if r >= self.dn {
-            q1 += 1;
-            r -= self.dn;
-        }
-        (q1, r >> self.shift)
-    }
-}
-
-/// Algorithm 2 of Moller and Granlund: `floor((2^128 - 1) / d) - 2^64` for
-/// a normalised `d`, from an 11-bit table value and Newton steps.
-fn reciprocal_word(d: u64) -> u64 {
-    let d0 = d & 1;
-    let d9 = d >> 55;
-    let d40 = (d >> 24) + 1;
-    let d63 = (d >> 1) + d0;
-    let v0 = u64::from(RECIP_TABLE[(d9 - 256) as usize]);
-    let v1 = (v0 << 11) - ((v0 * v0 * d40) >> 40) - 1;
-    let v2 = (v1 << 13) + ((v1 * ((1u64 << 60) - v1 * d40)) >> 47);
-    let e = ((v2 >> 1) & 0u64.wrapping_sub(d0)).wrapping_sub(v2.wrapping_mul(d63));
-    let v3 = (v2 << 31).wrapping_add(((u128::from(v2) * u128::from(e)) >> 65) as u64);
-    let hi = ((u128::from(v3) + 1) * u128::from(d)) >> 64;
-    v3.wrapping_sub(hi as u64).wrapping_sub(d)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// The reciprocal against its definition and every quotient against
-    /// `u128` division, for edge and random divisors.
-    #[test]
-    fn reciprocal_division_is_exact() {
-        let mut x = 0x9E37_79B9_7F4A_7C15u64;
-        let mut next = || {
-            x ^= x << 13;
-            x ^= x >> 7;
-            x ^= x << 17;
-            x
-        };
-        let mut ds = vec![
-            1u64,
-            2,
-            3,
-            7,
-            255,
-            256,
-            1 << 32,
-            (1 << 32) - 1,
-            u64::MAX,
-            u64::MAX - 1,
-            1 << 63,
-        ];
-        for _ in 0..2000 {
-            let s = next() % 64;
-            ds.push((next() >> s).max(1));
-        }
-        for &d in &ds {
-            let r = Recip::new(d);
-            let dn = d << d.leading_zeros();
-            assert_eq!(
-                u128::from(r.v),
-                u128::MAX / u128::from(dn) - (1u128 << 64),
-                "reciprocal of {d}"
-            );
-            for k in 0..50 {
-                let hi = if k == 0 { d - 1 } else { next() % d };
-                let n = (u128::from(hi) << 64) | u128::from(next());
-                let n = if k == 1 { u128::from(next() % d) } else { n };
-                let (q, rem) = r.div_rem(n);
-                assert_eq!(u128::from(q), n / u128::from(d));
-                assert_eq!(u128::from(rem), n % u128::from(d));
-            }
-        }
-    }
 
     /// The products and quotients against `u128` where they fit, and the
     /// identity `q d + r = a b` where they do not.
@@ -335,7 +196,5 @@ mod tests {
             assert!(r < d);
             assert_eq!(U256::mul(q, d).plus(U256::from_u128(r)), top);
         }
-        assert_eq!(cmp_products(u128::MAX, 2, u128::MAX, 3), Ordering::Less);
-        assert_eq!(cmp_products(1 << 127, 4, 1 << 126, 8), Ordering::Equal);
     }
 }

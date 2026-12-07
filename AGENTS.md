@@ -23,7 +23,7 @@ rather than copying rules here.
 | File | What |
 |---|---|
 | [Helio `docs/architecture/fluids.md`](https://github.com/Far-Beyond-Pulsar/Helio/blob/main/docs/architecture/fluids.md) | The fluid system's design, its phases and "As built" notes |
-| `sim/KERNEL.md`, `sim/UNITS.md` | The column kernel's derivation and the integer units |
+| `sim/KERNEL.md`, `sim/UNITS.md`, `sim/SUBSTANCES.md` | The column kernel's derivation and friction, the integer units, the substances and energy as the kernel's components |
 | Pulsar-Native `AGENTS.md`, `.agents/PLUGIN_SYSTEM.md`, `.agents/CRATES.md` | Plugin descriptors, the installed set, submodule pins |
 
 ## Rules of `fluids_sim`

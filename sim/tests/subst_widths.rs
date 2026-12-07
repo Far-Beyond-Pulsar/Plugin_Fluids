@@ -82,14 +82,19 @@ fn the_step_widths_hold_at_every_level() {
         let _ = U256::mul(hc, u128::from(MAX_TEMPERATURE_MK));
         // erem: under one ELU plus a base remainder's energy (under 4^L
         // base units at the hottest temperature).
-        let erem = (1u128 << elu_shift(level)) + ((1u128 << (2 * level)) * (MAX_UNIT_HEAT - 1) * u128::from(MAX_TEMPERATURE_MK) / 1_000_000);
+        let erem = (1u128 << elu_shift(level))
+            + ((1u128 << (2 * level)) * (MAX_UNIT_HEAT - 1) * u128::from(MAX_TEMPERATURE_MK) / 1_000_000);
         assert!(bits(erem) <= 82);
         // A rate step: mass (base units x a u32 density) x rate +
         // remainder, the remainder under the denominator.
         let mass = base * u128::from(u32::MAX);
         let d = rate_den(&LevelConsts::new(level, MAX_SUBSTEPS));
         assert!(d < 1 << 62);
-        assert!(mass.checked_mul(u128::from(MAX_RATE)).and_then(|x| x.checked_add(d)).is_some());
+        assert!(
+            mass.checked_mul(u128::from(MAX_RATE))
+                .and_then(|x| x.checked_add(d))
+                .is_some()
+        );
         // A reaction's energy: extents x release <= mass x |energy|.
         assert!(bits(mass) + bits(MAX_ENERGY_J_KG as u128) <= 127);
         eprintln!(
@@ -137,7 +142,12 @@ fn the_ends_of_every_range_step_through_the_tile_step() {
         let units = (ocean as u128) << (2 * level);
         let x = c.cell(0, 0, 0);
         assert_eq!(x.parts[0].mass, units * 1_000_000);
-        c.set_cell(0, 0, 0, &cell_of(&[(id("hot"), units * 1_000_000), (id("exhaust"), units * 1977)], 0));
+        c.set_cell(
+            0,
+            0,
+            0,
+            &cell_of(&[(id("hot"), units * 1_000_000), (id("exhaust"), units * 1977)], 0),
+        );
         c.set_temperature(0, 0, 0, MAX_TEMPERATURE_MK - 1);
         c.set_temperature(1, 0, 0, 1);
         let (lo, hi) = (1u64, u64::from(MAX_TEMPERATURE_MK));

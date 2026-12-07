@@ -60,7 +60,8 @@
 //! `1 + 2^-9` here.
 //!
 //! What the measured times show. Both scenes rest three to four orders of
-//! magnitude under `N` (chamber 19,056 of 3.97e7, basins 198,665 of 9.4e8),
+//! magnitude under `N` (chamber 11,657 of 3.97e7, basins 195,051 of 9.37e8;
+//! 19,056 and 198,665 with the explicit decrement this replaced),
 //! for two reasons the bound leaves out. It takes the worst link
 //! everywhere, while a link between full segments has a band of `2K` (`K`
 //! 9 and 45 here), so its `c_th` is `sqrt(K)` larger, and its opening is a
@@ -69,8 +70,7 @@
 //! segments whose neighbours already rest, and the momentum-conservative
 //! advection (KERNEL.md section 2) relaxes such a face toward its resting
 //! neighbours by `h_up / (2 h_bar)`, a half, of the difference a step, a
-//! linear decay. An estimate of the ring's tail from that rate is 28,600
-//! steps against the 9,500 measured after the last larger motion.
+//! linear decay.
 
 mod common;
 use common::*;

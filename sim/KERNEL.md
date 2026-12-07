@@ -68,9 +68,9 @@ c' = c - G dP                                       (gravity: G = g dt^2 / dx^2 
        + sum_k w_k (c_k - c)                        (momentum-conservative advection)
 ```
 
-then the clamp `|c'| <= 1/2`, Chezy friction (which only shrinks `|c'|`)
-and the static rule (section 5). Gravity's heads include the amounts in
-transit (section 5).
+then the clamp `|c'| <= 1/2`, semi-implicit Chezy friction (section 7,
+which only shrinks `|c'|`) and the static rule (section 5). Gravity's heads
+include the amounts in transit (section 5).
 
 Advection is Stelling and Duinmeijer's momentum-conservative form. Its
 continuous form is
@@ -111,12 +111,15 @@ F = trunc(X / 2^30)         (integer amount, toward zero)
 r' = X - F 2^30
 ```
 
-Phases C and D (`kernel::flux`, `kernel::outflow`, `kernel::limit`,
-`kernel::apply`) are functions of one amount-like quantity (the upwind
-depth, a segment's amount and outflow), the link's transport velocity and
-one remainder. Nothing in them assumes one amount a segment, so a second
-conserved quantity carried by the same flow runs through the same
-functions with its own amount and remainder.
+Phase C is two functions: `kernel::share` finds the upwind side and the
+link's share `x0 = h_up* c_t'` (Q30, with the amount in transit), and
+`kernel::carry` adds a remainder and splits the result into the integer
+flux and the new remainder. `kernel::flux` is the two together. Phases C
+and D (`carry`, `kernel::outflow`, `kernel::limit`, `kernel::apply`) are
+functions of one amount, one outflow and one remainder, so every conserved
+component of a segment (each substance and its energy) runs through the
+same functions with its own amount and remainder: a link moves the
+fraction `phi = x0 / V_up` of each (`SUBSTANCES.md` section 5).
 
 **Phase D, outflow limit and apply.** Each segment sums its outgoing raw
 fluxes `O`. If `O > V`, every outgoing flux of that segment becomes
@@ -293,16 +296,20 @@ level 0.
 The tests do not assume a tilt never forms. Gate 6 measures the residual
 spread of two equalised basins and reports it against this bound.
 
-**Every state comes to rest, by a bound.** No state moves for ever: Chezy
-friction takes at least the exact `kappa c |c|` a step (`kappa = Kf /
-h_bar`, rounded up, at least one count while `c != 0`), and advection and
-the limiter only remove energy. Friction alone brings any amplitude under
-`c_th = sqrt(G band / h_bar)`, the static rule's threshold, within
-`N = 3 pi / (4 kappa c_th)` steps whatever the start (an oscillation's
-amplitude obeys `dA/dn = -(4 / 3 pi) kappa A^2`), and then every face meets
-the rule. With the worst link (`h_bar` the deepest opening, band 2) this is
-the bound gate 6 asserts: 3.97e7 steps for its sealed chamber and 9.4e8 for
-its basins, against 19,056 and 198,665 measured. The margin is the
+**Every state comes to rest, by a bound.** No state moves for ever:
+semi-implicit Chezy friction (section 7) takes `kappa c* |c_old| / (1 +
+kappa |c_old|)` a step (`kappa = Kf / h_bar`), computed from below by under
+`2^-13` of it near the threshold and rounded up to at least one count while
+`c != 0`, and advection and the limiter only remove energy. Friction alone
+brings any amplitude under `c_th = sqrt(G band / h_bar)`, the static
+rule's threshold, within `N = 3 pi (1 + kappa / 2) (1 + 2^-13) / (4 kappa
+c_th)` steps whatever the start (an oscillation's amplitude obeys `dA/dn
+<= -(4 / 3 pi) kappa A^2 / (1 + kappa / 2)` with `A <= 1/2`), and then
+every face meets the rule. With the worst link (`h_bar` the deepest
+opening, band 2) this is the bound gate 6 asserts: 3.97e7 steps for its
+sealed chamber and 9.37e8 for its basins, against 11,657 and 195,051
+measured (19,056 and 198,665 with the explicit decrement this replaced).
+The margin is the
 advection, which relaxes a face toward resting neighbours by
 `h_up / (2 h_bar)` of the difference a step (the chamber's last motion is a
 ring of full segments circulating against resting ones), and the larger
@@ -384,27 +391,77 @@ flows with its full height. Reconstruction uses `zf` as for an open link.
 A pressurised passage at rest between two basins at the same level has
 `Pa* = Pb*` and zero force, as an open face does.
 
-## 7. What this kernel does not do (later steps)
+## 7. Friction
 
-- **Sleep, levels, the hierarchy**: step 3. The tiles of section 8 are the
-  unit step 3 allocates, frees, puts to sleep and hands to threads; today
-  every tile is awake, and a tile set is one level.
-- **Solids answering floors and ceilings**: step 4. The tests build segments
-  by hand.
-- **Friction law**: Chézy, `du/dt = -g u |u| / (C^2 h)`. Manning's depth
-  dependence (`C = h^(1/6) / n`) needs an integer root and comes with
-  substances.
-- **Stiff friction**: the decrement is explicit. Where `kappa |c| > 1`
-  (`kappa = Kf / h_bar`, and `Kf` grows as `2^L`: a 1 m opening at level
-  17 has `kappa` = 200 a Courant), the decrement exceeds `|c|` and its clamp
-  sets `c` to zero every step, so the link does not flow at all instead of
-  at its steady `sqrt(G dP / kappa)` (`tests/widths.rs` shows it). A
-  semi-implicit decrement, `c' = c* / (1 + kappa |c_old|)` (Bates et al.
-  2010, LISFLOOD-FP), reaches the steady flow at any `kappa` and equals the
-  explicit one to first order where it is small. It needs one more
-  reciprocal a moving link and belongs with the friction law's change.
-- **Coriolis, wind stress, metric terms of a cube-sphere chart**: f3/f4.
-- **Sub-atmospheric pressure in full segments**: not represented (section 6).
+**Law.** Chezy, `du/dt = -g u |u| / (C^2 h)`, with `C` a property of each
+substance (its table row's `chezy`; 0 is frictionless). A row carries it as
+the friction factor `r = floor(2^40 g / C^2)` (`units::friction_factor`:
+2^32.6 at `C = 40`). A segment's factor is the volume-weighted mean of its
+liquids' factors (the only liquid's exactly), and a link's is the mean of
+its two segments', or the wet side's when one holds no liquid
+(`components::link_friction`). A one-substance tile uses its substance's
+factor. The link gets it as `Kf = r 2^(L - 28)` per delta of depth, a
+32-bit mantissa and a shift (`LevelConsts::kf`, under 2^-31 lost).
+
+**Form: semi-implicit** (Bates, Horritt and Fewtrell 2010, the LISFLOOD-FP
+form):
+
+```
+c' = c* / (1 + kappa |c_old|)        kappa = Kf / h_bar
+```
+
+with `c*` the velocity after gravity, advection and the clamp, and `c_old`
+the link's velocity at the start of the step. The explicit decrement
+`kappa c |c|` it replaced exceeds `|c|` once `kappa |c| > 1`. `Kf` grows as
+`2^L`, so a 1 m opening at level 17 has `kappa` = 200 a Courant; the clamp
+that kept the explicit decrement from reversing the flow then set `c` to
+zero every step, and the level-17 cave of `tests/widths.rs` never filled.
+The semi-implicit form only shrinks `|c|`, never reverses it, and at a
+fixed point `c = (c + G') / (1 + kappa c)` gives `kappa c^2 = G'`: the
+Chezy steady state, at any `kappa`. Where `kappa |c|` is small it equals
+the explicit form to first order. A fully implicit `c' (1 + kappa |c'|) =
+c*` needs a square root a link, and an exponential decay an integer
+exponential; both have the same fixed point, so the division is kept.
+
+**Integer form** (`kernel::friction`). With `c_t = c / 2^32` (Q30),
+`tau = kappa |c_old|` in Q32 is `8 Kf c_t,old / (2 h_bar)`:
+
+- `p = Kf_m c_t,old` (under 2^32 x 2^29), normalised to 32 bits;
+- times the reciprocal of `2 h_bar` (`fixed::Recip`, the one advection
+  shares; under 2^31), a `u64`;
+- shifted to Q32, saturating at 2^62.
+
+Then `W = tau / (2^32 + tau)` in Q32 from one more reciprocal, and the
+decrement is `ceil(|c*| W / 2^32)`, formed from the two 32-bit halves of
+`|c*|` (under 2^61), clamped to `[1, |c*|]`. Every product is at most 64
+bits. No friction acts while `c_old` is zero (`tau` is zero).
+
+**Error.** `tau` is under exact by the five 32-bit normalisations (`Kf`,
+`p`, the two reciprocals and `tau`'s own, each under `3 x 2^-31`
+relative), one count of `tau` and of `W` in Q32, two counts of `tau` from
+its shift to the exponent of the reciprocal of `2^32 + tau` while `tau` is
+under one, and one count of `c_t,old` (Q30). The decrement's rounding up
+adds two counts of `c`. `kappa c^2 = G'` halves each relative error in
+the steady velocity. The constants add half of `g62`'s rounding and of
+`r`'s. `tests/friction.rs` derives this bound from the run's integers and
+measures, against `C sqrt(h S)`:
+
+| Level | Case | One link from rest | Bound | Sloped channel, tile step | Bound |
+|---|---|---|---|---|---|
+| 0 | 0.5 m, S = 1e-3 | 1.16e-6 | 2.59e-6 | 1.81e-6 | 2.59e-6 |
+| 8 | 2 m, S = 1e-3 | 1.18e-8 | 2.75e-8 | 1.26e-8 | 2.75e-8 |
+| 17 | 10 m, S = 1e-4 | 5.18e-9 | 9.17e-9 | 6.80e-9 | 1.03e-8 |
+
+Level 0's bound is the loosest: `tau` there is 1.8e-4 a step, so its Q32
+count is 7.7e5. The channel test starts every link at the integer fixed
+point and checks the interior (further than `t` cells from either end at
+step `t`) for 100 steps: equal neighbours add no advection and equal
+fluxes keep the depth, so the interior is the single link's iteration
+through the real tile step, with the factor taken from the segments'
+contents.
+
+**Rest.** Section 3 derives the step by which every state rests under this
+form; gate 6 asserts it.
 
 ## 8. Tiles
 
@@ -563,15 +620,12 @@ relative. The update `sum w_k trunc((c_k - c) / 2^32)` is Q32 times Q30
 (each term at most 2^62, the sum at most 2^62), truncated toward zero
 (dissipative).
 
-**Friction.** The Chezy decrement is `dc = Kf c |c| / h_bar`, with
-`Kf = g 2^(L + 12) / C^2` per delta of depth (`LevelConsts::new`). It is
-computed as `ceil(8 Kf c_t^2 / (2 h_bar))` in Q62 from 32-bit mantissas:
-the top 32 bits of `c_t^2` (under 2^58), `Kf`'s mantissa and the reciprocal
-of `2 h_bar`, so the products are `u32 x u32` and `u32 x u31`. Each factor
-is taken from below, so the product is under the exact decrement by a
-relative 2^-28 at most, and the ceiling then makes it at least one count.
-It is clamped to `|c|`, so friction never reverses a flow (section 7 on
-where that clamp acts).
+**Friction.** Section 7: `Kf_m c_t,old` (`u32 x u29`) normalised to 32
+bits, times the reciprocal of `2 h_bar` (`u32 x u31`); `W` from the
+reciprocal of `2^32 + tau` (`u32 x u31`); the decrement from the two
+halves of `|c*|` against `W` (`u32 x u33` at most, under 2^64). The
+decrement is rounded up and clamped to `[1, |c*|]`, so friction never
+reverses a flow.
 
 **Static rule.** `2 h2 c_t^2 < band g62` is compared exactly: each side is
 two 64-bit words formed from four `u32 x u32` products (`fixed::mul_wide`),
@@ -596,3 +650,16 @@ BMI2, LZCNT) and choosing it at run time measured no change, so it is not
 kept. A hand-written four-lane form is possible because every product is
 `u32 x u32` (`vpmuludq`, four lanes of AVX2), and is the route to a higher
 rate a core; it is not built.
+
+## 10. What this kernel does not do (later steps)
+
+- **Sleep, levels, the hierarchy**: step 3. The tiles of section 8 are the
+  unit step 3 allocates, frees, puts to sleep and hands to threads; today
+  every tile is awake, and a tile set is one level.
+- **Solids answering floors and ceilings**: step 4. The tests build segments
+  by hand.
+- **Manning's depth dependence** (`C = h^(1/6) / n`): the law is Chezy
+  with a constant `C` a substance (section 7). A depth-dependent `C` needs
+  an integer root a link.
+- **Coriolis, wind stress, metric terms of a cube-sphere chart**: f3/f4.
+- **Sub-atmospheric pressure in full segments**: not represented (section 6).

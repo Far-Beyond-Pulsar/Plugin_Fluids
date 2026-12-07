@@ -65,7 +65,11 @@ fn rough_lake(level: u32, nx: usize, ny: usize) -> (TileSet, usize, usize) {
             columns.push(vec![SegmentSpec::open(bed, wet(bed))]);
         }
     }
-    (TileSet::new(&GridSpec { nx, ny, columns }, k, &water(40)), islands, caves)
+    (
+        TileSet::new(&GridSpec { nx, ny, columns }, k, &water(40)),
+        islands,
+        caves,
+    )
 }
 
 fn check_rest(level: u32, nx: usize, ny: usize) {

@@ -160,7 +160,11 @@ fn reaction_follows_its_rate_law_and_releases_its_energy_exactly() {
         assert_eq!(o0 - mass_in(&cell, oxy), 4 * extents);
         assert_eq!(mass_in(&cell, exh), 4 * extents);
         assert_eq!(mass_in(&cell, smoke), extents);
-        assert_eq!(cell.energy - e0, extents * 50_000_000, "energy released is extents x release");
+        assert_eq!(
+            cell.energy - e0,
+            extents * 50_000_000,
+            "energy released is extents x release"
+        );
         assert_eq!(c.energy(), total0);
         let exact = f0 as f64 * (1.0 - k).powi(s as i32);
         let d = (mf as f64 - exact).abs();

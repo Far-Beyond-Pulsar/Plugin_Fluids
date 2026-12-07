@@ -16,7 +16,7 @@ Phase f1 is in progress. What is here:
 
 | Crate | Path | What |
 |---|---|---|
-| `fluids_sim` | `sim/` | The authoritative solvers: pure integer Rust with no dependency. Today the column kernel for liquids (`sim/KERNEL.md`, `sim/UNITS.md`) and its gates |
+| `fluids_sim` | `sim/` | The authoritative solvers: pure integer Rust with no dependency. Today the column kernel for liquids with its friction (`sim/KERNEL.md`, `sim/UNITS.md`), the substances it moves as components (`sim/SUBSTANCES.md`) and their gates |
 
 The plugin's descriptor, root crate, components and feature are not here yet.
 
@@ -27,16 +27,22 @@ is, exactly, in integers (`sim/SUBSTANCES.md`):
 
 | Module | What |
 |---|---|
+| `kernel` | The column kernel's phases for one link and one segment: heads, momentum with semi-implicit friction, share and carry, outflow, limit, apply |
+| `tiles` | The tile set: storage per tile class (empty, uniform, heat, mixed), the step (`step_dense` for one liquid at one energy, `step_comp` for components), class changes, the process pass, the contents API and the ledgers |
+| `components` | Phases C to E for components: the fraction `phi`, a component's flux, a link's friction factor, a segment's energy |
+| `energy` | Energy as a component: energy level units, `eps V + rho` |
+| `lanes` | A segment's components as processes and sources see them |
+| `cell` | The exchange form of a segment's contents (`Cell`, `Part`) and `Booked` |
+| `process` | Transitions, decay and reactions in one segment (`react`) |
 | `substance` | The substance table (rows, transitions, reactions), its validation and compiled form |
-| `cell` | A segment's mixed contents: the 64-byte slot block, the energy, the carried remainders; `View` (what every operation takes), `Cell` (the exchange form), `Peek` (reads), `Uniform` |
-| `tile` | A tile's storage classes as arrays: uniform (nothing a segment), heat (one substance, energy varying: `heat_split`, `heat_apply`), mixed (`MixedTile`); exact class changes |
-| `transport` | Moving a mixture with the kernel's fluxes (`split_outflow`, `receive`), diffusion |
-| `round` | Rounding with a carried remainder per entry: every substance's time integral over a link stays within one unit of its exact share |
-| `process` | Transitions, decay and reactions in a segment (`react`) |
-| `wide` | 256-bit intermediates and division by a reciprocal |
+| `levels`, `units` | The hand-over of amounts between levels; the integer units and a level's step constants |
+| `fixed`, `wide` | Rounding shifts, reciprocals, wide comparisons; 256-bit intermediates |
 
-Gates: `sim/tests/subst_gate*.rs`. Cost per class:
-`cargo run --release --example substances_cost`.
+Gates: `sim/tests/subst_*.rs` (classes, ledgers, processes, transport,
+validation, widths), `sim/tests/friction.rs`, and the kernel gates
+`gate*.rs`, `widths.rs`, `remainders.rs`, `state_hash.rs`. Cost per class:
+`cargo run --release --example throughput` (water, heat, mixed with 2 and
+4 components).
 
 ## Build and test
 

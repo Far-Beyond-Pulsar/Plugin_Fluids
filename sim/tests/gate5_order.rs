@@ -26,7 +26,6 @@ mod common;
 use common::*;
 use fluids_sim::{GridSpec, LevelConsts, LinkView, Schedule, SegmentSpec, TileSet};
 
-
 const NX: usize = 40;
 const NY: usize = 32;
 
@@ -227,7 +226,12 @@ fn mixed(t: usize) -> TileSet {
         if (2..8).contains(&i) && (3..9).contains(&j) {
             c.set_cell(i, j, s, &cell_of(&[(id("water"), m / 2), (id("dye"), m / 2)], x.energy));
         } else if (5..11).contains(&i) && (18..26).contains(&j) {
-            c.set_cell(i, j, s, &cell_of(&[(id("water"), m / 3), (id("brine"), m)], x.energy * 2));
+            c.set_cell(
+                i,
+                j,
+                s,
+                &cell_of(&[(id("water"), m / 3), (id("brine"), m)], x.energy * 2),
+            );
         } else if (9..14).contains(&i) && (10..16).contains(&j) {
             c.set_temperature(i, j, s, 330_000);
         } else if (16..20).contains(&i) && (20..24).contains(&j) {
@@ -250,7 +254,12 @@ fn components_are_order_independent() {
         let n = NX.div_ceil(t) * NY.div_ceil(t);
         runs.push((format!("tile {t}"), mixed(t), None, 1));
         if t == 7 {
-            runs.push((format!("tile {t}, reversed"), mixed(t), Some((0..n as u32).rev().collect()), 1));
+            runs.push((
+                format!("tile {t}, reversed"),
+                mixed(t),
+                Some((0..n as u32).rev().collect()),
+                1,
+            ));
             runs.push((format!("tile {t}, shuffled"), mixed(t), Some(shuffled(n, 5)), 1));
             runs.push((format!("tile {t}, 3 threads"), mixed(t), None, 3));
         }
@@ -293,5 +302,8 @@ fn components_are_order_independent() {
     );
     assert!(seen[1] > 0 && seen[2] > 0 && seen[3] > 0, "every class must occur");
     assert!(changes > 0, "tiles must change class");
-    assert!(made("exhaust") > 0 && made("vapour") > 0 && made("smoke") > 0, "the processes must run");
+    assert!(
+        made("exhaust") > 0 && made("vapour") > 0 && made("smoke") > 0,
+        "the processes must run"
+    );
 }

@@ -1,9 +1,27 @@
 //! Exact integer fluid state and its kernels (`fluids.md`, section 3).
 //!
-//! This crate holds the liquid column kernel (phase f1 step 2) and the tiles
-//! it steps (`tiles.rs`), the hand-over of amounts between levels
-//! (`levels.rs`), and substances and heat (phase f1 step 1, `SUBSTANCES.md`).
-//! `UNITS.md` derives the units; `KERNEL.md` derives the scheme.
+//! `UNITS.md` derives the units, `KERNEL.md` the column kernel and its
+//! friction, `SUBSTANCES.md` the substances, the energy and how the
+//! kernel's phases move them as components. Modules:
+//!
+//! - `kernel`: the column kernel's phases for one link and one segment
+//!   (heads, momentum with semi-implicit friction, share and carry, outflow,
+//!   limit, apply).
+//! - `tiles`: the tile set: storage, the step over tiles (`step_dense` for a
+//!   window of one liquid at one energy, `step_comp` for components), the
+//!   tile classes and their settling, the process pass, the contents API
+//!   and the ledgers.
+//! - `components`: the kernel's phases C to E for components: the fraction
+//!   `phi`, a component's flux, a link's friction, a segment's energy.
+//! - `energy`: energy as a component (energy level units, `eps V + rho`).
+//! - `lanes`: a segment's components as processes and sources see them.
+//! - `cell`: the exchange form of a segment's contents, and `Booked`.
+//! - `process`: transitions, decay and reactions in one segment.
+//! - `substance`: the substance table, its validation and compiled form.
+//! - `levels`: the hand-over of amounts between levels.
+//! - `units`: the integer units and a level's step constants.
+//! - `fixed`: rounding shifts, reciprocals and wide comparisons.
+//! - `wide`: 256-bit intermediates.
 //!
 //! No float type or float arithmetic appears in this library: the crate
 //! denies `clippy::float_arithmetic`, and `tests/no_floats.rs` rejects any

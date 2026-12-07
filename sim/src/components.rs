@@ -136,7 +136,10 @@ mod tests {
             if x0 == i64::from(v) * ct {
                 assert_eq!(q, ct as u64);
             } else {
-                assert!(q <= exact && exact - q <= (exact >> 29) + 1, "x0 {x0} v {v}: {q} against {exact}");
+                assert!(
+                    q <= exact && exact - q <= (exact >> 29) + 1,
+                    "x0 {x0} v {v}: {q} against {exact}"
+                );
             }
             let neg = phi(-x0, v, -c, &mut rec);
             assert_eq!(neg, q);

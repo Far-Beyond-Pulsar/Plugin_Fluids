@@ -265,7 +265,11 @@ fn friction(mag: u64, old: u64, rh: Recip, (fm, fe): (u64, i32)) -> u64 {
     // tau = 8 (p / 2^fe) (rh.m / 2^(62 + rh.e)) = q 2^(es + 3 - 62 - fe - rh.e).
     let s = 59 + fe + rh.e - es as i32;
     let tau = if s <= 0 {
-        if (q.leading_zeros() as i32) < 2 - s { 1u64 << 62 } else { q << -s }
+        if (q.leading_zeros() as i32) < 2 - s {
+            1u64 << 62
+        } else {
+            q << -s
+        }
     } else if s >= 64 {
         0
     } else {

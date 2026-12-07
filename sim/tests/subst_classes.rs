@@ -67,7 +67,10 @@ fn writing_a_segment_back_changes_nothing() {
     assert_eq!(snapshot(&c), snap0);
     assert_eq!(c.ledger, ledger0);
     assert!(c.ledger_holds());
-    eprintln!("gate 8: every segment written back through the exchange form, classes {classes:?} -> {:?}, no bit changed", c.class_counts());
+    eprintln!(
+        "gate 8: every segment written back through the exchange form, classes {classes:?} -> {:?}, no bit changed",
+        c.class_counts()
+    );
 }
 
 #[test]
@@ -91,5 +94,7 @@ fn a_dye_drop_mixes_its_tile_and_leaves_it() {
     step(&mut c);
     let classes = c.class_counts();
     assert_eq!(classes.3, 0, "no tile stays mixed once the dye is gone: {classes:?}");
-    eprintln!("gate 8: dye drop of {held} quanta, exact after 50 steps; taken out, every tile settles back to one liquid ({classes:?})");
+    eprintln!(
+        "gate 8: dye drop of {held} quanta, exact after 50 steps; taken out, every tile settles back to one liquid ({classes:?})"
+    );
 }

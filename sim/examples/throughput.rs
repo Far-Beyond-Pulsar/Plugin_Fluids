@@ -10,32 +10,47 @@
 //! - caves: the moving state with every 4th column a cave under a slab
 //!   (two segments, more links a column);
 //! - waves: a 1 m deep basin under a standing wave, every link carrying
-//!   flux (the target's "moving single-segment columns").
+//!   flux (the target's "moving single-segment columns");
+//! - heat: the waves with every segment at its own temperature (Heat
+//!   tiles: the energy is a component);
+//! - mixed 2: the waves with water and dye in every segment in varying
+//!   parts (two components and the energy);
+//! - mixed 4: the waves with water, dye and brine in varying parts and a
+//!   carried gas (four components and the energy).
 //!
 //! Pin the process to as many cores as threads when measuring.
 
 use fluids_sim::substance::{Phase, SubstanceRow, Table};
-use fluids_sim::{Fluid, GridSpec, LevelConsts, Schedule, SegmentSpec, TileSet};
+use fluids_sim::{Cell, Fluid, GridSpec, LevelConsts, Part, Schedule, SegmentSpec, TileSet};
 use std::sync::Arc;
 use std::time::Instant;
 
-/// Water (Chezy 40) at 20 C.
-fn water() -> Fluid {
-    let row = SubstanceRow {
-        name: "water".into(),
-        phase: Phase::Liquid,
-        density_g_m3: 1_000_000,
+fn row(name: &str, phase: Phase, density: u32, chezy: u32) -> SubstanceRow {
+    SubstanceRow {
+        name: name.into(),
+        phase,
+        density_g_m3: density,
         aerosol_unit_quanta: 0,
-        chezy: 40,
+        chezy,
         diffusion_mm2_s: 0,
         heat_capacity_mj_kg_k: 4_181_300,
         energy_j_kg: 0,
         decay: None,
         optics: vec![],
         tags: vec![],
-    };
+    }
+}
+
+/// Water (Chezy 40) at 20 C, with dye, brine and a gas for the mixed
+/// scenes (no processes).
+fn water() -> Fluid {
     let table = Table {
-        substances: vec![row],
+        substances: vec![
+            row("water", Phase::Liquid, 1_000_000, 40),
+            row("dye", Phase::Liquid, 1_000_000, 40),
+            row("brine", Phase::Liquid, 1_200_000, 25),
+            row("gas", Phase::Gas, 1977, 40),
+        ],
         ..Default::default()
     };
     Fluid {
@@ -53,6 +68,65 @@ enum Scene {
     Rest,
     Caves,
     Waves,
+}
+
+/// Deterministic hash noise in [0, 1000).
+fn noise(i: usize, j: usize, s: usize) -> u128 {
+    ((i * 7919 + j * 104_729 + s * 15_485_863) % 1000) as u128
+}
+
+/// The waves with components: `lanes` 1 sets a temperature a segment
+/// (Heat), 2 adds dye, 4 adds dye, brine and a gas.
+fn components(lanes: usize) -> TileSet {
+    let mut c = grid(Scene::Waves);
+    for j in 0..N {
+        for i in 0..N {
+            let x = c.cell(i, j, 0);
+            if lanes == 1 {
+                c.set_temperature(i, j, 0, 283_150 + 20 * noise(i, j, 1) as u32);
+                continue;
+            }
+            let m = x.parts[0].mass;
+            let mut parts = vec![];
+            let f = noise(i, j, 2);
+            if lanes == 2 {
+                parts.push(Part {
+                    id: 0,
+                    mass: m * (1000 - f) / 1000,
+                });
+                parts.push(Part {
+                    id: 1,
+                    mass: m * f / 1000,
+                });
+            } else {
+                let g = noise(i, j, 3) * (1000 - f) / 1000;
+                parts.push(Part {
+                    id: 0,
+                    mass: m * (1000 - f - g) / 1000,
+                });
+                parts.push(Part {
+                    id: 1,
+                    mass: m * f / 1000,
+                });
+                parts.push(Part {
+                    id: 2,
+                    mass: m * g / 1000,
+                });
+                parts.push(Part { id: 3, mass: m / 1000 });
+            }
+            parts.retain(|p| p.mass > 0);
+            c.set_cell(
+                i,
+                j,
+                0,
+                &Cell {
+                    parts,
+                    energy: x.energy,
+                },
+            );
+        }
+    }
+    c
 }
 
 fn grid(scene: Scene) -> TileSet {
@@ -92,6 +166,7 @@ fn grid(scene: Scene) -> TileSet {
 }
 
 fn measure(name: &str, mut c: TileSet, steps: u32, threads: usize) {
+    let classes = c.class_counts();
     let sched = Schedule::Threads(threads);
     for _ in 0..20 {
         c.step_with(sched);
@@ -106,11 +181,12 @@ fn measure(name: &str, mut c: TileSet, steps: u32, threads: usize) {
     let moving = links.iter().filter(|l| l.flux != 0).count();
     let rate = (N * N) as f64 * f64::from(steps) / s;
     println!(
-        "{name:8} {threads} thread(s): {} segments, {} links ({moving} moving), {steps} steps in {s:.3} s: {:.1} M column-steps/s ({:.1} ns a column-step)",
+        "{name:8} {threads} thread(s): {} segments, {} links ({moving} moving), {steps} steps in {s:.3} s: {:.1} M column-steps/s ({:.1} ns a column-step); tile classes (empty, uniform, heat, mixed) {classes:?} at the start, {:?} at the end",
         c.n_segments(),
         links.len(),
         rate / 1e6,
-        1e9 / rate
+        1e9 / rate,
+        c.class_counts()
     );
 }
 
@@ -125,5 +201,8 @@ fn main() {
         measure("at rest", grid(Scene::Rest), 200, n);
         measure("caves", grid(Scene::Caves), 200, n);
         measure("waves", grid(Scene::Waves), 200, n);
+        measure("heat", components(1), 200, n);
+        measure("mixed 2", components(2), 200, n);
+        measure("mixed 4", components(4), 200, n);
     }
 }

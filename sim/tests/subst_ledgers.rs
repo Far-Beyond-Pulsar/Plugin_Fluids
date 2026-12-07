@@ -22,7 +22,10 @@ struct Lcg(u64);
 
 impl Lcg {
     fn below(&mut self, n: u64) -> u64 {
-        self.0 = self.0.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+        self.0 = self
+            .0
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
         (self.0 >> 33) % n
     }
 }
@@ -79,7 +82,11 @@ fn ledgers_hold_after_every_edit_and_step() {
                     let m = x.parts.iter().map(|p| p.mass).sum::<u128>().max(1 << 30);
                     let a = u128::from(rng.below(1000));
                     let parts = [(t.id("water").unwrap(), m * a / 1000), (sub, m * (1000 - a) / 1000)];
-                    let parts: Vec<_> = if parts[0].0 == parts[1].0 { vec![(sub, m)] } else { parts.to_vec() };
+                    let parts: Vec<_> = if parts[0].0 == parts[1].0 {
+                        vec![(sub, m)]
+                    } else {
+                        parts.to_vec()
+                    };
                     c.set_cell(i, j, s, &cell_of(&parts, x.energy));
                 }
                 _ => {
