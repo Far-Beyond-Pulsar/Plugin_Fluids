@@ -136,6 +136,13 @@ impl LevelConsts {
     }
 }
 
+/// The rate denominator of a step, `2^24` times its steps a second:
+/// `60 n 2^(24 - L)`, an integer at every level (processes, SUBSTANCES.md
+/// 6.3).
+pub fn rate_den(consts: &LevelConsts) -> u128 {
+    (u128::from(TICKS_PER_SECOND) * u128::from(consts.substeps)) << (crate::substance::RATE_SHIFT - consts.level)
+}
+
 /// Seconds a step of `consts` as a rational `(2^L, 60 n)`.
 pub fn step_seconds(consts: &LevelConsts) -> (u64, u64) {
     (

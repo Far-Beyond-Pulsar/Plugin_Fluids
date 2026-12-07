@@ -16,8 +16,11 @@ pub const MAX_TEMPERATURE_MK: u32 = 1 << 23;
 /// Largest specific energy content, J/kg: 2^28 = 2.7e8 (above every
 /// chemical fuel; hydrogen is 1.42e8).
 pub const MAX_ENERGY_J_KG: i64 = 1 << 28;
-/// Mass per unit times heat capacity stays under 2^60 (SUBSTANCES.md 3).
-pub const MAX_UNIT_HEAT: u128 = 1 << 60;
+/// Mass per unit times heat capacity stays under 2^43, twice water's
+/// (4.18e12), so a base unit at the hottest temperature holds under
+/// `2^43 x 2^23 / 10^6` = 2^46.1 energy quanta and a segment's energy per
+/// level unit (`eps`, SUBSTANCES.md 3) is under 2^30.1.
+pub const MAX_UNIT_HEAT: u128 = 1 << 43;
 /// Distinct tags a table may intern: a cell's tag set is one `u128`.
 pub const MAX_TAGS: usize = 128;
 /// Substances a table may hold: a slot names one by a `u16`.
@@ -289,7 +292,7 @@ impl Table {
                 }
             };
             if u128::from(mpu) * u128::from(s.heat_capacity_mj_kg_k) >= MAX_UNIT_HEAT {
-                errors.push(err(row, "mass per unit times heat capacity reaches 2^60"));
+                errors.push(err(row, "mass per unit times heat capacity reaches 2^43"));
             }
             if s.energy_j_kg.abs() > MAX_ENERGY_J_KG {
                 errors.push(err(row, format!("energy content beyond +-{MAX_ENERGY_J_KG} J/kg")));
