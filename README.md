@@ -48,14 +48,18 @@ changed. The session puts them in the scene as one `LiveSurface` a fluid
 river. The fluids know no renderer: without the water plugin they are there,
 unseen, and a headless session makes no triangles.
 
-It is drawn from above only, as the water plugin's rivers are, and moves at the
+Where the ground drops away the surface ends at the lip and falls as a white
+sheet, seen from any height; the rest is drawn from above only, as the water
+plugin's rivers are. A wall under water steeper than about 56 degrees counts
+as a drop. There is no spray or foam where a fall lands. The surface moves at the
 30 steps a second of the fluid world. Lava does not glow. A body shows nothing
 in the editor until play begins.
 
 ## State
 
-Phase F1 (pond and bucket) is in progress. Still to come in it: a try in real
-levels on a real GPU. Not saved with a game yet: what flowed, and what containers hold.
+Phase F1 (pond and bucket) is in progress. It was tried in the
+editor on an RTX 3060, in a mesh and in a voxel level; what falling water looks
+like there, and what it all costs a frame, are still to be checked. Not saved with a game yet: what flowed, and what containers hold.
 
 | Crate | Path | What |
 |---|---|---|
