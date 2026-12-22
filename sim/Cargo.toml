@@ -1,7 +1,3 @@
-[workspace]
-members = ["."]
-resolver = "3"
-
 [package]
 name = "fluids_sim"
 version = "0.1.0"
@@ -10,6 +6,3 @@ description = "The fluid world: exact amounts, shallow flow over any ground, bod
 publish = false
 
 [dependencies]
-
-[profile.release]
-debug = 1

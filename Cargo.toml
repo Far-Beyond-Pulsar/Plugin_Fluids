@@ -1,0 +1,39 @@
+[package]
+name = "fluids_plugin"
+version = "0.1.0"
+edition = "2024"
+publish = false
+description = "Fluids (`pulsar.fluids`): the plugin's root crate, the one place it registers everything it contributes (runtime registrations always, the editor's with `editor`)"
+
+[features]
+# The plugin as a library of its own, loaded by the editor from plugins/editor:
+# cargo build -p <this package> --release --features dll
+dll = ["editor", "dep:plugin_editor_api", "plugin_editor_api/editor", "plugin_editor_api/shared-dylibs"]
+editor = []
+
+[dependencies]
+# The plugin library's editor plugin entry point (feature `dll`).
+plugin_editor_api = { workspace = true, optional = true }
+# The plugin gate and the builder its registrations go through.
+pulsar_plugins = { workspace = true }
+fluids_component = { workspace = true }
+# The engine seams the plugin registers into.
+engine_backend = { path = "../../../crates/core/engine_backend", default-features = false, features = ["render"] }
+pulsar_world_registry = { workspace = true }
+inventory = { workspace = true }
+
+[dev-dependencies]
+fluids_sim = { workspace = true }
+glam = { workspace = true }
+pulsar_events = { workspace = true }
+pulsar_scenedb = { workspace = true }
+pulsar_scene_model = { workspace = true }
+pulsar_solids = { workspace = true }
+serde_json = { workspace = true }
+
+[lints]
+workspace = true
+
+# Also the plugin as a library of its own (feature `dll`, loaded by the editor).
+[lib]
+crate-type = ["cdylib", "rlib"]

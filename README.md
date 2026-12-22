@@ -4,7 +4,7 @@ Fluids (water, fog, clouds, smoke) behind one interface: the fluid world, the ga
 
 `pulsar.fluids` ("Fluids") is a plugin of
 [Pulsar-Native](https://github.com/Far-Beyond-Pulsar/Pulsar-Native), the engine and editor that renders with
-[Helio](https://github.com/Far-Beyond-Pulsar/Helio). Pulsar-Native will vendor this repository as a git submodule
+[Helio](https://github.com/Far-Beyond-Pulsar/Helio). Pulsar-Native vendors this repository as a git submodule
 at `plugins/vendor/fluids`.
 
 ## Design
@@ -15,15 +15,40 @@ pumps, the world makes tiles of columns that flow, and folds them back when
 they settle. Every interaction is one operation, `World::transfer`: move an
 exact amount between two ends and return what really moved.
 
+## Components
+
+| Component | What it does |
+|---|---|
+| Fluid Body | A pond, a lake, a sea: fluid standing at the object's height over whatever ground is in a box under it |
+| Fluid Port | A spring, a drain, or a pump to the object it names, at a steady rate |
+| Fluid Container | A bucket or a tank. Scripts call `fill_from`, `pour_at`, `pour_into`, `litres`, `room`, `contents` |
+| Fluid Sensor | Raises `submerged` and `surfaced` on its object. Scripts call `is_submerged`, `metres_under`, `fluid`, `flow` |
+
+A port on an object with a container, or aimed at one, uses the container and
+not the ground there. Every method that moves fluid returns the litres that
+really moved, at once.
+
+The ground is whatever `pulsar_solids` says is solid: voxel terrains and fixed
+physics colliders today. A pond over ground that is still loading waits for it.
+
+## Running beside the game
+
+A play session has one fluid world while any fluid component is in play, on a
+thread of its own at 30 steps a second. The game thread hands over what changed
+each frame and never waits for a step, except when a script moves fluid: that
+waits for the step under way, at most. The next level starts without this
+one's water; a container that outlives the level keeps what it holds.
+
 ## State
 
-Phase F1 (pond and bucket) is in progress. What is here:
+Phase F1 (pond and bucket) is in progress. Still to come in it: drawing the
+fluid. Not saved with a game yet: what flowed, and what containers hold.
 
 | Crate | Path | What |
 |---|---|---|
+| `fluids_plugin` | `.` | The root: the descriptor and everything the plugin registers |
+| `fluids_component` | `component/` | The components, the session and its thread, the ground, the events |
 | `fluids_sim` | `sim/` | The fluid world: ponds at rest, flow over any ground with caves, digging, soaking, buckets, pumps, springs, mixtures. No dependency, no GPU. `sim/KERNEL.md` |
-
-The plugin's descriptor, root crate, components and drawing are not here yet.
 
 ## Build and test
 
@@ -33,4 +58,11 @@ The plugin's descriptor, root crate, components and drawing are not here yet.
 cd sim
 cargo test --release
 cargo run --release --example throughput
+```
+
+The rest builds inside Pulsar-Native, from its root:
+
+```
+just test-crate fluids_plugin
+cargo test -p installed_plugins --test fluids     with physics and a Blueprint
 ```

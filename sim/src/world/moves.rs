@@ -86,7 +86,8 @@ impl World {
         ContainerId(put(&mut self.containers, container))
     }
 
-    /// Takes a container out of the world with what it holds.
+    /// Takes a container out of the world with what it holds. Its id may be
+    /// another's afterwards, so ports that name it go first.
     pub fn remove_container(&mut self, id: ContainerId) -> Contents {
         let contents = self
             .containers
@@ -114,6 +115,14 @@ impl World {
             .map(|container| container.capacity)
     }
 
+    /// Changes how much a container can hold. One that holds more keeps it,
+    /// and takes nothing until it has room again.
+    pub fn set_capacity(&mut self, id: ContainerId, capacity: Amount) {
+        if let Some(container) = self.containers.get_mut(id.0 as usize).and_then(Option::as_mut) {
+            container.capacity = capacity;
+        }
+    }
+
     /// Adds a port that moves `rate` cubic metres a second between two ends,
     /// as far as one has it and the other has room.
     pub fn add_port(&mut self, from: End, to: End, rate: f64) -> PortId {
@@ -128,10 +137,16 @@ impl World {
         ))
     }
 
-    /// Changes a port's rate. Zero shuts it.
-    pub fn set_port_rate(&mut self, id: PortId, rate: f64) {
+    /// Changes a port. A rate of zero shuts it.
+    pub fn set_port(&mut self, id: PortId, from: End, to: End, rate: f64) {
         if let Some(port) = self.ports.get_mut(id.0 as usize).and_then(Option::as_mut) {
-            port.rate = rate;
+            // What is due stays due: a pump on a moving object keeps its pace.
+            *port = Port {
+                from,
+                to,
+                rate,
+                ..*port
+            };
         }
     }
 

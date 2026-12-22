@@ -1,0 +1,83 @@
+//! Springs, drains and pumps.
+
+use engine_class_derive::{engine_class, world_component};
+use pulsar_reflection::Reflectable;
+use serde::{Deserialize, Serialize};
+
+use crate::fluids;
+use crate::session::{InFluid, Scene};
+use crate::simulation::{Point, Thing};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Reflectable, Default)]
+pub enum FluidPortKind {
+    /// Fluid comes out of nowhere here.
+    #[default]
+    Spring,
+    /// Fluid here goes nowhere.
+    Drain,
+    /// Fluid here goes to the target.
+    Pump,
+}
+
+/// Moves fluid at a steady rate, as far as there is some and there is room.
+/// An end on an object with a Fluid Container is that container, and else
+/// the ground there.
+#[engine_class(category = "Fluids", clone, debug, serialize, deserialize)]
+#[category("Port", category_color = "#3BA7D9")]
+#[serde(default)]
+pub struct FluidPortComponent {
+    #[property(category = "Port")]
+    pub enabled: bool,
+    #[property(category = "Port")]
+    pub kind: FluidPortKind,
+    /// What a spring gives: water, oil, honey or lava.
+    #[property(category = "Port")]
+    pub fluid: String,
+    #[property(min = 0.0, max = 1000000.0, step = 10.0, category = "Port")]
+    pub litres_per_second: f32,
+    /// Metres around the object it takes from or gives to.
+    #[property(min = 0.0, max = 50.0, step = 0.1, category = "Port")]
+    pub radius: f32,
+    /// The name of the object a pump gives to.
+    #[property(category = "Port")]
+    pub target: String,
+}
+
+impl Default for FluidPortComponent {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            kind: FluidPortKind::Spring,
+            fluid: fluids::DEFAULT.into(),
+            litres_per_second: 100.0,
+            radius: 0.5,
+            target: String::new(),
+        }
+    }
+}
+
+#[world_component]
+impl FluidPortComponent {}
+
+impl InFluid for FluidPortComponent {
+    fn thing(&self, scene: &mut Scene<'_>) -> Result<Thing, String> {
+        let here = scene.end_at(scene.owner, self.radius);
+        let outside = || fluids::named(&self.fluid).map(Point::Outside);
+        let (from, to) = match self.kind {
+            FluidPortKind::Spring => (outside()?, here),
+            // Outside takes any fluid.
+            FluidPortKind::Drain => (here, Point::Outside(fluids::named(fluids::DEFAULT)?)),
+            FluidPortKind::Pump => {
+                let target = scene
+                    .object(&self.target)
+                    .ok_or_else(|| format!("no object is called \"{}\"", self.target))?;
+                (here, scene.end_at(target, self.radius))
+            }
+        };
+        Ok(Thing::Port {
+            from,
+            to,
+            rate: f64::from(self.litres_per_second.max(0.0)) / 1000.0,
+        })
+    }
+}

@@ -137,3 +137,38 @@ fn a_body_waits_for_ground_it_does_not_know() {
     assert!(held > Amount::ZERO || world.stats().tiles > 0);
     assert_exact(&world);
 }
+
+#[test]
+fn a_change_of_everything_costs_what_the_world_holds() {
+    let loaded = Cell::new(false);
+    let ground = Loading(&loaded);
+    let mut world = world(Settings::default());
+    let pond = world.add_body(pool(WATER, [0.0, 0.0], [32.0, 32.0], 1.0), &ground);
+    assert_eq!(world.level(pond), Some(1.0));
+    assert!(world.body_contents(pond).expect("made").is_empty(), "it waits");
+    loaded.set(true);
+    // Every cell there can be: walking them would never end.
+    let everywhere = CellRect {
+        min: [-(1 << 30); 2],
+        size: [(1 << 31) - 1; 2],
+    };
+    world.terrain_changed(everywhere, &ground);
+    let volume = world.body_contents(pond).expect("made").total().m3();
+    assert!((volume - 1024.0).abs() < 1.0e-6, "{volume}");
+    world.terrain_changed(everywhere, &ground);
+    assert_eq!(world.stats().tiles, 0, "ground that is the same disturbs nothing");
+    assert_exact(&world);
+}
+
+/// Flat ground at 0 m, walled in at 32 x 32 m, unknown until it is loaded.
+struct Loading<'a>(&'a Cell<bool>);
+
+impl Terrain for Loading<'_> {
+    fn columns(&self, area: CellRect, cell: CellSize, out: &mut Columns) -> bool {
+        let inside = |v: f64| (0.0..32.0).contains(&v);
+        for_each_centre(area, cell, |x, y| {
+            out.push((inside(x) && inside(y)).then(|| Span::open(0)));
+        });
+        self.0.get()
+    }
+}

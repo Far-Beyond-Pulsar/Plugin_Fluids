@@ -1,6 +1,8 @@
 //! What is at rest, and how it comes to move and to rest again: bodies,
 //! tiles made and folded away, and edits of the ground.
 
+use std::collections::HashSet;
+
 use super::World;
 use crate::body::{Body, BodyId, BodySpec, Rest, no_floors};
 use crate::contents::Contents;
@@ -561,28 +563,36 @@ impl World {
     }
 
     /// Tells the world that the ground changed, or became known, somewhere in
-    /// a rectangle of cells. Fluid whose place was filled moves up its
+    /// a rectangle of cells, of any size. Fluid whose place was filled moves up its
     /// column, then to the nearest one with room.
     pub fn terrain_changed(&mut self, area: CellRect, terrain: &dyn Terrain) {
-        let [x, y] = area.min;
-        let [w, h] = area.size.map(|size| size as i32);
-        // A tile also reads the columns around it.
-        let (first, last) = (TileKey::of_cell(x - 1, y - 1), TileKey::of_cell(x + w, y + h));
-        for key in (first.y..=last.y).flat_map(|y| (first.x..=last.x).map(move |x| TileKey { x, y })) {
-            for index in 0..self.bodies.len() {
-                let Some(body) = &mut self.bodies[index] else { continue };
-                let Some(place) = body.waiting.iter().position(|waiting| *waiting == key) else {
-                    continue;
-                };
-                let (id, spec) = (BodyId(index as u32), body.spec.clone());
-                if let Some(square) = self.fill(id, &spec, key, terrain) {
-                    if let Some(body) = &mut self.bodies[index] {
-                        body.waiting.swap_remove(place);
-                    }
-                    if square.units > 0 {
+        // What waits is filled first: a square at rest looks at the ones
+        // beside it.
+        let (first, last) = ring_of(area);
+        let mut filled = HashSet::new();
+        for index in 0..self.bodies.len() {
+            let Some(body) = &mut self.bodies[index] else { continue };
+            let (id, spec) = (BodyId(index as u32), body.spec.clone());
+            let (due, mut waiting): (Vec<_>, Vec<_>) = std::mem::take(&mut body.waiting)
+                .into_iter()
+                .partition(|key| (first.x..=last.x).contains(&key.x) && (first.y..=last.y).contains(&key.y));
+            for key in due {
+                match self.fill(id, &spec, key, terrain) {
+                    Some(square) if square.units > 0 => {
                         self.place_square(id, key, square, terrain);
+                        filled.insert(key);
                     }
+                    Some(_) => {}
+                    None => waiting.push(key),
                 }
+            }
+            if let Some(body) = &mut self.bodies[index] {
+                body.waiting = waiting;
+            }
+        }
+        for key in self.squares_in(area) {
+            if filled.contains(&key) {
+                continue;
             }
             if self.by_key.contains_key(&key) {
                 self.rebuild(key, terrain);
@@ -590,6 +600,28 @@ impl World {
                 self.enter(key, FluidId(0), terrain);
             }
         }
+    }
+
+    /// The squares in use that read the ground of an area: every one there
+    /// is, when the area is larger than what the world holds.
+    fn squares_in(&self, area: CellRect) -> Vec<TileKey> {
+        let (first, last) = ring_of(area);
+        let count = i64::from(last.x - first.x + 1) * i64::from(last.y - first.y + 1);
+        if count <= (self.by_key.len() + self.rests.len()) as i64 {
+            return (first.y..=last.y)
+                .flat_map(|y| (first.x..=last.x).map(move |x| TileKey { x, y }))
+                .collect();
+        }
+        let mut keys: Vec<TileKey> = self
+            .by_key
+            .keys()
+            .chain(self.rests.keys())
+            .copied()
+            .filter(|key| (first.x..=last.x).contains(&key.x) && (first.y..=last.y).contains(&key.y))
+            .collect();
+        // One order, whatever the maps' is.
+        keys.sort_unstable_by_key(|key| (key.y, key.x));
+        keys
     }
 
     /// Whether the ground of a square at rest is no longer what it was.
@@ -637,6 +669,7 @@ impl World {
                         other.floor(wrap(i), wrap(j)).is_some()
                     };
                     let inner = rest.floor(i.clamp(1, N), j.clamp(1, N));
+                    let waits = || self.body(rest.body).is_some_and(|body| body.waiting.contains(&beyond));
                     !corner
                         && !self.by_key.contains_key(&beyond)
                         && !self.rests.get(&beyond).is_some_and(wet_beyond)
@@ -645,6 +678,7 @@ impl World {
                                 .iter()
                                 .any(|span| span.floor < level.min(rest.brim) && span.ceiling > floor)
                         })
+                        && !waits()
                 }
             }
         })
@@ -766,4 +800,12 @@ fn withdraw(body: &mut Body, units: i64, per_depth: i64) -> Vec<(FluidId, i64)> 
         left -= held;
     }
     taken
+}
+
+/// The first and the last square that read an area's ground: a square also
+/// reads the columns around it.
+fn ring_of(area: CellRect) -> (TileKey, TileKey) {
+    let [x, y] = area.min;
+    let [w, h] = area.size.map(|size| size as i32);
+    (TileKey::of_cell(x - 1, y - 1), TileKey::of_cell(x + w, y + h))
 }

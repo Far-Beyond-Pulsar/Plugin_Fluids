@@ -1,0 +1,29 @@
+//! The fluid components (`pulsar.fluids`) and the session that runs their
+//! world beside the game.
+//!
+//! - [`body`], [`port`], [`container`], [`sensor`]: what a level is built
+//!   from and what scripts call.
+//! - [`session`]: the game thread's side. A play session has one fluid world
+//!   while any fluid component is in play; each frame it hands over what
+//!   changed.
+//! - [`simulation`]: the fluid world with everything the level put in it, on
+//!   its own thread and clock.
+//! - [`ground`]: what is solid in the level, as that world asks for it.
+//! - [`events`]: what a sensor tells scripts.
+//!
+//! The crate registers nothing: the plugin's root (`fluids_plugin`) does.
+
+pub mod body;
+pub mod container;
+pub mod events;
+pub mod fluids;
+pub mod ground;
+pub mod port;
+pub mod sensor;
+pub mod session;
+pub mod simulation;
+
+pub use body::FluidBodyComponent;
+pub use container::FluidContainerComponent;
+pub use port::{FluidPortComponent, FluidPortKind};
+pub use sensor::FluidSensorComponent;

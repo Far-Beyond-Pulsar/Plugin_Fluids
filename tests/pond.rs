@@ -1,0 +1,407 @@
+//! The fluid components in a level, driven as a game drives them, on ground
+//! that this file registers the way a terrain plugin does.
+
+use std::any::Any;
+use std::sync::{Arc, Mutex};
+
+use fluids_component::ground::to_sim;
+use fluids_component::session::{self, FluidSession};
+use fluids_component::*;
+// Links the plugin's descriptor and `build`.
+use fluids_plugin as _;
+use glam::{DVec3, Vec3};
+use pulsar_events::gamma::{Channel, SubscribeOptions};
+use pulsar_events::{EventHub, FlushPoint};
+use pulsar_scene_model::attachments::{self, NewInstance};
+use pulsar_scene_model::{Name, Transform, TransformValue};
+use pulsar_scenedb::{Component, Entity, World, component_id};
+use pulsar_solids::{ChangeLog, ColumnArea, PlacedSource, Region, SolidColumns, SolidSource, SolidsRegistration};
+use pulsar_world_registry::{ComponentRuntimeState, tick_live_components};
+
+/// Ground whose height is `height(x, z, dug)`, where `dug` is how many metres
+/// of a channel were dug. Nothing is known until it is loaded.
+struct Hills {
+    height: fn(f64, f64, f64) -> f64,
+    state: Mutex<(Option<f64>, ChangeLog)>,
+}
+
+impl Hills {
+    fn dig(&self, dug: f64) {
+        let (now, changes) = &mut *self.state.lock().unwrap();
+        *now = Some(dug);
+        changes.push(Region::around(DVec3::new(dug, 0.0, 16.0), DVec3::splat(4.0)));
+    }
+
+    fn load(&self) {
+        let (now, changes) = &mut *self.state.lock().unwrap();
+        *now = Some(0.0);
+        changes.push(Region::EVERYWHERE);
+    }
+}
+
+impl SolidSource for Hills {
+    fn columns(&self, area: &ColumnArea, out: &mut SolidColumns) -> bool {
+        let Some(dug) = self.state.lock().unwrap().0 else {
+            return false;
+        };
+        for (column, [x, z]) in area.centres() {
+            out.add(column, f64::NEG_INFINITY, (self.height)(x, z, dug));
+        }
+        true
+    }
+
+    fn changes(&self, cursor: u64, out: &mut Vec<Region>) -> u64 {
+        self.state.lock().unwrap().1.since(cursor, out)
+    }
+}
+
+struct HillsHere(Arc<Hills>);
+
+inventory::submit! {
+    SolidsRegistration {
+        origin: env!("CARGO_PKG_NAME"),
+        name: "test.hills",
+        sources: |world, out| {
+            out.extend(world.query::<&HillsHere>().map(|(entity, hills)| PlacedSource {
+                id: entity.bits(),
+                source: hills.0.clone(),
+            }));
+        },
+    }
+}
+
+/// A pond bed 2 m deep and 20 m across around (16, 16) on a plateau at 0 m,
+/// with a valley at -6 m from x = 40, walled in at 72 x 32 m.
+fn plateau(x: f64, z: f64, dug: f64) -> f64 {
+    let channel = (15.0..17.0).contains(&z) && (20.0..40.0).contains(&x) && x < dug;
+    match () {
+        () if !(0.0..72.0).contains(&x) || !(0.0..32.0).contains(&z) => 20.0,
+        () if x >= 40.0 => -6.0,
+        () if channel => -3.0,
+        () if (x - 16.0).hypot(z - 16.0) < 10.0 => -2.0,
+        () => 0.0,
+    }
+}
+
+struct Level {
+    world: World,
+    state: ComponentRuntimeState,
+    hub: EventHub,
+    ground: Arc<Hills>,
+}
+
+impl Level {
+    fn new() -> Self {
+        let mut world = World::new();
+        let ground = Arc::new(Hills {
+            height: plateau,
+            state: Mutex::default(),
+        });
+        ground.load();
+        let entity = world.spawn();
+        world.insert(entity, HillsHere(ground.clone()));
+        Self {
+            world,
+            state: ComponentRuntimeState::default(),
+            hub: EventHub::new(),
+            ground,
+        }
+    }
+
+    fn object(&mut self, name: &str, position: [f64; 3]) -> Entity {
+        let object = self.world.spawn();
+        self.world.insert(object, Name(name.into()));
+        self.world.insert(
+            object,
+            Transform::new(TransformValue {
+                position,
+                ..TransformValue::default()
+            }),
+        );
+        object
+    }
+
+    fn attach<T: Component>(&mut self, owner: Entity, component: T) -> Entity {
+        let instance = attachments::spawn_instance(&mut self.world, owner, NewInstance::new("test")).unwrap();
+        self.world.insert(instance, component);
+        instance
+    }
+
+    /// The pond, filled to half a metre under its edge.
+    fn pond(&mut self) -> Entity {
+        let object = self.object("Pond", [16.0, -0.5, 16.0]);
+        self.attach(
+            object,
+            FluidBodyComponent {
+                size: [28.0; 2],
+                ..Default::default()
+            },
+        )
+    }
+
+    fn bucket(&mut self, capacity_litres: f32) -> Entity {
+        let object = self.object("Bucket", [0.0, 0.0, 0.0]);
+        self.attach(
+            object,
+            FluidContainerComponent {
+                capacity_litres,
+                ..Default::default()
+            },
+        )
+    }
+
+    /// Frames of 1/60 s, each done before the next.
+    fn play(&mut self, seconds: f64) {
+        for _ in 0..(seconds * 60.0).round() as usize {
+            tick_live_components(&mut self.world, &self.hub, 1.0 / 60.0, 1, &mut self.state);
+            if let Some(session) = self.session() {
+                session.wait();
+            }
+            self.hub.flush(FlushPoint::AfterSystems);
+        }
+    }
+
+    fn session(&self) -> Option<&FluidSession> {
+        self.state.scope().resource::<FluidSession>()
+    }
+
+    fn fluid<R>(&self, read: impl FnOnce(&fluids_sim::World) -> R) -> R {
+        let session = self.session().expect("a fluid component is in play");
+        session.shared().with(|simulation| read(simulation.world())).unwrap()
+    }
+
+    /// The surface over a point, in the engine's axes.
+    fn surface(&self, point: [f64; 3]) -> Option<f64> {
+        self.fluid(|world| world.sample(to_sim(point)).map(|sample| sample.surface))
+    }
+
+    fn assert_exact(&self) {
+        self.fluid(|world| assert!(world.balance().is_empty(), "off by {:?}", world.balance()));
+    }
+
+    /// Calls a method the way a script does.
+    fn call<T: Component, R: Any>(
+        &mut self,
+        on: Entity,
+        method: &str,
+        mut args: Vec<Box<dyn Any>>,
+    ) -> Result<R, String> {
+        self.world
+            .call_component_method(on, component_id::<T>(), method, &mut args)
+            .map_err(|error| error.to_string())
+            .map(|result| *result.expect("returns a value").downcast().expect("of this type"))
+    }
+
+    fn litres(&mut self, container: Entity) -> f64 {
+        self.call::<FluidContainerComponent, _>(container, "litres", vec![])
+            .unwrap()
+    }
+}
+
+#[test]
+fn a_dug_channel_drains_the_pond() {
+    let mut level = Level::new();
+    let pond = level.pond();
+    level.play(0.5);
+    assert_eq!(level.surface([16.0, -1.0, 16.0]), Some(-0.5));
+    assert_eq!(level.fluid(|world| world.stats().tiles), 0, "still water costs nothing");
+    for metre in 21..=40 {
+        level.ground.dig(f64::from(metre));
+        level.play(0.2);
+    }
+    level.assert_exact();
+    let mut seconds = 0;
+    while level.fluid(|world| world.stats().awake) > 0 {
+        level.play(10.0);
+        seconds += 10;
+        assert!(
+            seconds < 600,
+            "it never comes to rest: {:?}",
+            level.fluid(|world| world.stats())
+        );
+    }
+    level.assert_exact();
+    // The pond's bed is at -2 m and the channel's under it.
+    let left = level.surface([12.0, -1.5, 12.0]).unwrap_or(-2.0);
+    assert!(left < -1.95, "the pond still stands at {left}");
+    let valley = level.surface([60.0, -5.0, 16.0]).expect("the water is in the valley");
+    assert!(valley > -5.9, "{valley}");
+    // Without the component its resting water goes, and the flowed water stays.
+    level.bucket(1.0);
+    level.play(0.1);
+    level.world.despawn(pond);
+    level.play(0.1);
+    assert!(level.surface([60.0, -5.0, 16.0]).is_some());
+    level.assert_exact();
+}
+
+#[test]
+fn a_script_fills_a_bucket_and_pours_it_out() {
+    let mut level = Level::new();
+    level.pond();
+    let bucket = level.bucket(10.0);
+    let tank = level.bucket(6.0);
+    level.play(0.2);
+    let water: Box<dyn Any> = Box::new(Vec3::new(16.0, -0.6, 16.0));
+    let dry: Box<dyn Any> = Box::new(Vec3::new(3.0, 0.0, 3.0));
+
+    let filled: f64 = level
+        .call::<FluidContainerComponent, _>(bucket, "fill_from", vec![water, Box::new(50.0f64)])
+        .unwrap();
+    assert!((filled - 10.0).abs() < 1.0e-3, "a 10 litre bucket took {filled}");
+    assert_eq!(level.litres(bucket), filled, "at once, without a frame in between");
+    let name: String = level
+        .call::<FluidContainerComponent, _>(bucket, "contents", vec![])
+        .unwrap();
+    assert_eq!(name, "water");
+
+    let tank_object = attachments::owner_of(&level.world, tank).unwrap();
+    let poured: f64 = level
+        .call::<FluidContainerComponent, _>(bucket, "pour_into", vec![Box::new(tank_object), Box::new(50.0f64)])
+        .unwrap();
+    assert!((poured - 6.0).abs() < 1.0e-3, "a 6 litre tank took {poured}");
+    level.assert_exact();
+
+    let out: f64 = level
+        .call::<FluidContainerComponent, _>(bucket, "pour_at", vec![dry, Box::new(50.0f64)])
+        .unwrap();
+    assert!(out > 3.0, "the last four litres: {out}");
+    assert!((level.litres(bucket) - (filled - poured - out)).abs() < 1.0e-9);
+    level.assert_exact();
+    level.play(1.0);
+    level.assert_exact();
+
+    let nothing: Result<f64, _> =
+        level.call::<FluidContainerComponent, _>(bucket, "pour_into", vec![Box::new(bucket), Box::new(1.0f64)]);
+    assert!(nothing.is_err(), "that is not an object with a container");
+}
+
+#[test]
+fn a_sensor_tells_when_it_goes_under_and_surfaces() {
+    let mut level = Level::new();
+    level.pond();
+    let player = level.object("Player", [16.0, 1.0, 16.0]);
+    let sensor = level.attach(
+        player,
+        FluidSensorComponent {
+            offset: [0.0, 0.5, 0.0],
+            ..Default::default()
+        },
+    );
+    let told = Arc::new(Mutex::new(Vec::new()));
+    let _subscriptions: Vec<_> = [events::SUBMERGED, events::SURFACED]
+        .into_iter()
+        .map(|event| {
+            let id = level
+                .hub
+                .register(events::descriptor(event), pulsar_events::EventCategory::Physics)
+                .unwrap();
+            let told = told.clone();
+            level.hub.bus().subscribe_dyn(
+                id,
+                SubscribeOptions::channel(Channel::Entity(player.bits())),
+                move |_| told.lock().unwrap().push(event),
+            )
+        })
+        .collect();
+    level.play(0.2);
+    assert!(told.lock().unwrap().is_empty());
+    let move_to = |level: &mut Level, y| {
+        level.world.get_mut::<Transform>(player).unwrap().get_mut().position[1] = y;
+        level.play(0.2);
+    };
+    move_to(&mut level, -1.5);
+    let under: f64 = level
+        .call::<FluidSensorComponent, _>(sensor, "metres_under", vec![])
+        .unwrap();
+    assert!((under - 0.5).abs() < 0.01, "{under}");
+    move_to(&mut level, 0.0);
+    assert_eq!(*told.lock().unwrap(), [events::SUBMERGED, events::SURFACED]);
+    let under: bool = level
+        .call::<FluidSensorComponent, _>(sensor, "is_submerged", vec![])
+        .unwrap();
+    assert!(!under);
+}
+
+#[test]
+fn a_pump_fills_the_tank_it_names_and_a_drain_empties_it() {
+    let mut level = Level::new();
+    level.pond();
+    let pump = level.object("Pump", [16.0, -1.0, 16.0]);
+    let pump = level.attach(
+        pump,
+        FluidPortComponent {
+            kind: FluidPortKind::Pump,
+            litres_per_second: 100.0,
+            target: "Tank".into(),
+            ..Default::default()
+        },
+    );
+    // The tank comes later than the pump that names it.
+    level.play(0.5);
+    let object = level.object("Tank", [50.0, 0.0, 16.0]);
+    let tank = level.attach(
+        object,
+        FluidContainerComponent {
+            capacity_litres: 1000.0,
+            ..Default::default()
+        },
+    );
+    level.play(1.0);
+    let before = level.litres(tank);
+    level.play(5.0);
+    let rate = (level.litres(tank) - before) / 5.0;
+    assert!((rate - 100.0).abs() < 5.0, "{rate} litres a second");
+    level.play(6.0);
+    assert!((level.litres(tank) - 1000.0).abs() < 1.0e-3, "full");
+    level.assert_exact();
+
+    level.world.get_mut::<FluidPortComponent>(pump).unwrap().enabled = false;
+    level.attach(
+        object,
+        FluidPortComponent {
+            kind: FluidPortKind::Drain,
+            litres_per_second: 500.0,
+            ..Default::default()
+        },
+    );
+    level.play(3.0);
+    assert!(level.litres(tank) < 10.0, "{} left", level.litres(tank));
+    level.assert_exact();
+}
+
+#[test]
+fn water_waits_for_the_ground_to_load() {
+    let mut level = Level::new();
+    level.ground.state.lock().unwrap().0 = None;
+    level.pond();
+    level.play(0.2);
+    assert_eq!(level.surface([16.0, -1.0, 16.0]), None);
+    level.ground.load();
+    level.play(0.2);
+    assert_eq!(level.surface([16.0, -1.0, 16.0]), Some(-0.5));
+    assert_eq!(level.fluid(|world| world.stats().tiles), 0, "it was filled at rest");
+}
+
+#[test]
+fn the_next_level_keeps_the_bucket_and_not_the_water() {
+    let mut level = Level::new();
+    let pond = level.pond();
+    let bucket = level.bucket(10.0);
+    level.play(0.2);
+    let water: Vec<Box<dyn Any>> = vec![Box::new(Vec3::new(16.0, -0.6, 16.0)), Box::new(10.0f64)];
+    let held: f64 = level
+        .call::<FluidContainerComponent, _>(bucket, "fill_from", water)
+        .unwrap();
+    level.world.despawn(pond);
+    level.play(0.1);
+    session::level_ended(&mut level.world, level.state.scope_mut());
+    level.play(0.1);
+    assert_eq!(level.litres(bucket), held);
+    assert_eq!(level.surface([16.0, -1.0, 16.0]), None);
+    level.assert_exact();
+    // The last component stops the thread.
+    level.world.despawn(bucket);
+    level.play(0.1);
+    assert!(level.session().is_none());
+}
