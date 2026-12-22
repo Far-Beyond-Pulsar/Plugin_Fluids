@@ -79,6 +79,14 @@ own, how much of the depth it is. A flux takes each fluid in proportion, split
 with integers that add up (`src/mix.rs`). Fluids mix evenly: oil does not rise
 to the top.
 
+## Foam
+
+Foam is a share from 0 to 1 a column, for the picture only: nothing in the
+step reads it. It travels with the flow (upwind), loses 0.4 of itself a second,
+and is made in two places: where fluid drops 1.5 cells or more onto a column, by how much
+lands, and where flows run into each other or slow down sharply, as in a
+hydraulic jump. A pond that sways makes none.
+
 ## Rest
 
 - A tile sleeps after a second in which no face carried `still` or more.
