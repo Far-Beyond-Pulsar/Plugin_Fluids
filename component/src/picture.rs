@@ -3,8 +3,8 @@
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
-use fluids_sim::{FluidId, Patch, Stamp, TileKey, World};
-use helio_water_api::LiveSurface;
+use fluids_sim::{FluidId, Patch, Stamp, Style, TileKey, Vertex, World};
+use helio_water_api::{LiveSurface, SurfaceVertex};
 
 use crate::fluids;
 use crate::ground::to_world;
@@ -15,11 +15,23 @@ pub struct Picture {
     /// In the engine's axes.
     pub origin: [f64; 3],
     pub surfaces: BTreeMap<u16, LiveSurface>,
+    /// The game time at which the next step is due. Until then the surface
+    /// glides to where it is pictured.
+    pub until: f64,
+}
+
+/// In the engine's axes.
+fn vertex(vertex: &Vertex) -> SurfaceVertex {
+    let [x, y, height] = vertex.at;
+    let mut drawn = SurfaceVertex::new([x, height, y], vertex.depth).flowing(vertex.flow, vertex.slope);
+    (drawn.rise, drawn.foam) = (vertex.rise, vertex.foam);
+    drawn
 }
 
 /// Keeps the triangles of the squares that did not change.
 #[derive(Default)]
 pub(crate) struct Painter {
+    pub style: Style,
     /// In the fluid world's axes. It stays, or every square would change.
     origin: Option<[f64; 3]>,
     /// The world's revision when it was last looked at.
@@ -28,8 +40,15 @@ pub(crate) struct Painter {
 }
 
 impl Painter {
-    /// The world as it is now, if that is not as it was.
-    pub fn paint(&mut self, world: &World) -> Option<Picture> {
+    pub fn new(style: Style) -> Self {
+        Self {
+            style,
+            ..Self::default()
+        }
+    }
+
+    /// The world as it is `now`, in game time, if that is not as it was.
+    pub fn paint(&mut self, world: &World, now: f64) -> Option<Picture> {
         if self.seen == Some(world.revision()) {
             return None;
         }
@@ -53,20 +72,15 @@ impl Painter {
             let square = old
                 .remove(key)
                 .filter(|(before, _)| *before == stamp)
-                .unwrap_or_else(|| (stamp, world.patches(*key, origin)));
+                .unwrap_or_else(|| (stamp, world.patches(*key, origin, self.style)));
             self.squares.insert(*key, square);
         }
 
-        let mut meshes: BTreeMap<u16, (Vec<[f32; 4]>, Vec<u32>)> = BTreeMap::new();
+        let mut meshes: BTreeMap<u16, (Vec<SurfaceVertex>, Vec<u32>)> = BTreeMap::new();
         for patch in keys.iter().flat_map(|key| &self.squares[key].1) {
             let (vertices, indices) = meshes.entry(patch.fluid.0).or_default();
             let first = vertices.len() as u32;
-            vertices.extend(
-                patch
-                    .vertices
-                    .iter()
-                    .map(|&[x, y, height, depth]| [x, height, y, depth]),
-            );
+            vertices.extend(patch.vertices.iter().map(vertex));
             // The engine's axes are the other way round.
             indices.extend(
                 patch
@@ -81,12 +95,14 @@ impl Painter {
                 vertices: Arc::from(vertices),
                 indices: Arc::from(indices),
                 look: fluids::look(FluidId(fluid)),
+                behind: 0.0,
             };
             (fluid, surface)
         });
         Some(Picture {
             origin: to_world(origin),
             surfaces: surfaces.collect(),
+            until: now + world.until_next_step(),
         })
     }
 }

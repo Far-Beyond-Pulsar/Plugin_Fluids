@@ -1,0 +1,22 @@
+//! What the plugin adds to the editor (the `editor` feature).
+
+use fluids_component::session::BLOCKS_SETTING;
+use ui_level_editor::extend::{WorldSettingField, WorldSettingKind};
+
+pub(crate) fn build(p: &mut pulsar_plugins::PluginBuilder) {
+    // The icon beside this plugin (Extensions window).
+    p.add(pulsar_plugins::PluginIcon {
+        origin: p.origin(),
+        format: pulsar_plugins::IconFormat::Png,
+        bytes: include_bytes!("../icon.png"),
+    });
+    p.add(WorldSettingField {
+        origin: p.origin(),
+        id: "fluids.as_blocks",
+        section: "Fluids",
+        label: "Show Fluids As Blocks",
+        order: 0,
+        key: BLOCKS_SETTING,
+        kind: WorldSettingKind::Toggle { default: false },
+    });
+}

@@ -454,6 +454,8 @@ impl World {
             }
             let tile = self.tile_mut(slot);
             tile.awake = false;
+            // It is drawn once more, without its last motion.
+            tile.revision += 1;
             for sheet in &mut tile.sheets {
                 sheet.flow = None;
                 sheet.carried.retain(|carried| carried.depth.iter().any(|&h| h > 0));
@@ -734,8 +736,12 @@ impl World {
                 if let (Some(from), Some(flow), true) = (&sheet.flow, &mut target.flow, stayed) {
                     flow.vx[cell] = from.vx[cell];
                     flow.vy[cell] = from.vy[cell];
+                    flow.foam[cell] = from.foam[cell];
                 }
             }
+        }
+        for sheet in &mut new.sheets {
+            sheet.start();
         }
         self.ledger.buried.add_all(&buried);
         new.awake = true;

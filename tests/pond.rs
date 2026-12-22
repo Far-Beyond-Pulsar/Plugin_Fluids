@@ -428,7 +428,7 @@ fn the_surface_is_in_the_scene_while_there_is_fluid() {
             let corners = surface
                 .vertices
                 .iter()
-                .map(|&[x, y, z, _]| Vec3::new(x, y, z).as_dvec3());
+                .map(|vertex| Vec3::from_array(vertex.place).as_dvec3());
             let heights = corners.map(|corner| placed.transform_point3(corner).y);
             let highest = heights.fold(f64::NEG_INFINITY, f64::max);
             (surface.vertices.clone(), highest)
@@ -450,6 +450,17 @@ fn the_surface_is_in_the_scene_while_there_is_fluid() {
     }
     let (moved, _) = seen(&level).unwrap();
     assert!(!Arc::ptr_eq(&still, &moved), "the water moved");
+
+    // There are two frames a step, and between steps the surface glides.
+    let behind: Vec<f32> = (0..8)
+        .map(|_| {
+            level.play(1.0 / 60.0);
+            level.world.query::<&LiveSurface>().next().unwrap().1.behind * 60.0
+        })
+        .collect();
+    let is = |frames: f32| behind.iter().filter(|behind| (**behind - frames).abs() < 0.01).count();
+    assert!(is(0.0) >= 3 && is(1.0) >= 3, "frames behind: {behind:?}");
+    assert_eq!(is(0.0) + is(1.0) + is(2.0), 8, "frames behind: {behind:?}");
 
     level.world.despawn(pond);
     level.play(0.1);
@@ -482,7 +493,7 @@ fn a_body_is_seen_before_play_begins() {
             .query::<(&LiveSurface, &Transform)>()
             .map(|(_, (surface, transform))| {
                 let across = |axis: usize| {
-                    let along = surface.vertices.iter().map(|vertex| vertex[axis]);
+                    let along = surface.vertices.iter().map(|vertex| vertex.place[axis]);
                     along.clone().fold(f32::MIN, f32::max) - along.fold(f32::MAX, f32::min)
                 };
                 (transform.load().position, [across(0), across(2)])
@@ -513,4 +524,32 @@ fn a_body_is_seen_before_play_begins() {
     assert!(rest.iter().all(|(_, across)| *across != size), "{rest:?}");
     scene.world.despawn_tree(object);
     assert_eq!(seen(&mut scene).len(), rest.len());
+}
+
+#[test]
+fn a_level_can_show_its_fluids_as_blocks() {
+    let mut level = Level::new();
+    let settings = serde_json::json!({ (session::BLOCKS_SETTING): true });
+    level.state.scope_mut().set_settings(settings);
+    level.pond();
+    for metre in 21..=40 {
+        level.ground.dig(f64::from(metre));
+        level.play(0.05);
+    }
+    let step = level.fluid(|world| world.settings().cell.metres()) / 8.0;
+    let mut heights = std::collections::BTreeSet::new();
+    for (object, surface) in level.world.query::<&LiveSurface>() {
+        let placed = world_matrix_of(&level.world, object).unwrap();
+        for vertex in surface.vertices.iter().filter(|vertex| vertex.foam == 0.0) {
+            let height = placed.transform_point3(Vec3::from_array(vertex.place).as_dvec3()).y;
+            heights.insert((height * 1000.0).round() as i64);
+        }
+    }
+    let whole = heights.iter().filter(|&&height| {
+        let steps = height as f64 / 1000.0 / step;
+        (steps - steps.round()).abs() < 0.02
+    });
+    // The rest are the feet of sides on the ground.
+    assert!(whole.count() * 2 > heights.len() && heights.len() > 3, "{heights:?}");
+    level.assert_exact();
 }

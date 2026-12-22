@@ -9,8 +9,9 @@ use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
 use editor_task_queue::{ServiceDescription, ServiceHandle, ThreadRole};
-use fluids_sim::Place;
+use fluids_sim::{Place, Style};
 use glam::DVec3;
+use helio_water_api::LiveSurface;
 use pulsar_component_lifecycle::{ActorCx, SessionKind, SessionScope, WorldActor};
 use pulsar_scene_model::hierarchy_transform::world_matrix_of;
 use pulsar_scene_model::world_ext::SceneWorldExt;
@@ -23,6 +24,9 @@ use crate::ground::{self, Source, to_sim};
 use crate::picture::Picture;
 use crate::simulation::{Point, Shared, Thing};
 use crate::{FluidBodyComponent, FluidContainerComponent, FluidPortComponent, FluidSensorComponent};
+
+/// The level's setting (World Settings) that shows its fluids as blocks.
+pub const BLOCKS_SETTING: &str = "fluids_as_blocks";
 
 /// Frames between looks for an object that is not there.
 const LOOK_AGAIN: u64 = 30;
@@ -133,11 +137,14 @@ pub struct FluidSession {
     /// The objects that hold each fluid's surface, by the fluid.
     drawn: BTreeMap<u16, Entity>,
     drawn_at: Option<[f64; 3]>,
+    /// The game time until which it glides, and how far behind it is drawn.
+    glides_until: f64,
+    behind: f32,
 }
 
 impl FluidSession {
-    fn start(kind: SessionKind) -> Self {
-        let shared = Arc::new(Shared::default());
+    fn start(kind: SessionKind, style: Style) -> Self {
+        let shared = Arc::new(Shared::drawn(style));
         let worker = shared.clone();
         let thread = editor_task_queue::spawn_service(
             ServiceDescription::new("Fluid simulation", "fluids", "Pulsar-Fluids", ThreadRole::Service)
@@ -155,11 +162,27 @@ impl FluidSession {
             events: None,
             drawn: BTreeMap::new(),
             drawn_at: None,
+            glides_until: 0.0,
+            behind: 0.0,
         }
     }
 
     pub fn shared(&self) -> &Arc<Shared> {
         &self.shared
+    }
+
+    /// Moves the surface on to where it is at `now`, in game time.
+    fn glide(&mut self, world: &mut World, now: f64) {
+        let behind = (self.glides_until - now).max(0.0) as f32;
+        if behind == self.behind {
+            return;
+        }
+        self.behind = behind;
+        for &object in self.drawn.values() {
+            if let Some(mut surface) = world.get_mut::<LiveSurface>(object) {
+                surface.behind = behind;
+            }
+        }
     }
 
     /// Puts the surface in the scene, an object a fluid.
@@ -183,9 +206,16 @@ impl FluidSession {
             if self.drawn_at != Some(picture.origin) {
                 world.insert(object, Transform::new(transform));
             }
-            world.insert(object, surface);
+            world.insert(
+                object,
+                LiveSurface {
+                    behind: self.behind,
+                    ..surface
+                },
+            );
         }
         self.drawn_at = Some(picture.origin);
+        self.glides_until = picture.until;
     }
 
     /// Waits until the fluid thread is done with every frame so far.
@@ -221,7 +251,16 @@ impl FluidLink {
 
 fn begin<T: InFluid>(world: &mut World, cx: &mut ActorCx<'_>, instance: Entity) {
     let (owner, kind) = (cx.entity, cx.kind());
-    let session = cx.session().get_or_insert_with(|| FluidSession::start(kind));
+    let blocks = cx
+        .session()
+        .setting(BLOCKS_SETTING)
+        .and_then(serde_json::Value::as_bool);
+    let style = if blocks == Some(true) {
+        Style::Blocks
+    } else {
+        Style::Smooth
+    };
+    let session = cx.session().get_or_insert_with(|| FluidSession::start(kind, style));
     world.insert(instance, FluidLink(session.shared.clone()));
     let mut member = Member {
         instance,
@@ -294,10 +333,11 @@ pub fn step(ctx: &mut SystemContext<'_>) {
     for member in session.members.values_mut() {
         member.tell(world, &mut session.names, &session.shared);
     }
-    session.shared.frame(f64::from(ctx.delta_seconds));
+    let now = session.shared.frame(f64::from(ctx.delta_seconds));
     if let Some(picture) = session.shared.picture() {
         session.draw(ctx.world, picture);
     }
+    session.glide(ctx.world, now);
 
     if !session.events.as_ref().is_some_and(|ids| ids.are_on(ctx.events)) {
         session.events = Some(Ids::on(ctx.events));

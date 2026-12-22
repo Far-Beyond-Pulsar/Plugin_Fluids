@@ -7,7 +7,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use fluids_sim::BodySpec;
-use helio_water_api::LiveSurface;
+use helio_water_api::{LiveSurface, SurfaceVertex};
 use pulsar_scene_model::attachments::enabled_components;
 use pulsar_scene_model::hierarchy_transform::world_matrix_of;
 use pulsar_scene_model::world_ext::SceneWorldExt;
@@ -62,7 +62,7 @@ fn show(world: &mut World, body: &BodySpec) -> Entity {
     let middle = [0, 1].map(|axis| (body.min[axis] + body.max[axis]) * 0.5);
     let half = [0, 1].map(|axis| ((body.max[axis] - body.min[axis]) * 0.5) as f32);
     let depth = (body.level - body.bottom) as f32;
-    let corner = |x: f32, z: f32| [x * half[0], 0.0, z * half[1], depth];
+    let corner = |x: f32, z: f32| SurfaceVertex::new([x * half[0], 0.0, z * half[1]], depth);
     world.spawn_bundle((
         Transform::new(TransformValue {
             position: to_world([middle[0], middle[1], body.level]),
@@ -79,6 +79,7 @@ fn show(world: &mut World, body: &BodySpec) -> Entity {
             ]),
             indices: Arc::from([0, 1, 2, 0, 2, 3]),
             look: fluids::look(body.fluid),
+            behind: 0.0,
         },
     ))
 }

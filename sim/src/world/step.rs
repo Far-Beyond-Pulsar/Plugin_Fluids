@@ -557,30 +557,55 @@ impl World {
                 }
             }
         }
+        let step = self.consts(tile.sheets[0].fluid);
         let moved = |sheets: &mut [Sheet], end: LinkEnd, by: i32| {
             sheets[usize::from(end.sheet)].depth[usize::from(end.cell)] += by;
+        };
+        // What comes through a link from high above makes foam.
+        let surface = |sheets: &[Sheet], end: LinkEnd| {
+            i64::from(sheets[usize::from(end.sheet)].flow().surface[usize::from(end.cell)])
+        };
+        let land = |sheets: &mut [Sheet], end: LinkEnd, flux: i32, from: i64| {
+            let drop = (from - surface(sheets, end)) as f32;
+            if flux > 0 && drop > step.fall {
+                sheets[usize::from(end.sheet)].flow_mut().landed[usize::from(end.cell)] += flux as f32 * drop;
+            }
         };
         let mut largest = 0;
         for number in 0..tile.links.len() {
             let link = tile.links[number];
             moved(&mut tile.sheets, link.a, -link.flux);
             moved(&mut tile.sheets, link.b, link.flux);
+            let [a, b] = [link.a, link.b].map(|end| surface(&tile.sheets, end));
+            land(&mut tile.sheets, link.b, link.flux, a);
+            land(&mut tile.sheets, link.a, -link.flux, b);
             largest = largest.max(link.flux.abs());
         }
-        for side in 0..2 {
+        for (side, edge) in [Edge::Left, Edge::Near].into_iter().enumerate() {
             for number in 0..tile.edge_links[side].len() {
                 let link = tile.edge_links[side][number];
                 moved(&mut tile.sheets, link.b, link.flux);
+                if let (Around::Tile(slot), true) = (tile.around[edge as usize], link.flux > 0) {
+                    let from = surface(&self.tile(slot).sheets, link.a);
+                    land(&mut tile.sheets, link.b, link.flux, from);
+                }
                 largest = largest.max(link.flux.abs());
             }
         }
         for edge in [Edge::Right, Edge::Far] {
             for link in self.far_links(tile, edge) {
                 moved(&mut tile.sheets, link.a, -link.flux);
+                if let (Around::Tile(slot), true) = (tile.around[edge as usize], link.flux < 0) {
+                    let from = surface(&self.tile(slot).sheets, link.b);
+                    land(&mut tile.sheets, link.a, -link.flux, from);
+                }
             }
         }
         for sheet in &mut tile.sheets {
-            largest = largest.max(kernel::apply(&mut sheet.depth, sheet.flow.as_mut().expect("awake")));
+            let step = &self.steps[usize::from(sheet.fluid.0)];
+            let flow = sheet.flow.as_mut().expect("awake");
+            largest = largest.max(kernel::apply(&mut sheet.depth, flow));
+            kernel::foam(step, &sheet.floor, &sheet.depth, flow);
             debug_assert!(
                 sheet.depth.iter().all(|&h| h >= 0),
                 "a column below zero in {:?}",
@@ -648,7 +673,7 @@ impl World {
         if !tile.awake {
             tile.awake = true;
             for sheet in &mut tile.sheets {
-                sheet.flow = Some(Flow::still());
+                sheet.start();
             }
             self.awake.push(slot);
         }
@@ -715,6 +740,7 @@ fn still_halo(flow: &mut Flow, edge: Edge) {
         };
         (flow.vx[x], flow.qx[x]) = (0.0, 0);
         (flow.vy[y], flow.qy[y]) = (0.0, 0);
+        flow.foam[halo] = 0.0;
     }
 }
 
@@ -739,6 +765,7 @@ fn for_each_run(meets: &[u8; N], mut act: impl FnMut(usize, usize, u8)) {
 fn copy_halo(flow: &mut Flow, other: &Flow, edge: Edge, first: usize, len: usize) {
     copy_line(&mut flow.surface, &other.surface, edge, first, len);
     copy_line(&mut flow.reach, &other.reach, edge, first, len);
+    copy_line(&mut flow.foam, &other.foam, edge, first, len);
     let in_x = usize::from(edge == Edge::Right);
     let in_y = usize::from(edge == Edge::Far) * STRIDE;
     let (more_x, more_y) = if edge.is_x() { (0, 1) } else { (1, 0) };

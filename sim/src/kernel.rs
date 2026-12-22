@@ -55,6 +55,12 @@ pub struct Flow {
     pub asked: Ints,
     /// The part of it the column can give.
     pub share: Floats,
+    /// White water, 0 to 1. For whoever draws it: nothing moves by it.
+    pub foam: Box<Floats>,
+    pub next_foam: Box<Floats>,
+    /// What fell on each column through links in the last step: the drop
+    /// times the flux, both in depth units.
+    pub landed: Floats,
 }
 
 impl Flow {
@@ -70,7 +76,49 @@ impl Flow {
             qy: [0; CELLS],
             asked: [0; CELLS],
             share: [1.0; CELLS],
+            foam: Box::new([0.0; CELLS]),
+            next_foam: Box::new([0.0; CELLS]),
+            landed: [0.0; CELLS],
         })
+    }
+
+    /// How much higher the surface of a column stands than before the last
+    /// step.
+    pub fn rise(&self, cell: usize, top: i32, ceiling: i32) -> i32 {
+        top - self.surface[cell].min(ceiling)
+    }
+
+    /// [`Self::rise`] and [`Self::velocity`] of every column whose top is not
+    /// `dry`.
+    pub fn motion(&self, tops: &Ints, ceiling: &Ints, dry: i32, rise: &mut Ints, flow: &mut [[f32; 2]; CELLS]) {
+        for j in 1..=N {
+            let k = at(1, j);
+            let (top, ceiling, surface) = (
+                row::<_, N>(tops, k),
+                row::<_, N>(ceiling, k),
+                row::<_, N>(&self.surface, k),
+            );
+            let rise = row_mut::<_, N>(rise, k);
+            for i in 0..N {
+                let risen = top[i].wrapping_sub(surface[i].min(ceiling[i]));
+                rise[i] = if top[i] == dry { 0 } else { risen };
+            }
+            let (left, right) = (row::<_, N>(&self.vx, k), row::<_, N>(&self.vx, k + 1));
+            let (near, far) = (row::<_, N>(&self.vy, k), row::<_, N>(&self.vy, k + STRIDE));
+            let flow = row_mut::<_, N>(flow, k);
+            for i in 0..N {
+                let moves = if top[i] == dry { 0.0 } else { 0.5 };
+                flow[i] = [moves * (left[i] + right[i]), moves * (near[i] + far[i])];
+            }
+        }
+    }
+
+    /// The flow in a column, in metres a second.
+    pub fn velocity(&self, cell: usize) -> [f32; 2] {
+        [
+            0.5 * (self.vx[cell] + self.vx[cell + 1]),
+            0.5 * (self.vy[cell] + self.vy[cell + STRIDE]),
+        ]
     }
 }
 
@@ -92,7 +140,32 @@ pub struct Step {
     pub settle: f32,
     /// Below this speed (m/s) the extra decay acts.
     pub settle_below: f32,
+    /// How much of its foam a column keeps.
+    pub foam_kept: f32,
+    /// The drop, in depth units, from which water lands rather than runs.
+    pub fall: f32,
+    /// Foam made for each depth unit of flux that falls one, and where flows
+    /// meet by a whole cell in the step.
+    pub foam_landing: f32,
+    pub foam_meeting: f32,
+    /// The share of a cell that they meet by without making any.
+    pub meeting: f32,
 }
+
+/// The share of its foam that fluid loses in a second.
+const FOAM_LOST: f64 = 0.4;
+/// Foam made by a cubic metre that lands on a square metre from one metre up:
+/// a hand's breadth of water covers its foot white.
+const FOAM_LANDING: f64 = 20.0;
+/// Cells' widths that falling fluid drops from one column to the next.
+pub const FALL: f64 = 1.5;
+/// Foam made where the flow into a column would fill it from the sides once,
+/// and how many times a second it may without any: a front that breaks and a
+/// hydraulic jump make foam, a pond that sways does not.
+const FOAM_MEETING: f64 = 1.2;
+const MEETING: f64 = 1.5;
+/// Less foam than this is none.
+const FOAM_LEAST: f32 = 1.0 / 256.0;
 
 impl Step {
     pub fn new(dt: f64, cell: f64, chezy: f32, viscosity: f32, settle: f32) -> Self {
@@ -108,6 +181,11 @@ impl Step {
             thick: (3.0 * dt * f64::from(viscosity) * DEPTH_PER_METRE * DEPTH_PER_METRE) as f32,
             settle: 1.0 / (1.0 + dt as f32 * settle),
             settle_below: 0.15,
+            foam_kept: (1.0 - dt * FOAM_LOST) as f32,
+            fall: (FALL * cell * DEPTH_PER_METRE) as f32,
+            foam_landing: (FOAM_LANDING * DEPTH_UNIT * DEPTH_UNIT) as f32,
+            foam_meeting: FOAM_MEETING as f32,
+            meeting: (MEETING * dt) as f32,
         }
     }
 
@@ -490,5 +568,53 @@ pub fn apply(depth: &mut Ints, flow: &mut Flow) -> i32 {
     std::mem::swap(&mut flow.vx, &mut flow.next_vx);
     std::mem::swap(&mut flow.vy, &mut flow.next_vy);
     largest
+}
+}
+
+vectorised! {
+/// Carries the foam along with the flow, lets it fade, and makes more where
+/// fluid lands and where flows meet. Reads the surfaces from before the step.
+pub fn foam(step: &Step, floor: &Ints, depth: &Ints, flow: &mut Flow) {
+    let Flow { surface, vx, vy, qx, qy, foam, next_foam, landed, .. } = flow;
+    for j in 1..=N {
+        let k = at(1, j);
+        let (here, own, bed) = (row::<_, N>(foam, k), row::<_, N>(surface, k), row::<_, N>(floor, k));
+        let mut comes = [0.0f32; N];
+        let mut brings = [0.0f32; N];
+        let mut made = [0.0f32; N];
+        // By face: the speed and the flux into the column.
+        let mut side = |beside: usize, speed: &[f32; N], flux: &[i32; N], into: f32| {
+            let (foam, top, ground) = (
+                row::<_, N>(foam, beside),
+                row::<_, N>(surface, beside),
+                row::<_, N>(floor, beside),
+            );
+            for i in 0..N {
+                let speed = into * speed[i] * step.courant;
+                let come = speed.clamp(0.0, 0.5);
+                comes[i] += come;
+                brings[i] += come * (foam[i] - here[i]);
+                made[i] += step.foam_meeting * speed;
+                let falls = ground[i].wrapping_sub(own[i].max(bed[i])) as f32 > step.fall;
+                let drop = top[i].wrapping_sub(own[i]) as f32;
+                let lands = (into * flux[i] as f32).max(0.0) * drop * step.foam_landing;
+                made[i] += if falls && ground[i] != SOLID { lands } else { 0.0 };
+            }
+        };
+        side(k - 1, row(vx, k), row(qx, k), 1.0);
+        side(k + 1, row(vx, k + 1), row(qx, k + 1), -1.0);
+        side(k - STRIDE, row(vy, k), row(qy, k), 1.0);
+        side(k + STRIDE, row(vy, k + STRIDE), row(qy, k + STRIDE), -1.0);
+        let (wet, landed) = (row::<_, N>(depth, k), row_mut::<_, N>(landed, k));
+        let out = row_mut::<_, N>(next_foam, k);
+        for i in 0..N {
+            let old = (here[i] + brings[i] / comes[i].max(1.0)) * step.foam_kept;
+            let new = made[i] - step.foam_meeting * step.meeting + landed[i] * step.foam_landing;
+            let foam = (old + new.max(0.0)).min(1.0);
+            out[i] = if wet[i] > 0 && foam > FOAM_LEAST { foam } else { 0.0 };
+            landed[i] = 0.0;
+        }
+    }
+    std::mem::swap(&mut flow.foam, &mut flow.next_foam);
 }
 }

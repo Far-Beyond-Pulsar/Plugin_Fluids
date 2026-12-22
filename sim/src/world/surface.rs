@@ -5,7 +5,7 @@
 //! level into higher ground, so that the shore is where the two meet, and
 //! down to lower ground, so that a front ends on it.
 //!
-//! Where the ground drops by more than [`STEP`] the surface ends at the lip,
+//! Where the ground drops by more than [`FALL`] the surface ends at the lip,
 //! which is halfway between two columns, and a sheet falls from there. The
 //! water in a cave and in front of its mouth are in two layers that meet at
 //! the same halfway line.
@@ -19,7 +19,7 @@ use std::collections::BTreeMap;
 use super::World;
 use crate::body::Rest;
 use crate::fluid::FluidId;
-use crate::kernel::{CELLS, Ints, N, STRIDE, at};
+use crate::kernel::{CELLS, FALL, Floats, Ints, N, STRIDE, at};
 use crate::tile::{Around, Edge, LinkEnd, NONE, Tile, TileKey};
 use crate::units::{SOLID, depth, metres};
 
@@ -28,24 +28,58 @@ const DRY: i32 = i32::MIN;
 /// Metres that quads of level water overlap the ones beside them, whose
 /// corners do not meet theirs.
 const OVERLAP: f64 = 0.02;
-/// Columns' widths that the ground drops by from one to the next where water
-/// falls rather than runs: steeper than about 56 degrees.
-const STEP: f64 = 1.5;
-/// How far a falling sheet leaves the wall for each metre it falls, and at
-/// most, in columns.
-const LEAVE: f64 = 0.1;
-const LEAVE_MOST: f64 = 0.25;
+/// Parts of a falling sheet from its lip to its foot.
+const FALLING: usize = 4;
+const GRAVITY: f64 = 9.81;
+/// Metres a second at which even the slowest water leaves a lip.
+const SLOWEST: f64 = 0.4;
+/// Columns that a sheet's foot is in front of its lip: off the wall, and still
+/// over the column it falls on.
+const LEAST_OUT: f64 = 0.2;
+const MOST_OUT: f64 = 0.9;
+/// The foam of water as it begins to fall: streaks. Over how many metres it
+/// turns white.
+pub(super) const STREAKED: f32 = 0.55;
+const BREAKS_UP: f64 = 2.0;
+
+/// A corner of the surface's triangles, and how the fluid moves there.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Vertex {
+    /// Metres from the point the world was asked to draw around: along the
+    /// ground's axes, then height.
+    pub at: [f32; 3],
+    /// In metres; of a falling sheet, that of the water at its lip.
+    pub depth: f32,
+    /// Metres a second along the ground.
+    pub flow: [f32; 2],
+    /// Metres the surface climbs for each metre along the ground, taken over
+    /// the columns around this one: smoother than the triangles are.
+    pub slope: [f32; 2],
+    /// Metres a second the surface rose in the last step: that long before
+    /// now it was that much lower.
+    pub rise: f32,
+    /// White water, 0 to 1: where it falls and lands, and where flows meet.
+    pub foam: f32,
+}
 
 /// The surface of one layer of fluid over one square.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Patch {
     pub fluid: FluidId,
-    /// Metres from the point the world was asked to draw around: along the
-    /// ground's axes, then height. Then the depth; of a falling sheet, that
-    /// of the water at its lip.
-    pub vertices: Vec<[f32; 4]>,
+    pub vertices: Vec<Vertex>,
     /// Three corners a triangle, counterclockwise from above.
     pub triangles: Vec<[u32; 3]>,
+}
+
+/// How the surface is drawn. The fluid is the same.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Style {
+    /// One smooth surface through the middles of the columns, and sheets
+    /// where it falls.
+    #[default]
+    Smooth,
+    /// A block of water on every column, as high as whole steps.
+    Blocks,
 }
 
 /// What a square's patches were made from: the same while they are.
@@ -75,7 +109,7 @@ impl World {
     }
 
     /// The surface in a square, around the point `origin`.
-    pub fn patches(&self, key: TileKey, origin: [f64; 3]) -> Vec<Patch> {
+    pub fn patches(&self, key: TileKey, origin: [f64; 3], style: Style) -> Vec<Patch> {
         // A dry layer too: it draws the shores of the squares after it.
         let layers: Vec<_> = match self.by_key.get(&key) {
             Some(&slot) => {
@@ -86,7 +120,10 @@ impl World {
         };
         layers
             .into_iter()
-            .map(|layer| self.patch(key, layer, origin))
+            .map(|layer| match style {
+                Style::Smooth => self.patch(key, layer, origin),
+                Style::Blocks => self.blocks(key, layer, origin),
+            })
             .filter(|patch| !patch.triangles.is_empty())
             .collect()
     }
@@ -119,26 +156,65 @@ impl World {
         match layer {
             Layer::Sheet(tile, sheet) => {
                 let (sheet, cell) = (&tile.sheets[sheet], at(i, j));
+                if sheet.depth[cell] == 0 {
+                    return Column::dry(sheet.floor[cell]);
+                }
+                let (top, flow) = (sheet.top(cell), sheet.flow.as_deref());
                 Column {
                     floor: sheet.floor[cell],
-                    top: if sheet.depth[cell] > 0 { sheet.top(cell) } else { DRY },
+                    top,
+                    rise: flow.map_or(0, |flow| flow.rise(cell, top, sheet.ceiling[cell])),
+                    flow: flow.map_or([0.0; 2], |flow| flow.velocity(cell)),
+                    foam: flow.map_or(0.0, |flow| flow.foam[cell]),
                 }
             }
             Layer::Rest(rest) => {
                 let level = self.level_of(rest);
                 match rest.floor(i, j).filter(|&floor| floor < level) {
-                    Some(floor) => Column { floor, top: level },
-                    None => Column { floor: SOLID, top: DRY },
+                    Some(floor) => Column {
+                        top: level,
+                        ..Column::dry(floor)
+                    },
+                    None => Column::dry(SOLID),
                 }
             }
         }
     }
 
+    /// How the surface climbs at a wet column of a layer, from the columns
+    /// beside it, whichever squares those are in.
+    fn slope(&self, key: TileKey, layer: Layer<'_>, i: usize, j: usize) -> [i32; 2] {
+        let top = |edge: Edge| {
+            let [x, y] = [0, 1].map(|axis| [i, j][axis].wrapping_add_signed(edge.step()[axis] as isize));
+            let column = if (1..=N).contains(&x) && (1..=N).contains(&y) {
+                self.column(layer, x, y)
+            } else {
+                let next = self.beyond(key, layer, edge, if edge.is_x() { j } else { i })?;
+                let around = |k: usize| (k + N - 1) % N + 1;
+                self.column(next, around(x), around(y))
+            };
+            Some(column.top)
+        };
+        let [left, right, near, far] = Edge::ALL.map(|edge| top(edge).unwrap_or(DRY));
+        let own = self.column(layer, i, j).top;
+        let step = self.fall();
+        [climb(left, own, right, step), climb(near, own, far, step)]
+    }
+
+    /// [`FALL`] in depth units.
+    fn fall(&self) -> i64 {
+        i64::from(depth(FALL * self.settings.cell.metres()))
+    }
+
     /// A layer's columns and the ring around them.
-    fn view(&self, key: TileKey, layer: Layer<'_>) -> View {
+    pub(super) fn view(&self, key: TileKey, layer: Layer<'_>) -> View {
         let mut view = View {
             floor: Box::new([SOLID; CELLS]),
             top: Box::new([DRY; CELLS]),
+            rise: Box::new([0; CELLS]),
+            flow: Box::new([[0.0; 2]; CELLS]),
+            foam: Box::new([0.0; CELLS]),
+            slope: [[0; 2]; CELLS],
             wet: [0; N + 2],
             level: [0; N + 2],
             drawn: Box::new([false; CELLS]),
@@ -153,6 +229,10 @@ impl World {
                     let surface = floor.saturating_add(depth).min(ceiling);
                     *top = if depth > 0 { surface } else { DRY };
                 }
+                if let Some(flow) = &sheet.flow {
+                    flow.motion(&view.top, &sheet.ceiling, DRY, &mut view.rise, &mut view.flow);
+                    view.foam.copy_from_slice(&flow.foam[..]);
+                }
             }
             Layer::Rest(_) => {
                 for (i, j) in (1..=N).flat_map(|j| (1..=N).map(move |i| (i, j))) {
@@ -162,8 +242,17 @@ impl World {
             }
         }
         let mut ring = |[i, j]: [usize; 2], next: Layer<'_>, [x, y]: [usize; 2]| {
-            view.set(at(i, j), self.column(next, x, y));
+            let column = self.column(next, x, y);
+            view.set(at(i, j), column);
             view.drawn[at(i, j)] = true;
+            if column.is_wet() && matches!((layer, next), (Layer::Sheet(..), _) | (_, Layer::Sheet(..))) {
+                let beside = |k: usize| (k > N) as i32 - (k == 0) as i32;
+                let key = TileKey {
+                    x: key.x + beside(i),
+                    y: key.y + beside(j),
+                };
+                view.slope[at(i, j)] = self.slope(key, next, x, y);
+            }
             if let (Layer::Rest(own), Layer::Rest(next)) = (layer, next)
                 && own.body == next.body
             {
@@ -205,7 +294,7 @@ impl World {
             }
         }
         for (cell, floor) in dry {
-            view.set(cell, Column { floor, top: DRY });
+            view.set(cell, Column::dry(floor));
         }
         for j in 0..N + 2 {
             let row = &view.top[at(0, j)..=at(END, j)];
@@ -217,15 +306,16 @@ impl World {
         view
     }
 
-    fn patch(&self, key: TileKey, layer: Layer<'_>, origin: [f64; 3]) -> Patch {
-        let view = self.view(key, layer);
+    /// No triangles yet.
+    pub(super) fn mesh(&self, key: TileKey, layer: Layer<'_>, origin: [f64; 3]) -> Mesh {
         let cell = self.settings.cell.metres();
         let first = key.origin();
-        let mut mesh = Mesh {
+        Mesh {
             // The middle of column (0, 0), outside the square.
             corner: [0, 1].map(|axis| (f64::from(first[axis]) - 0.5) * cell - origin[axis]),
             cell,
-            step: i64::from(depth(STEP * cell)),
+            step: self.fall(),
+            per_second: f64::from(self.settings.steps_per_second),
             height: origin[2],
             shared: Box::new([u32::MAX; CELLS]),
             patch: Patch {
@@ -238,7 +328,16 @@ impl World {
                 vertices: Vec::new(),
                 triangles: Vec::new(),
             },
-        };
+        }
+    }
+
+    fn patch(&self, key: TileKey, layer: Layer<'_>, origin: [f64; 3]) -> Patch {
+        let view = self.view(key, layer);
+        let mut mesh = self.mesh(key, layer, origin);
+        let wet: u32 = view.wet.iter().map(|row| row.count_ones()).sum();
+        let level: u32 = view.level.iter().map(|row| row.count_ones()).sum();
+        mesh.patch.vertices.reserve((wet - level) as usize);
+        mesh.patch.triangles.reserve(2 * (wet - level) as usize);
         let mouths = match layer {
             Layer::Sheet(tile, sheet) => self.mouths(tile, sheet),
             Layer::Rest(_) => BTreeMap::new(),
@@ -324,7 +423,7 @@ impl World {
 
     /// Every link at a tile's columns: its end there, the cell beyond the
     /// face, which may be in the ring, and the column that it leads to.
-    fn for_each_link(&self, tile: &Tile, mut visit: impl FnMut(LinkEnd, usize, Column)) {
+    pub(super) fn for_each_link(&self, tile: &Tile, mut visit: impl FnMut(LinkEnd, usize, Column)) {
         let column = |tile: &Tile, end: LinkEnd| {
             let cell = usize::from(end.cell);
             self.column(Layer::Sheet(tile, end.sheet.into()), cell % STRIDE, cell / STRIDE)
@@ -365,19 +464,45 @@ fn quads_within(columns: &[u64; N + 2]) -> [u64; N + 1] {
 
 /// Fluid that a square draws as one sheet of triangles.
 #[derive(Clone, Copy)]
-enum Layer<'a> {
+pub(super) enum Layer<'a> {
     Sheet(&'a Tile, usize),
     Rest(&'a Rest),
 }
 
 #[derive(Clone, Copy)]
-struct Column {
-    floor: i32,
-    top: i32,
+pub(super) struct Column {
+    pub(super) floor: i32,
+    pub(super) top: i32,
+    /// How much higher the surface is than before the last step.
+    rise: i32,
+    flow: [f32; 2],
+    foam: f32,
+}
+
+/// How the surface climbs from one column to the next at `own`, from those
+/// `before` and `after` it that are the same water.
+fn climb(before: i32, own: i32, after: i32, step: i64) -> i32 {
+    let same = |other: i32| other != DRY && i64::from(own.abs_diff(other)) <= step;
+    match (same(before), same(after)) {
+        (true, true) => (after - before) / 2,
+        (true, false) => own - before,
+        (false, true) => after - own,
+        (false, false) => 0,
+    }
 }
 
 impl Column {
-    fn is_wet(self) -> bool {
+    fn dry(floor: i32) -> Self {
+        Self {
+            floor,
+            top: DRY,
+            rise: 0,
+            flow: [0.0; 2],
+            foam: 0.0,
+        }
+    }
+
+    pub(super) fn is_wet(self) -> bool {
         self.top != DRY
     }
 
@@ -392,10 +517,15 @@ impl Column {
 }
 
 /// A square's own columns and the ring around them.
-struct View {
-    floor: Box<Ints>,
+pub(super) struct View {
+    pub(super) floor: Box<Ints>,
     /// The surface, or [`DRY`].
-    top: Box<Ints>,
+    pub(super) top: Box<Ints>,
+    rise: Box<Ints>,
+    pub(super) flow: Box<[[f32; 2]; CELLS]>,
+    pub(super) foam: Box<Floats>,
+    /// Of the wet columns of the ring, which reaches no further.
+    slope: [[i32; 2]; CELLS],
     /// One bit a column, a row a word.
     wet: [u64; N + 2],
     /// The wet columns at rest in the square's own body, the same way.
@@ -413,6 +543,27 @@ impl View {
     fn set(&mut self, cell: usize, column: Column) {
         self.floor[cell] = column.floor;
         self.top[cell] = column.top;
+        self.rise[cell] = column.rise;
+        self.flow[cell] = column.flow;
+        self.foam[cell] = column.foam;
+    }
+
+    pub(super) fn column(&self, cell: usize) -> Column {
+        Column {
+            floor: self.floor[cell],
+            top: self.top[cell],
+            rise: self.rise[cell],
+            flow: self.flow[cell],
+            foam: self.foam[cell],
+        }
+    }
+
+    fn slope(&self, cell: usize, step: i64) -> [i32; 2] {
+        let (i, j) = (cell % STRIDE, cell / STRIDE);
+        if i == 0 || j == 0 || i > N || j > N {
+            return self.slope[cell];
+        }
+        [1, STRIDE].map(|beside| climb(self.top[cell - beside], self.top[cell], self.top[cell + beside], step))
     }
 
     /// Whether the quad from `(i, j)` is another square's. The first of the
@@ -441,26 +592,96 @@ fn largest(rows: &mut [u64; N + 1], i: usize, j: usize) -> [usize; 2] {
     [width, height]
 }
 
-struct Mesh {
+pub(super) struct Mesh {
     corner: [f64; 2],
-    cell: f64,
-    /// [`STEP`] in depth units.
-    step: i64,
+    pub(super) cell: f64,
+    /// [`FALL`] in depth units.
+    pub(super) step: i64,
+    /// Steps.
+    per_second: f64,
     height: f64,
     /// The vertex of each wet column that has one.
     shared: Box<[u32; CELLS]>,
-    patch: Patch,
+    pub(super) patch: Patch,
+}
+
+/// A point of the surface: what a vertex tells, in the world's own units.
+#[derive(Clone, Copy, Default)]
+pub(super) struct Point {
+    pub(super) height: i32,
+    pub(super) depth: i32,
+    pub(super) rise: i32,
+    pub(super) flow: [f32; 2],
+    pub(super) foam: f32,
+}
+
+impl Point {
+    /// The top of a column, or its dry ground.
+    pub(super) fn on(column: Column) -> Self {
+        Self {
+            height: column.level(),
+            depth: column.depth(),
+            rise: column.rise,
+            flow: column.flow,
+            foam: column.foam,
+        }
+    }
+
+    /// Dry ground under a surface, or that surface where the ground is higher.
+    fn shore(self, floor: i32) -> Self {
+        Self {
+            height: floor.min(self.height),
+            depth: 0,
+            rise: if floor < self.height { 0 } else { self.rise },
+            ..self
+        }
+    }
+
+    /// Without what a step moves it by: it does not glide.
+    pub(super) fn now(self) -> Self {
+        Self { rise: 0, ..self }
+    }
+
+    fn at_depth(self, depth: i32) -> Self {
+        Self { depth, ..self }
+    }
+
+    fn mean(points: impl Iterator<Item = Self>) -> Option<Self> {
+        let (mut sums, mut flow, mut foam, mut count) = ([0i64; 3], [0.0; 2], 0.0, 0);
+        for point in points {
+            for (sum, part) in sums.iter_mut().zip([point.height, point.depth, point.rise]) {
+                *sum += i64::from(part);
+            }
+            flow = [0, 1].map(|axis| flow[axis] + point.flow[axis]);
+            foam += point.foam;
+            count += 1;
+        }
+        let [height, depth, rise] = sums.map(|sum| (sum / count.max(1)) as i32);
+        (count > 0).then(|| Self {
+            height,
+            depth,
+            rise,
+            flow: flow.map(|sum| sum / count as f32),
+            foam: foam / count as f32,
+        })
+    }
 }
 
 impl Mesh {
     /// A vertex at a place in columns.
-    fn vertex(&mut self, [i, j]: [f64; 2], top: i32, depth: i32) -> u32 {
-        self.patch.vertices.push([
-            (self.corner[0] + i * self.cell) as f32,
-            (self.corner[1] + j * self.cell) as f32,
-            (metres(top) - self.height) as f32,
-            metres(depth) as f32,
-        ]);
+    pub(super) fn vertex(&mut self, [i, j]: [f64; 2], level: Point) -> u32 {
+        self.patch.vertices.push(Vertex {
+            at: [
+                (self.corner[0] + i * self.cell) as f32,
+                (self.corner[1] + j * self.cell) as f32,
+                (metres(level.height) - self.height) as f32,
+            ],
+            depth: metres(level.depth) as f32,
+            flow: level.flow,
+            slope: [0.0; 2],
+            rise: (metres(level.rise) * self.per_second) as f32,
+            foam: level.foam,
+        });
         self.patch.vertices.len() as u32 - 1
     }
 
@@ -468,7 +689,10 @@ impl Mesh {
     fn wet(&mut self, view: &View, cell: usize) -> u32 {
         if self.shared[cell] == u32::MAX {
             let place = [cell % STRIDE, cell / STRIDE].map(|index| index as f64);
-            self.shared[cell] = self.vertex(place, view.top[cell], view.top[cell] - view.floor[cell]);
+            let vertex = self.vertex(place, Point::on(view.column(cell)));
+            let slope = view.slope(cell, self.step);
+            self.patch.vertices[vertex as usize].slope = slope.map(|climb| (metres(climb) / self.cell) as f32);
+            self.shared[cell] = vertex;
         }
         self.shared[cell]
     }
@@ -479,8 +703,7 @@ impl Mesh {
         let vertices = [[0, 0], [1, 0], [0, 1], [1, 1]].map(|side: [usize; 2]| {
             let column = [0, 1].map(|axis| first[axis] + side[axis] * size[axis]);
             let place = [0, 1].map(|axis| column[axis] as f64 + if side[axis] == 0 { -over } else { over });
-            let cell = at(column[0], column[1]);
-            self.vertex(place, view.top[cell], view.top[cell] - view.floor[cell])
+            self.vertex(place, Point::on(view.column(at(column[0], column[1]))))
         });
         self.split(vertices, [0; 4]);
     }
@@ -496,15 +719,19 @@ impl Mesh {
     /// to lower.
     fn shore(&mut self, view: &View, i: usize, j: usize) {
         let cells = corners(i, j);
-        let wet = || cells.iter().map(|&cell| view.top[cell]).filter(|&top| top != DRY);
-        let surface = (wet().map(i64::from).sum::<i64>() / wet().count() as i64) as i32;
-        let mut tops = [surface; 4];
+        let wet = cells
+            .iter()
+            .map(|&cell| view.column(cell))
+            .filter(|column| column.is_wet());
+        let surface = Point::mean(wet.map(Point::on)).expect("a wet corner");
+        let mut tops = [surface.height; 4];
         let vertices = [0, 1, 2, 3].map(|corner| {
             let cell = cells[corner];
             if view.top[cell] == DRY {
-                tops[corner] = view.floor[cell].min(surface);
+                let end = surface.shore(view.floor[cell]);
+                tops[corner] = end.height;
                 let place = [i + corner % 2, j + corner / 2].map(|index| index as f64);
-                self.vertex(place, tops[corner], 0)
+                self.vertex(place, end)
             } else {
                 tops[corner] = view.top[cell];
                 self.wet(view, cell)
@@ -541,12 +768,7 @@ impl Mesh {
         const PLACES: [[usize; 2]; 4] = [[0, 0], [1, 0], [1, 1], [0, 1]];
         let cells = PLACES.map(|[x, y]| at(i + x, j + y));
         let across = [across[0], across[1], across[3], across[2]];
-        let columns: [Column; 4] = std::array::from_fn(|k| {
-            across[k].unwrap_or(Column {
-                floor: view.floor[cells[k]],
-                top: view.top[cells[k]],
-            })
-        });
+        let columns: [Column; 4] = std::array::from_fn(|k| across[k].unwrap_or(view.column(cells[k])));
         let own = |k: usize| across[k].is_none();
         let place = |k: usize| PLACES[k].map(|side| side as f64);
 
@@ -562,48 +784,41 @@ impl Mesh {
                 }
             }
         }
-        let mean = |heights: &[Option<i32>; 4]| {
-            let (sum, count) = heights
-                .iter()
-                .flatten()
-                .fold((0, 0), |(sum, count), &height| (sum + i64::from(height), count + 1));
-            (count > 0).then(|| (sum / count) as i32)
-        };
-        let mut middles = columns.map(Column::level);
+        let mean = |points: &[Option<Point>; 4]| Point::mean(points.iter().flatten().copied());
+        let mut middles = columns.map(Point::on);
         for surface in 0..4 {
             let within = |k: usize| columns[k].is_wet() && surface_of[k] == surface;
-            let wet: [Option<i32>; 4] = std::array::from_fn(|k| within(k).then(|| columns[k].top));
+            let wet: [Option<Point>; 4] = std::array::from_fn(|k| within(k).then(|| Point::on(columns[k])));
             let Some(level) = mean(&wet) else { continue };
             // It goes on into higher ground, and down to lower ground.
-            let heights: [Option<i32>; 4] = std::array::from_fn(|k| {
+            let points: [Option<Point>; 4] = std::array::from_fn(|k| {
                 wet[k].or_else(|| {
                     let reached = [(k + 1) % 4, (k + 3) % 4]
                         .into_iter()
                         .any(|beside| within(beside) && own(beside) && !self.falls(columns[beside], columns[k]));
-                    reached.then(|| columns[k].floor.min(level))
+                    reached.then(|| level.shore(columns[k].floor))
                 })
             });
-            let middle = mean(&heights).expect("a surface with a wet corner");
+            let middle = mean(&points).expect("a surface with a wet corner");
             for k in (0..4).filter(|&k| within(k)) {
                 middles[k] = middle;
             }
-            let depth = |k: usize| if within(k) { columns[k].depth() } else { 0 };
             let halfway = |k: usize, other: usize| {
                 let (a, b) = (columns[k], columns[other]);
-                match heights[other] {
-                    Some(height) if !self.falls(a, b) && !self.falls(b, a) => {
-                        let height = (i64::from(heights[k].unwrap_or(height)) + i64::from(height)) / 2;
-                        (height as i32, depth(k).midpoint(depth(other)))
+                let own = points[k].unwrap_or(level);
+                match points[other] {
+                    Some(point) if !self.falls(a, b) && !self.falls(b, a) => {
+                        Point::mean([own, point].into_iter()).expect("two points")
                     }
-                    _ => (heights[k].unwrap_or(level), depth(k)),
+                    _ => own,
                 }
             };
             let quarters: Vec<_> = (0..4)
-                .filter(|&k| heights[k].is_some() && (own(k) || !within(k)))
+                .filter(|&k| points[k].is_some() && (own(k) || !within(k)))
                 .map(|k| (k, halfway(k, (k + 1) % 4), halfway(k, (k + 3) % 4)))
                 .collect();
             for (k, after, before) in quarters {
-                let height = heights[k].expect("it is drawn");
+                let point = points[k].expect("it is drawn");
                 let [x, y] = place(k);
                 let side = |other: usize| {
                     let [u, v] = place(other);
@@ -612,11 +827,11 @@ impl Mesh {
                 let corner = if within(k) {
                     self.wet(view, cells[k])
                 } else {
-                    self.vertex([i as f64 + x, j as f64 + y], height, 0)
+                    self.vertex([i as f64 + x, j as f64 + y], point)
                 };
-                let after = self.vertex(side((k + 1) % 4), after.0, after.1);
-                let centre = self.vertex([i as f64 + 0.5, j as f64 + 0.5], middle, columns[k].depth());
-                let before = self.vertex(side((k + 3) % 4), before.0, before.1);
+                let after = self.vertex(side((k + 1) % 4), after);
+                let centre = self.vertex([i as f64 + 0.5, j as f64 + 0.5], middle.at_depth(columns[k].depth()));
+                let before = self.vertex(side((k + 3) % 4), before);
                 self.patch
                     .triangles
                     .extend([[corner, after, centre], [corner, centre, before]]);
@@ -637,6 +852,7 @@ impl Mesh {
             let way = away(from, to);
             [0, 1].map(|axis| (sum[axis] + way[axis]).clamp(-1.0, 1.0))
         });
+        let alone = falling.len() == 1;
         for (from, to) in falling {
             if !own(from) {
                 continue;
@@ -645,29 +861,74 @@ impl Mesh {
             let centre = [i as f64 + 0.5, j as f64 + 0.5];
             let lip = [0, 1].map(|axis| [i, j][axis] as f64 + start[axis] + way[axis] / 2.0);
             let depth = columns[from].depth();
-            let ends = [
-                (lip, way, columns[from].top, columns[to].level()),
-                (centre, both, middles[from], middles[to]),
-            ];
-            let [side, middle] = ends.map(|(place, way, top, bottom)| {
-                let bottom = bottom.min(top);
-                let out = (metres(top - bottom) * LEAVE / self.cell).min(LEAVE_MOST);
-                let foot = [0, 1].map(|axis| place[axis] + way[axis] * out);
-                [self.vertex(place, top, depth), self.vertex(foot, bottom, depth)]
-            });
+            let side = self.fallen(lip, way, Point::on(columns[from]), Point::on(columns[to]));
+            let middle = self.fallen(centre, both, middles[from].at_depth(depth), middles[to]);
             // Counterclockwise from above, where the foot is in front.
             let along = [centre[0] - lip[0], centre[1] - lip[1]];
-            let sheet = if way[0] * along[1] - way[1] * along[0] > 0.0 {
-                [[side[0], side[1], middle[1]], [side[0], middle[1], middle[0]]]
-            } else {
-                [[side[0], middle[1], side[1]], [side[0], middle[0], middle[1]]]
+            let forward = way[0] * along[1] - way[1] * along[0] > 0.0;
+            let mut strip = |a: &[u32], b: &[u32]| {
+                for (a, b) in a.windows(2).zip(b.windows(2)) {
+                    self.patch.triangles.extend(if forward {
+                        [[a[0], a[1], b[1]], [a[0], b[1], b[0]]]
+                    } else {
+                        [[a[0], b[1], a[1]], [a[0], b[0], b[1]]]
+                    });
+                }
             };
-            self.patch.triangles.extend(sheet);
+            let ([front, back], [middle_front, middle_back]) = (&side, &middle);
+            strip(front, middle_front);
+            strip(back, middle_back);
+            // Beside it nothing falls: its own side shows.
+            if alone {
+                strip(middle_front, middle_back);
+            }
         }
     }
 
+    /// The edges of a sheet that falls from `top` to `bottom` at a place, in
+    /// front and behind. Water leaves the lip as fast as it ran there and as
+    /// thick as it is deep, and grows thinner as it falls faster.
+    fn fallen(&mut self, place: [f64; 2], way: [f64; 2], top: Point, bottom: Point) -> [[u32; FALLING + 1]; 2] {
+        let bottom = if bottom.height < top.height { bottom } else { top };
+        let drop = metres(top.height - bottom.height);
+        let speed = (f64::from(top.flow[0]) * way[0] + f64::from(top.flow[1]) * way[1]).max(SLOWEST);
+        let out = (speed * (2.0 * drop / GRAVITY).sqrt()).clamp(self.cell * LEAST_OUT, self.cell * MOST_OUT);
+        let thickness = metres(top.depth);
+        let mut edges = [[0; FALLING + 1]; 2];
+        for part in 0..=FALLING {
+            // By time: an arc that bends most at the lip.
+            let time = part as f64 / FALLING as f64;
+            let (fallen, gone) = (drop * time * time, out * time);
+            let thin = thickness * speed / (speed * speed + 2.0 * GRAVITY * fallen).sqrt();
+            // Behind, it leaves the ground at the lip.
+            let under = thickness * (1.0 - time).powi(2);
+            let behind = (thin * (1.0 - (1.0 - time).powi(2))).min(gone);
+            let mix = |a: f32, b: f32| a + (b - a) * time as f32;
+            let vertex = Vertex {
+                at: [0.0, 0.0, (metres(top.height) - self.height - fallen) as f32],
+                depth: thin as f32,
+                flow: way.map(|along| (along * speed) as f32),
+                slope: way.map(|along| (-2.0 * drop * time / out * along) as f32),
+                rise: (mix(metres(top.rise) as f32, metres(bottom.rise) as f32) * self.per_second as f32),
+                foam: top
+                    .foam
+                    .max(1.0 - (1.0 - STREAKED) * (-fallen / BREAKS_UP).exp() as f32),
+            };
+            for (edge, (back, down)) in edges.iter_mut().zip([(0.0, 0.0), (behind, under)]) {
+                let [x, y] = [0, 1].map(|axis| self.corner[axis] + place[axis] * self.cell + way[axis] * (gone - back));
+                edge[part] = self.patch.vertices.len() as u32;
+                let height = (vertex.at[2] - down as f32).max((metres(bottom.height) - self.height) as f32);
+                self.patch.vertices.push(Vertex {
+                    at: [x as f32, y as f32, height],
+                    ..vertex
+                });
+            }
+        }
+        edges
+    }
+
     /// Two triangles, along the diagonal that bends less.
-    fn split(&mut self, [a, b, c, d]: [u32; 4], tops: [i32; 4]) {
+    pub(super) fn split(&mut self, [a, b, c, d]: [u32; 4], tops: [i32; 4]) {
         let triangles = if tops[0].abs_diff(tops[3]) <= tops[1].abs_diff(tops[2]) {
             [[a, b, d], [a, d, c]]
         } else {

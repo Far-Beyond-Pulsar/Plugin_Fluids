@@ -14,10 +14,10 @@ type Triangle = [[f64; 3]; 3];
 fn triangles(world: &World) -> Vec<Triangle> {
     let mut out = Vec::new();
     for key in world.squares_in_use() {
-        for patch in world.patches(key, ORIGIN) {
+        for patch in world.patches(key, ORIGIN, Style::Smooth) {
             for corners in patch.triangles {
                 out.push(corners.map(|corner| {
-                    let [x, y, z, _] = patch.vertices[corner as usize].map(f64::from);
+                    let [x, y, z] = patch.vertices[corner as usize].at.map(f64::from);
                     [x + ORIGIN[0], y + ORIGIN[1], z + ORIGIN[2]]
                 }));
             }
@@ -46,7 +46,8 @@ fn assert_covers(world: &World, min: [i32; 2], max: [i32; 2]) -> usize {
     let triangles = triangles(world);
     for [a, b, c] in &triangles {
         let up = (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0]);
-        assert!(up > 0.0, "a triangle faces down: {a:?} {b:?} {c:?}");
+        // The sides of a falling sheet stand upright.
+        assert!(up > -1.0e-9, "a triangle faces down: {a:?} {b:?} {c:?}");
     }
     let cell = world.settings().cell.metres();
     // By the column they may be over, to look at a few for each point.
@@ -68,9 +69,19 @@ fn assert_covers(world: &World, min: [i32; 2], max: [i32; 2]) -> usize {
         };
         wet += 1;
         let near = near.get(&[i, j]).map_or(&[][..], Vec::as_slice);
+        // Water that falls on this column arcs over it.
+        let under_a_fall = (0..9).any(|beside| {
+            let at = [beside % 3, beside / 3].map(|step| f64::from(step - 1) * cell);
+            let beside = world.sample([middle[0] + at[0], middle[1] + at[1], 1000.0]);
+            beside.is_some_and(|beside| beside.floor - sample.surface > 1.5 * cell)
+        });
         // Lower water goes on into the ground under this column.
         let shown = |mut heights: Vec<f64>| {
             heights.retain(|height| *height > sample.floor - 0.1);
+            if under_a_fall {
+                heights.retain(|height| *height < sample.surface + 0.05);
+                heights.truncate(1);
+            }
             heights
         };
         for (dx, dy) in [
@@ -185,7 +196,7 @@ fn falling(triangles: &[Triangle], x: [f64; 2], y: [f64; 2]) -> Vec<[f64; 2]> {
         .filter(|triangle| triangle.iter().all(within))
         .map(|triangle| triangle.map(|corner| corner[2]))
         .map(|[a, b, c]| [a.min(b).min(c), a.max(b).max(c)])
-        .filter(|[low, high]| high - low > 1.0)
+        .filter(|[low, high]| high - low > 0.25)
         .collect()
 }
 
@@ -213,14 +224,24 @@ fn water_runs_to_the_lip_and_falls_as_a_sheet_from_there() {
         lip.iter().any(|&height| height > 5.0),
         "it ends before the lip: {lip:?}"
     );
-    let sheets = falling(&triangles, [-0.001, 0.126], [-0.5, 0.5]);
+    let sheets = falling(&triangles, [-0.001, 0.5], [-0.5, 0.5]);
     assert!(!sheets.is_empty(), "nothing falls");
-    for [low, high] in sheets {
-        assert!(high > 5.0 && low < 1.0, "from {high} to {low}");
-    }
+    let (low, high) = sheets.iter().fold((9.0f64, 0.0f64), |(low, high), sheet| {
+        (low.min(sheet[0]), high.max(sheet[1]))
+    });
+    assert!(high > 5.0 && low < 1.0, "from {high} to {low}");
+    // It arcs out over the column it falls on, and has a front and a back.
     for corner in triangles.iter().flatten().filter(|corner| corner[2] > 1.0) {
-        assert!(corner[0] < 1.0e-6, "{corner:?} hangs in front of the shelf");
+        assert!(corner[0] < 0.5, "{corner:?} hangs in front of the shelf");
     }
+    let halfway: Vec<f64> = triangles
+        .iter()
+        .flatten()
+        .filter(|corner| (2.0..5.0).contains(&corner[2]) && corner[1].abs() < 0.5)
+        .map(|corner| corner[0])
+        .collect();
+    let [back, front] = [f64::min, f64::max].map(|most| halfway.iter().copied().reduce(most).unwrap());
+    assert!(back > 0.0 && front - back > 0.02, "from {back} to {front}");
 }
 
 #[test]
@@ -253,7 +274,8 @@ fn water_leaves_a_cave_by_its_mouth_and_nowhere_beside_it() {
         }
         let triangles = triangles(&world);
         // In front of the hill, beside the mouth, there is water only below.
-        for corner in triangles.iter().flatten().filter(|corner| corner[0] > 4.0 + 1.0e-6) {
+        let beside = |corner: &&[f64; 3]| corner[0] > 4.0 + 1.0e-6 && corner[1].abs() > 1.0 + 1.0e-6;
+        for corner in triangles.iter().flatten().filter(beside) {
             assert!(corner[2] < 1.0, "{corner:?} sticks out of the hill");
         }
         // Where the tunnel begins the water in it goes on from the pit's.
@@ -278,7 +300,7 @@ fn water_leaves_a_cave_by_its_mouth_and_nowhere_beside_it() {
                 lip.iter().any(|&height| height > 1.0 && height < 4.0),
                 "at the lip: {lip:?}"
             );
-            let sheets = falling(&triangles, [3.999, 4.126], [-1.001, 1.001]);
+            let sheets = falling(&triangles, [3.999, 4.5], [-1.001, 1.001]);
             assert!(!sheets.is_empty(), "nothing falls from the mouth");
             fell += 1;
         }
@@ -295,7 +317,7 @@ fn a_stamp_changes_with_what_is_drawn_and_only_then() {
         let mut all: Vec<_> = world.squares_in_use().collect();
         all.sort_unstable();
         all.into_iter()
-            .map(|key| (key, world.stamp(key), world.patches(key, ORIGIN)))
+            .map(|key| (key, world.stamp(key), world.patches(key, ORIGIN, Style::Smooth)))
             .collect::<Vec<_>>()
     };
     let (mut before, revision) = (look(&world), world.revision());
@@ -321,4 +343,189 @@ fn a_stamp_changes_with_what_is_drawn_and_only_then() {
         before = after;
     }
     assert!(world.revision() > revision);
+}
+
+/// Every vertex, with the square and layer it is in.
+fn vertices(world: &World) -> Vec<Vertex> {
+    let patches = world
+        .squares_in_use()
+        .flat_map(|key| world.patches(key, ORIGIN, Style::Smooth));
+    patches.flat_map(|patch| patch.vertices).collect()
+}
+
+/// By the place along the ground, to the bit.
+fn by_place(vertices: &[Vertex]) -> HashMap<[u32; 2], Vec<Vertex>> {
+    let mut places = HashMap::<_, Vec<_>>::new();
+    for vertex in vertices {
+        let place = [vertex.at[0].to_bits(), vertex.at[1].to_bits()];
+        places.entry(place).or_default().push(*vertex);
+    }
+    places
+}
+
+/// A pool let go at one end of a level basin, over four squares.
+fn let_go() -> (World, impl Terrain) {
+    let ground = HeightField(|x: f64, y: f64| if x.abs() < 24.0 && y.abs() < 12.0 { 0.0 } else { 9.0 });
+    let mut world = world(Settings::default());
+    world.add_body(pool(WATER, [-24.0, -12.0], [-6.0, 12.0], 2.0), &ground);
+    (world, ground)
+}
+
+#[test]
+fn a_vertex_tells_where_the_surface_was_a_step_ago() {
+    let (mut world, ground) = let_go();
+    (0..20).for_each(|_| world.step(&ground));
+    let before = by_place(&vertices(&world));
+    world.step(&ground);
+    let second = 1.0 / world.settings().steps_per_second as f32;
+    let (mut compared, mut most) = (0, 0.0f32);
+    for (place, now) in by_place(&vertices(&world)) {
+        let Some(old) = before.get(&place).map(|there| there[0]) else {
+            continue;
+        };
+        let new = now[0];
+        if old.depth.min(new.depth) < 0.05 {
+            continue;
+        }
+        let glided = new.at[2] - new.rise * second;
+        assert!((glided - old.at[2]).abs() < 1.0e-4, "{old:?} became {new:?}");
+        compared += 1;
+        most = most.max((new.at[2] - old.at[2]).abs());
+    }
+    assert!(
+        compared > 1000 && most > 0.02,
+        "{compared} vertices moved {most} m at most"
+    );
+}
+
+#[test]
+fn squares_agree_on_the_motion_where_they_meet() {
+    let (mut world, ground) = let_go();
+    (0..20).for_each(|_| world.step(&ground));
+    let mut shared = 0;
+    for there in by_place(&vertices(&world)).into_values() {
+        for other in &there[1..] {
+            if there[0].depth > 0.0 && other.depth > 0.0 {
+                assert_eq!(there[0], *other);
+                shared += 1;
+            }
+        }
+    }
+    assert!(shared > 50, "{shared} vertices on the squares' sides");
+}
+
+#[test]
+fn the_motion_is_that_of_the_flow_and_ends_with_it() {
+    let (mut world, ground) = let_go();
+    (0..20).for_each(|_| world.step(&ground));
+    // The front runs to the right and slopes down that way.
+    let front: Vec<_> = vertices(&world)
+        .into_iter()
+        .filter(|vertex| (-6.0..-2.0).contains(&(f64::from(vertex.at[0]) + ORIGIN[0])) && vertex.depth > 0.0)
+        .collect();
+    assert!(front.len() > 100);
+    let mean = |part: fn(&Vertex) -> f32| front.iter().map(part).sum::<f32>() / front.len() as f32;
+    let (flow, slope) = (mean(|vertex| vertex.flow[0]), mean(|vertex| vertex.slope[0]));
+    assert!((1.0..6.0).contains(&flow), "{flow} m/s");
+    assert!((-0.5..-0.02).contains(&slope), "{slope}");
+    assert!(mean(|vertex| vertex.flow[1]).abs() < 0.01);
+
+    for _ in 0..30 * 600 {
+        world.step(&ground);
+        if world.stats().awake == 0 {
+            break;
+        }
+    }
+    assert_eq!(world.stats().awake, 0, "it settles");
+    for vertex in vertices(&world) {
+        assert_eq!((vertex.flow, vertex.rise), ([0.0; 2], 0.0));
+        assert!(vertex.slope.iter().all(|slope| slope.abs() < 0.02), "{vertex:?}");
+    }
+}
+
+#[test]
+fn water_foams_where_it_lands_and_clears_up_downstream() {
+    // A spring on a shelf 5 m over a long level channel.
+    let ground = HeightField(|x: f64, y: f64| match () {
+        _ if y.abs() > 2.0 || !(-8.0..56.0).contains(&x) => 12.0,
+        _ if x < 0.0 => 5.0,
+        _ => 0.0,
+    });
+    let mut world = world(Settings::default());
+    world.add_port(End::Outside(WATER), place(-5.0, 0.0, 5.5, 0.5), 1.0);
+    (0..30 * 25).for_each(|_| world.step(&ground));
+    let vertices = vertices(&world);
+    let foam = |x: std::ops::Range<f64>| {
+        let within = |vertex: &&Vertex| {
+            let [at_x, at_y, z] = [0, 1, 2].map(|axis| f64::from(vertex.at[axis]) + ORIGIN[axis]);
+            x.contains(&at_x) && at_y.abs() < 1.5 && z < 2.0 && vertex.depth > 0.0
+        };
+        let there: Vec<f32> = vertices.iter().filter(within).map(|vertex| vertex.foam).collect();
+        assert!(there.len() > 10, "no water at {x:?}");
+        there.iter().sum::<f32>() / there.len() as f32
+    };
+    let (foot, near, far) = (foam(0.0..1.0), foam(4.0..8.0), foam(24.0..32.0));
+    assert!(foot > 0.6, "{foot} at the foot");
+    assert!(foot > near && near > far && far < 0.2, "{foot}, {near}, {far}");
+}
+
+#[test]
+fn blocks_stand_at_whole_steps_with_sides_down_to_what_is_lower() {
+    // A pond 1.03 m deep on a shelf 5 m up, half of it let go over the edge.
+    let ground = HeightField(|x: f64, y: f64| match () {
+        _ if x.abs() > 16.0 || y.abs() > 8.0 => 9.0,
+        _ if x < 0.0 => 5.0,
+        _ => 0.0,
+    });
+    let mut world = world(Settings::default());
+    world.add_body(pool(WATER, [-16.0, -8.0], [-4.0, 8.0], 6.03), &ground);
+    let step = world.settings().cell.metres() / 8.0;
+    let up = |height: f64| ((height / step - 0.1).floor() + 1.0) * step;
+    for _ in 0..60 {
+        world.step(&ground);
+    }
+    let mut blocks: Vec<Triangle> = Vec::new();
+    for key in world.squares_in_use() {
+        for patch in world.patches(key, ORIGIN, Style::Blocks) {
+            let place = |corner: u32| patch.vertices[corner as usize].at.map(f64::from);
+            blocks.extend(patch.triangles.iter().map(|corners| {
+                corners.map(|corner| {
+                    let at = place(corner);
+                    [0, 1, 2].map(|axis| at[axis] + ORIGIN[axis])
+                })
+            }));
+        }
+    }
+    let (mut wet, mut falls) = (0, 0);
+    let half = world.settings().cell.metres() / 2.0;
+    for i in -64..64 {
+        let [x, y] = [f64::from(i) * half + half / 2.0, 0.1];
+        let Some(sample) = world.sample([x, y, 100.0]) else {
+            continue;
+        };
+        wet += 1;
+        let found = over(&blocks, x, y);
+        assert_eq!(found.len(), 1, "one top at {x}: {found:?}");
+        assert!(
+            (found[0] - up(sample.surface)).abs() < 1.0e-3,
+            "{} at {x}: {found:?}",
+            sample.surface
+        );
+        // The upright side, from this top to the next.
+        let edge = x + half / 2.0;
+        let Some(next) = world.sample([edge + half / 2.0, y, 100.0]) else {
+            continue;
+        };
+        let (high, low) = (up(sample.surface), up(next.surface));
+        if i % 2 != 0 && high > low + 1.0e-6 {
+            let side = blocks.iter().filter(|triangle| {
+                let within = |corner: &[f64; 3]| (corner[0] - edge).abs() < 1.0e-4;
+                let spans = |height: f64| triangle.iter().any(|corner| (corner[2] - height).abs() < 1.0e-3);
+                triangle.iter().all(within) && spans(high) && spans(low)
+            });
+            assert!(side.count() >= 2, "no side at {edge} from {high} to {low}");
+            falls += usize::from(high - low > 2.0);
+        }
+    }
+    assert!(wet > 60 && falls > 0, "{wet} columns, {falls} falls");
 }

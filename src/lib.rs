@@ -11,18 +11,15 @@ pulsar_plugins::installed!("pulsar-plugin.toml", build);
 
 /// Everything the plugin registers.
 pub fn build(p: &mut pulsar_plugins::PluginBuilder) {
-    // The icon the editor shows beside this plugin (Extensions window).
-    #[cfg(feature = "editor")]
-    p.add(pulsar_plugins::PluginIcon {
-        origin: p.origin(),
-        format: pulsar_plugins::IconFormat::Png,
-        bytes: include_bytes!("../icon.png"),
-    });
     runtime::build(p);
+    #[cfg(feature = "editor")]
+    editor::build(p);
 }
 
 pub use fluids_component;
 
+#[cfg(feature = "editor")]
+mod editor;
 pub mod runtime;
 
 #[cfg(test)]
