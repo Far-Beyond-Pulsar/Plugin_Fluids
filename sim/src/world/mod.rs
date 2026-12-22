@@ -1,0 +1,363 @@
+//! The fluid world: bodies at rest, tiles in motion, and the accounts around
+//! them.
+//!
+//! Every amount in the world came through [`World::transfer`] or a body made
+//! by [`World::add_body`], and leaves the same way, soaks into the ground or
+//! is buried by an edit. [`World::balance`] adds all of it up, per fluid, and
+//! is zero at all times.
+
+mod moves;
+mod rest;
+mod step;
+
+use std::collections::HashMap;
+
+pub use moves::{ContainerId, End, Place, PortId, Sample};
+
+use crate::body::{Body, BodyId, Rest};
+use crate::contents::Contents;
+use crate::fluid::{FluidId, Fluids};
+use crate::kernel::{N, Step};
+use crate::terrain::Terrain;
+use crate::tile::{Tile, TileKey};
+use crate::units::{Amount, CellSize, DEPTH_PER_METRE, depth};
+use moves::{Container, Port};
+
+/// The rules of a world. The defaults suit water a player wades through.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Settings {
+    pub cell: CellSize,
+    pub steps_per_second: u32,
+    /// Steps [`World::advance`] runs at most. The rest of a long frame is dropped.
+    pub most_steps: u32,
+    /// Metres. A drop between a tile asleep and one awake that wakes it.
+    pub wake: f64,
+    /// Metres. A drop from a body at rest that makes tiles of its edge.
+    /// Smaller drops only move fluid in or out of the body.
+    pub disturb: f64,
+    /// m^2/s. Flow below this does not keep a tile awake.
+    pub still: f64,
+    /// Seconds without flow before a tile sleeps.
+    pub sleep_after: f64,
+    /// Per second. How fast slow fluid that nothing drives loses its motion.
+    pub settle: f32,
+    /// Metres. Fluid this thin with none deeper beside it soaks away.
+    pub film: f64,
+    /// Metres per second a film loses to the ground. Zero keeps films.
+    pub soak: f64,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            cell: CellSize::default(),
+            steps_per_second: 30,
+            most_steps: 4,
+            wake: 0.002,
+            disturb: 0.02,
+            still: 0.002,
+            sleep_after: 1.0,
+            settle: 1.0,
+            film: 0.005,
+            soak: 0.0002,
+        }
+    }
+}
+
+/// [`Settings`] in the units a step works in.
+#[derive(Clone, Copy)]
+struct Limits {
+    amount_per_depth: i64,
+    wake: i32,
+    disturb: i32,
+    /// Depth units a step through a face.
+    still: i32,
+    sleep_after: u32,
+    film: i32,
+    /// How far a level may stand above dry ground beside it before it spills:
+    /// less would lie there as a film and soak away.
+    spill: i32,
+    /// Depth units a film loses each [`SOAK_EVERY`] steps.
+    soak: i32,
+}
+
+/// Steps between looks for films.
+const SOAK_EVERY: u64 = 16;
+
+impl Limits {
+    fn new(settings: &Settings) -> Self {
+        let dt = 1.0 / f64::from(settings.steps_per_second.max(1));
+        Self {
+            amount_per_depth: settings.cell.amount_per_depth(),
+            wake: depth(settings.wake).max(1),
+            disturb: depth(settings.disturb).max(1),
+            still: (settings.still * dt / settings.cell.metres() * DEPTH_PER_METRE) as i32,
+            sleep_after: (settings.sleep_after / dt).ceil() as u32,
+            film: depth(settings.film),
+            spill: depth(settings.wake).max(1) + if settings.soak > 0.0 { depth(settings.film) } else { 0 },
+            soak: (settings.soak * dt * SOAK_EVERY as f64 * DEPTH_PER_METRE).ceil() as i32,
+        }
+    }
+}
+
+/// Where fluid went that is no longer in the world, and what came in.
+#[derive(Clone, Debug, Default)]
+pub struct Ledger {
+    /// Came from outside, less what went there.
+    pub given: Contents,
+    /// Soaked into the ground.
+    pub soaked: Contents,
+    /// Had nowhere to go when an edit filled its place.
+    pub buried: Contents,
+}
+
+pub struct World {
+    settings: Settings,
+    limits: Limits,
+    fluids: Fluids,
+    /// The step's constants, a fluid each.
+    steps: Vec<Step>,
+    tiles: Vec<Option<Box<Tile>>>,
+    free: Vec<u32>,
+    by_key: HashMap<TileKey, u32>,
+    /// The slots of the tiles that are stepped, in the order they woke.
+    awake: Vec<u32>,
+    /// The squares of bodies at rest.
+    rests: HashMap<TileKey, Rest>,
+    bodies: Vec<Option<Body>>,
+    containers: Vec<Option<Container>>,
+    ports: Vec<Option<Port>>,
+    ledger: Ledger,
+    /// Whether any two fluids may meet. While not, nothing looks for mixtures.
+    mixing: bool,
+    /// The one fluid of every tile and body while `mixing` is false.
+    only: Option<FluidId>,
+    taken: u64,
+    /// Seconds not stepped yet.
+    behind: f64,
+    scratch: step::Scratch,
+}
+
+/// What a world holds and is stepping.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Stats {
+    pub tiles: usize,
+    pub sheets: usize,
+    pub awake: usize,
+    pub squares_at_rest: usize,
+}
+
+impl World {
+    pub fn new(settings: Settings, fluids: Fluids) -> Self {
+        let dt = 1.0 / f64::from(settings.steps_per_second.max(1));
+        let steps = fluids
+            .iter()
+            .map(|(_, fluid)| {
+                Step::new(
+                    dt,
+                    settings.cell.metres(),
+                    fluid.chezy,
+                    fluid.viscosity,
+                    settings.settle,
+                )
+            })
+            .collect();
+        Self {
+            limits: Limits::new(&settings),
+            settings,
+            fluids,
+            steps,
+            tiles: Vec::new(),
+            free: Vec::new(),
+            by_key: HashMap::new(),
+            awake: Vec::new(),
+            rests: HashMap::new(),
+            bodies: Vec::new(),
+            containers: Vec::new(),
+            ports: Vec::new(),
+            ledger: Ledger::default(),
+            mixing: false,
+            only: None,
+            taken: 0,
+            behind: 0.0,
+            scratch: step::Scratch::default(),
+        }
+    }
+
+    pub fn settings(&self) -> &Settings {
+        &self.settings
+    }
+
+    pub fn fluids(&self) -> &Fluids {
+        &self.fluids
+    }
+
+    pub fn ledger(&self) -> &Ledger {
+        &self.ledger
+    }
+
+    /// Steps taken since the world was made.
+    pub fn steps_taken(&self) -> u64 {
+        self.taken
+    }
+
+    /// Runs the steps that `seconds` more of the host's time are due, and
+    /// returns how many.
+    pub fn advance(&mut self, seconds: f64, terrain: &dyn Terrain) -> u32 {
+        let dt = 1.0 / f64::from(self.settings.steps_per_second.max(1));
+        self.behind += seconds.max(0.0);
+        let due = (self.behind / dt) as u32;
+        let steps = due.min(self.settings.most_steps);
+        self.behind = if due > steps {
+            0.0
+        } else {
+            self.behind - f64::from(steps) * dt
+        };
+        for _ in 0..steps {
+            self.step(terrain);
+        }
+        steps
+    }
+
+    pub fn stats(&self) -> Stats {
+        Stats {
+            tiles: self.by_key.len(),
+            sheets: self.tiles.iter().flatten().map(|tile| tile.sheets.len()).sum(),
+            awake: self.awake.len(),
+            squares_at_rest: self.rests.len(),
+        }
+    }
+
+    /// Every fluid in the world and its accounts, less what came in. Each is
+    /// zero: anything else is a bug.
+    pub fn balance(&self) -> Contents {
+        let mut sum = Contents::default();
+        for tile in self.tiles.iter().flatten() {
+            tile.for_each_fluid(|fluid, units| sum.add(fluid, Amount(units * self.limits.amount_per_depth)));
+        }
+        for body in self.bodies.iter().flatten() {
+            sum.add_all(&body.contents);
+        }
+        for container in self.containers.iter().flatten() {
+            sum.add_all(&container.contents);
+        }
+        sum.add_all(&self.ledger.soaked);
+        sum.add_all(&self.ledger.buried);
+        for (fluid, amount) in self.ledger.given.parts() {
+            sum.add(fluid, -amount);
+        }
+        sum
+    }
+
+    /// What the tiles hold, in all.
+    pub fn in_tiles(&self) -> Amount {
+        let mut units = 0;
+        for tile in self.tiles.iter().flatten() {
+            tile.for_each_fluid(|_, more| units += more);
+        }
+        Amount(units * self.limits.amount_per_depth)
+    }
+
+    /// Notes that `fluid` is about to be in a tile or a body.
+    fn meet(&mut self, fluid: FluidId) {
+        match self.only {
+            None => self.only = Some(fluid),
+            Some(only) if only != fluid => self.mixing = true,
+            Some(_) => {}
+        }
+    }
+
+    fn tile(&self, slot: u32) -> &Tile {
+        self.tiles[slot as usize].as_ref().expect("a slot in use")
+    }
+
+    fn tile_mut(&mut self, slot: u32) -> &mut Tile {
+        self.tiles[slot as usize].as_mut().expect("a slot in use")
+    }
+
+    fn body(&self, id: BodyId) -> Option<&Body> {
+        self.bodies.get(id.0 as usize)?.as_ref()
+    }
+
+    fn body_mut(&mut self, id: BodyId) -> Option<&mut Body> {
+        self.bodies.get_mut(id.0 as usize)?.as_mut()
+    }
+
+    /// The tiles in use, for whoever draws or saves them.
+    pub fn tiles(&self) -> impl Iterator<Item = TileView<'_>> {
+        self.tiles.iter().flatten().map(|tile| TileView { tile })
+    }
+
+    pub fn tile_at(&self, key: TileKey) -> Option<TileView<'_>> {
+        self.by_key.get(&key).map(|&slot| TileView { tile: self.tile(slot) })
+    }
+
+    /// The resting squares of a body and its level.
+    pub fn squares(&self, body: BodyId) -> impl Iterator<Item = TileKey> + '_ {
+        self.body(body)
+            .into_iter()
+            .flat_map(|body| body.squares.iter().copied())
+    }
+
+    /// A body's level in metres.
+    pub fn level(&self, body: BodyId) -> Option<f64> {
+        self.body(body).map(|body| crate::units::metres(body.level))
+    }
+
+    /// What a body holds in its resting squares.
+    pub fn body_contents(&self, body: BodyId) -> Option<&Contents> {
+        self.body(body).map(|body| &body.contents)
+    }
+}
+
+/// One tile, to read.
+#[derive(Clone, Copy)]
+pub struct TileView<'a> {
+    tile: &'a Tile,
+}
+
+/// A column of a tile that holds fluid, in depth units.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct WetColumn {
+    /// The column in the tile, from 0.
+    pub i: usize,
+    pub j: usize,
+    pub sheet: usize,
+    pub floor: i32,
+    pub surface: i32,
+}
+
+impl<'a> TileView<'a> {
+    pub fn key(&self) -> TileKey {
+        self.tile.key
+    }
+
+    /// Changes whenever the tile's fluid or ground does.
+    pub fn revision(&self) -> u64 {
+        self.tile.revision
+    }
+
+    pub fn is_awake(&self) -> bool {
+        self.tile.awake
+    }
+
+    pub fn sheets(&self) -> usize {
+        self.tile.sheets.len()
+    }
+
+    pub fn wet_columns(self) -> impl Iterator<Item = WetColumn> + 'a {
+        self.tile.sheets.iter().enumerate().flat_map(|(index, sheet)| {
+            (0..N * N).filter_map(move |c| {
+                let (i, j) = (c % N, c / N);
+                let cell = crate::kernel::at(i + 1, j + 1);
+                (sheet.depth[cell] > 0).then(|| WetColumn {
+                    i,
+                    j,
+                    sheet: index,
+                    floor: sheet.floor[cell],
+                    surface: sheet.top(cell),
+                })
+            })
+        })
+    }
+}

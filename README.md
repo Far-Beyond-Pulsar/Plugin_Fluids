@@ -1,24 +1,29 @@
 # Plugin_Fluids
 
-Fluids (water, air, clouds, smoke) as one conserved state: substances, the integer solvers, the gameplay components and the renderer feature that shows them.
+Fluids (water, fog, clouds, smoke) behind one interface: the fluid world, the gameplay components and what shows them.
 
 `pulsar.fluids` ("Fluids") is a plugin of
 [Pulsar-Native](https://github.com/Far-Beyond-Pulsar/Pulsar-Native), the engine and editor that renders with
 [Helio](https://github.com/Far-Beyond-Pulsar/Helio). Pulsar-Native will vendor this repository as a git submodule
 at `plugins/vendor/fluids`.
 
-The design and its phases are in Helio's
-[`docs/architecture/fluids.md`](https://github.com/Far-Beyond-Pulsar/Helio/blob/main/docs/architecture/fluids.md).
+## Design
+
+Every fluid is a rest shape plus the difference from it. A pond nobody touched
+is a level and an amount, and costs nothing. Where a player digs, pours or
+pumps, the world makes tiles of columns that flow, and folds them back when
+they settle. Every interaction is one operation, `World::transfer`: move an
+exact amount between two ends and return what really moved.
 
 ## State
 
-Phase f1 is in progress. What is here:
+Phase F1 (pond and bucket) is in progress. What is here:
 
 | Crate | Path | What |
 |---|---|---|
-| `fluids_sim` | `sim/` | The authoritative solvers: pure integer Rust with no dependency. Today the column kernel for liquids (`sim/KERNEL.md`, `sim/UNITS.md`) and its gates |
+| `fluids_sim` | `sim/` | The fluid world: ponds at rest, flow over any ground with caves, digging, soaking, buckets, pumps, springs, mixtures. No dependency, no GPU. `sim/KERNEL.md` |
 
-The plugin's descriptor, root crate, components and feature are not here yet.
+The plugin's descriptor, root crate, components and drawing are not here yet.
 
 ## Build and test
 
