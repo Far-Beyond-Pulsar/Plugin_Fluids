@@ -14,7 +14,6 @@ const SNAPSHOT: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/expected_regi
 
 /// The checked-in file is this crate's, not the project's.
 #[test]
-#[allow(clippy::disallowed_methods)]
 fn scripts_see_what_they_did() {
     let own: BTreeSet<&str> = pulsar_plugins::built::<WorldComponentRegistration>()
         .into_iter()

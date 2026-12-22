@@ -302,7 +302,9 @@ impl World {
         });
         // In the ring, the links along this square's side.
         for edge in Edge::ALL {
-            let Around::Tile(slot) = tile.around[edge as usize] else { continue };
+            let Around::Tile(slot) = tile.around[edge as usize] else {
+                continue;
+            };
             let meets = &tile.sheets[sheet].meets[edge as usize];
             if meets.iter().all(|&met| met == NONE) {
                 continue;
@@ -312,10 +314,7 @@ impl World {
                 let cell = usize::from(own.cell);
                 let row = if edge.is_x() { cell / STRIDE } else { cell % STRIDE };
                 let along = if edge.is_x() { 1 } else { STRIDE };
-                if edge.opposite().inside(row) == cell
-                    && cell.abs_diff(other) != along
-                    && meets[row - 1] == own.sheet
-                {
+                if edge.opposite().inside(row) == cell && cell.abs_diff(other) != along && meets[row - 1] == own.sheet {
                     meet(cell + to - from, other + to - from, column);
                 }
             });
@@ -578,9 +577,9 @@ impl Mesh {
             // It goes on into higher ground, and down to lower ground.
             let heights: [Option<i32>; 4] = std::array::from_fn(|k| {
                 wet[k].or_else(|| {
-                    let reached = [(k + 1) % 4, (k + 3) % 4].into_iter().any(|beside| {
-                        within(beside) && own(beside) && !self.falls(columns[beside], columns[k])
-                    });
+                    let reached = [(k + 1) % 4, (k + 3) % 4]
+                        .into_iter()
+                        .any(|beside| within(beside) && own(beside) && !self.falls(columns[beside], columns[k]));
                     reached.then(|| columns[k].floor.min(level))
                 })
             });
@@ -618,7 +617,9 @@ impl Mesh {
                 let after = self.vertex(side((k + 1) % 4), after.0, after.1);
                 let centre = self.vertex([i as f64 + 0.5, j as f64 + 0.5], middle, columns[k].depth());
                 let before = self.vertex(side((k + 3) % 4), before.0, before.1);
-                self.patch.triangles.extend([[corner, after, centre], [corner, centre, before]]);
+                self.patch
+                    .triangles
+                    .extend([[corner, after, centre], [corner, centre, before]]);
             }
         }
 
