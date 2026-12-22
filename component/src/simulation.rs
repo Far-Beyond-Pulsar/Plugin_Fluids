@@ -18,6 +18,7 @@ use parking_lot::{Condvar, Mutex, MutexGuard};
 use pulsar_scenedb::Entity;
 
 use crate::ground::{Ground, Source};
+use crate::picture::{Painter, Picture};
 
 /// Events kept for a game that does not collect them.
 const MOST_EVENTS: usize = 10_000;
@@ -98,6 +99,7 @@ pub struct Simulation {
     things: BTreeMap<u64, (Entity, Thing, Placed)>,
     /// The container on an object.
     containers: HashMap<Entity, ContainerId>,
+    painter: Painter,
     /// A step failed halfway: the world is made again before the next.
     broken: bool,
     failures: u32,
@@ -110,6 +112,7 @@ impl Default for Simulation {
             ground: Ground::default(),
             things: BTreeMap::new(),
             containers: HashMap::new(),
+            painter: Painter::default(),
             broken: false,
             failures: 0,
         }
@@ -238,6 +241,7 @@ impl Simulation {
     /// containers with what they held.
     fn rebuild(&mut self) {
         let old = std::mem::replace(&mut self.world, new_world());
+        self.painter = Painter::default();
         for (id, thing, placed) in std::mem::take(&mut self.things).into_values() {
             let holds = match placed {
                 Placed::Container(container) => old.container(container).cloned(),
@@ -296,9 +300,11 @@ pub struct Shared {
     inbox: Mutex<Inbox>,
     wake: Condvar,
     simulation: Mutex<Simulation>,
-    /// These two are taken last, and only for a moment.
+    /// These three are taken last, and only for a moment.
     readings: Mutex<HashMap<Entity, Reading>>,
     crossings: Mutex<Vec<Crossing>>,
+    /// The surface to draw from now on, if it changed.
+    picture: Mutex<Option<Picture>>,
     /// Frames the fluid thread is done with.
     done: Mutex<u64>,
     finished: Condvar,
@@ -400,6 +406,21 @@ impl Shared {
         std::mem::take(&mut self.crossings.lock())
     }
 
+    /// Makes the surface as it is now.
+    fn paint(&self) {
+        if let Some(picture) = self
+            .with(|simulation| simulation.painter.paint(&simulation.world))
+            .flatten()
+        {
+            *self.picture.lock() = Some(picture);
+        }
+    }
+
+    /// The surface, if it is not what it was at the last call.
+    pub fn picture(&self) -> Option<Picture> {
+        self.picture.lock().take()
+    }
+
     /// The level ended: its ground is gone, and with it what lay on it.
     /// Containers still here keep what they hold.
     pub fn level_ended(&self) {
@@ -410,8 +431,9 @@ impl Shared {
     }
 }
 
-/// The fluid thread: a step at a time while there is game time to simulate.
-pub fn run(shared: &Shared, ctx: &TaskContext) {
+/// The fluid thread: a step at a time while there is game time to simulate,
+/// and the surface after them if anyone `draws` it.
+pub fn run(shared: &Shared, draws: bool, ctx: &TaskContext) {
     profiling::set_thread_name("Pulsar-Fluids");
     ctx.set_phase("Simulating");
     let settings = Settings::default();
@@ -439,6 +461,9 @@ pub fn run(shared: &Shared, ctx: &TaskContext) {
             if seconds <= 0.0 {
                 break;
             }
+        }
+        if draws {
+            shared.paint();
         }
         *shared.done.lock() = frames;
         shared.finished.notify_all();

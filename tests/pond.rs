@@ -10,9 +10,12 @@ use fluids_component::*;
 // Links the plugin's descriptor and `build`.
 use fluids_plugin as _;
 use glam::{DVec3, Vec3};
+use helio_water_api::LiveSurface;
+use pulsar_component_lifecycle::SessionKind;
 use pulsar_events::gamma::{Channel, SubscribeOptions};
 use pulsar_events::{EventHub, FlushPoint};
 use pulsar_scene_model::attachments::{self, NewInstance};
+use pulsar_scene_model::hierarchy_transform::world_matrix_of;
 use pulsar_scene_model::{Name, Transform, TransformValue};
 use pulsar_scenedb::{Component, Entity, World, component_id};
 use pulsar_solids::{ChangeLog, ColumnArea, PlacedSource, Region, SolidColumns, SolidSource, SolidsRegistration};
@@ -100,9 +103,11 @@ impl Level {
         ground.load();
         let entity = world.spawn();
         world.insert(entity, HillsHere(ground.clone()));
+        let mut state = ComponentRuntimeState::default();
+        state.scope_mut().set_kind(SessionKind::Standalone);
         Self {
             world,
-            state: ComponentRuntimeState::default(),
+            state,
             hub: EventHub::new(),
             ground,
         }
@@ -404,4 +409,45 @@ fn the_next_level_keeps_the_bucket_and_not_the_water() {
     level.world.despawn(bucket);
     level.play(0.1);
     assert!(level.session().is_none());
+}
+
+#[test]
+fn the_surface_is_in_the_scene_while_there_is_fluid() {
+    let mut level = Level::new();
+    let pond = level.pond();
+    let seen = |level: &Level| {
+        let world = &level.world;
+        let surfaces: Vec<_> = world.query::<&LiveSurface>().collect();
+        assert!(surfaces.len() <= 1, "one fluid has one surface");
+        surfaces.first().map(|(object, surface)| {
+            let placed = world_matrix_of(world, *object).expect("it is placed");
+            let corners = surface
+                .vertices
+                .iter()
+                .map(|&[x, y, z, _]| Vec3::new(x, y, z).as_dvec3());
+            let heights = corners.map(|corner| placed.transform_point3(corner).y);
+            let highest = heights.fold(f64::NEG_INFINITY, f64::max);
+            (surface.vertices.clone(), highest)
+        })
+    };
+    level.play(0.2);
+    let (still, height) = seen(&level).expect("the pond has a surface");
+    assert!(
+        (height + 0.5).abs() < 1.0e-3,
+        "the pond stands at -0.5 m, drawn at {height}"
+    );
+    level.play(0.2);
+    let (same, _) = seen(&level).unwrap();
+    assert!(Arc::ptr_eq(&still, &same), "still water is not made again");
+
+    for metre in 21..=40 {
+        level.ground.dig(f64::from(metre));
+        level.play(0.05);
+    }
+    let (moved, _) = seen(&level).unwrap();
+    assert!(!Arc::ptr_eq(&still, &moved), "the water moved");
+
+    level.world.despawn(pond);
+    level.play(0.1);
+    assert!(seen(&level).is_none(), "nothing is left to draw it");
 }

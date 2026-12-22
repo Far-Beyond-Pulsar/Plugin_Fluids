@@ -25,4 +25,6 @@ pub use kernel::N as TILE_CELLS;
 pub use terrain::{CellRect, Columns, HeightField, Span, Terrain, for_each_centre};
 pub use tile::TileKey;
 pub use units::{Amount, CellSize, SOLID, depth, metres};
-pub use world::{ContainerId, End, Ledger, Place, PortId, Sample, Settings, Stats, TileView, WetColumn, World};
+pub use world::{
+    ContainerId, End, Ledger, Patch, Place, PortId, Sample, Settings, Stamp, Stats, TileView, WetColumn, World,
+};

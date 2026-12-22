@@ -42,6 +42,8 @@ pub(crate) struct Rest {
     step: i32,
     /// The lowest ground beside the wet columns: a level above it would spill.
     pub brim: i32,
+    /// Unlike that of any square before it.
+    pub made: u64,
 }
 
 impl Rest {
@@ -68,6 +70,7 @@ impl Rest {
             lowest,
             step,
             brim,
+            made: 0,
         }
     }
 

@@ -190,6 +190,7 @@ impl World {
         if amount <= Amount::ZERO {
             return Contents::default();
         }
+        self.touch();
         let mut moved = self.take(from, amount, terrain);
         let left = self.give(to, moved.clone(), terrain);
         for (fluid, amount) in left.parts() {

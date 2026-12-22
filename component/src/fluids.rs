@@ -3,6 +3,7 @@
 use std::sync::LazyLock;
 
 use fluids_sim::{Fluid, FluidId, Fluids};
+use helio_water_api::SurfaceLook;
 
 /// The fluid a component starts with.
 pub const DEFAULT: &str = "water";
@@ -36,4 +37,25 @@ pub fn named(name: &str) -> Result<FluidId, String> {
 /// A fluid's name.
 pub fn name(id: FluidId) -> String {
     ALL.get(id).map_or_else(String::new, |fluid| fluid.name.to_string())
+}
+
+/// What a fluid looks like.
+pub fn look(id: FluidId) -> SurfaceLook {
+    let look = |color, extinction| SurfaceLook {
+        color,
+        extinction,
+        foam: 0.0,
+        ripples: 0.0,
+    };
+    match name(id).as_str() {
+        "oil" => look([0.012, 0.009, 0.004], [3.0, 4.0, 6.0]),
+        "honey" => look([0.35, 0.14, 0.01], [0.6, 2.2, 9.0]),
+        // It does not glow yet: the water plugin's surfaces give no light.
+        "lava" => look([0.9, 0.16, 0.02], [40.0; 3]),
+        _ => SurfaceLook {
+            foam: 1.0,
+            ripples: 0.3,
+            ..look([0.0, 0.05, 0.08], [0.42, 0.075, 0.048])
+        },
+    }
 }

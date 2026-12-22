@@ -9,6 +9,7 @@
 //! - [`simulation`]: the fluid world with everything the level put in it, on
 //!   its own thread and clock.
 //! - [`ground`]: what is solid in the level, as that world asks for it.
+//! - [`picture`]: its surface as triangles, which the water plugin draws.
 //! - [`events`]: what a sensor tells scripts.
 //!
 //! The crate registers nothing: the plugin's root (`fluids_plugin`) does.
@@ -18,6 +19,7 @@ pub mod container;
 pub mod events;
 pub mod fluids;
 pub mod ground;
+pub mod picture;
 pub mod port;
 pub mod sensor;
 pub mod session;

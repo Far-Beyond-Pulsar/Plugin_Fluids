@@ -9,10 +9,12 @@
 mod moves;
 mod rest;
 mod step;
+mod surface;
 
 use std::collections::HashMap;
 
 pub use moves::{ContainerId, End, Place, PortId, Sample};
+pub use surface::{Patch, Stamp};
 
 use crate::body::{Body, BodyId, Rest};
 use crate::contents::Contents;
@@ -133,6 +135,8 @@ pub struct World {
     /// The one fluid of every tile and body while `mixing` is false.
     only: Option<FluidId>,
     taken: u64,
+    /// Grows with every change of what fluid is where.
+    changes: u64,
     /// Seconds not stepped yet.
     behind: f64,
     scratch: step::Scratch,
@@ -179,6 +183,7 @@ impl World {
             mixing: false,
             only: None,
             taken: 0,
+            changes: 0,
             behind: 0.0,
             scratch: step::Scratch::default(),
         }
@@ -199,6 +204,12 @@ impl World {
     /// Steps taken since the world was made.
     pub fn steps_taken(&self) -> u64 {
         self.taken
+    }
+
+    /// Grows whenever fluid may have moved, so that whoever draws the world
+    /// knows when to look.
+    pub fn revision(&self) -> u64 {
+        self.changes
     }
 
     /// Runs the steps that `seconds` more of the host's time are due, and
@@ -265,6 +276,11 @@ impl World {
             Some(only) if only != fluid => self.mixing = true,
             Some(_) => {}
         }
+    }
+
+    fn touch(&mut self) -> u64 {
+        self.changes += 1;
+        self.changes
     }
 
     fn tile(&self, slot: u32) -> &Tile {

@@ -9,8 +9,11 @@ use fluids_component::{
 use pulsar_world_registry::{ComponentEventRegistration, System, systems::COMPONENTS};
 
 /// Hands the frame's changes to the fluid world, and its events to the game:
-/// after physics and the scripts moved things.
-const STEP: System = System::new("pulsar.fluids.step", session::step).after(&[COMPONENTS]);
+/// after physics and the scripts moved things. The surface it leaves is drawn
+/// in the same frame.
+const STEP: System = System::new("pulsar.fluids.step", session::step)
+    .after(&[COMPONENTS])
+    .before(&[helio_water_api::LIVE_SURFACES_STEP]);
 
 // What a sensor tells scripts. Class-scoped, so they are link-time
 // registrations.

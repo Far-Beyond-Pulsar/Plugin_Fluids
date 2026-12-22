@@ -64,6 +64,7 @@ impl World {
         let Some(body) = self.bodies.get_mut(id.0 as usize).and_then(Option::take) else {
             return Contents::default();
         };
+        self.touch();
         for key in &body.squares {
             self.rests.remove(key);
             self.wake_around(*key);
@@ -211,7 +212,8 @@ impl World {
             .add(fluid, Amount(given * self.limits.amount_per_depth));
     }
 
-    fn rest_square(&mut self, key: TileKey, rest: Rest) {
+    fn rest_square(&mut self, key: TileKey, mut rest: Rest) {
+        rest.made = self.touch();
         if let Some(body) = self.body_mut(rest.body) {
             body.cover(key, &rest);
         }
@@ -261,6 +263,7 @@ impl World {
             .map_or(fluid, |body| body.contents.main().unwrap_or(body.spec.fluid));
         let mut tile = Tile::on(terrain, self.settings.cell, key, own)?;
         let rest = self.rests.remove(&key).expect("found above");
+        self.touch();
         self.meet(own);
         let per_depth = self.limits.amount_per_depth;
         let body = self.bodies[id.0 as usize].as_mut().expect("a square's body");
@@ -346,6 +349,8 @@ impl World {
     /// Puts a tile in a slot and joins it to what is around it.
     fn insert(&mut self, mut tile: Tile) -> u32 {
         let slot = self.free.pop().unwrap_or(self.tiles.len() as u32);
+        // No tile before it at this square had this revision.
+        tile.revision = self.touch() << 32;
         let key = tile.key;
         for edge in Edge::ALL {
             match self.by_key.get(&key.neighbour(edge)).copied() {
@@ -371,6 +376,7 @@ impl World {
     /// Takes a tile out, and leaves its neighbours at the ground's edge.
     fn remove(&mut self, slot: u32) -> Box<Tile> {
         let tile = self.tiles[slot as usize].take().expect("a slot in use");
+        self.touch();
         self.by_key.remove(&tile.key);
         self.awake.retain(|&awake| awake != slot);
         self.free.push(slot);
@@ -393,7 +399,9 @@ impl World {
                 self.forget(BodyId(index as u32));
                 continue;
             }
+            let level = body.level;
             body.settle(per_depth);
+            self.changes += u64::from(body.level != level);
             if body.level.abs_diff(body.checked) <= wake as u32 {
                 continue;
             }
@@ -499,7 +507,8 @@ impl World {
         let id = self.body_for(slot, level);
         let tile = self.remove(slot);
         let per_depth = self.limits.amount_per_depth;
-        let rest = Rest::new(id, &floor, brim);
+        let mut rest = Rest::new(id, &floor, brim);
+        rest.made = self.touch();
         let body = self.bodies[id.0 as usize].as_mut().expect("found by `body_for`");
         if body.squares.is_empty() || !body.suits(&rest, level) {
             let squares = body.squares.iter().filter_map(|key| self.rests.get(key));
@@ -696,7 +705,6 @@ impl World {
         }
         let old = self.remove(slot);
         new.home = old.home;
-        new.revision = old.revision + 1;
         for sheet in &mut new.sheets {
             sheet.flow = Some(crate::kernel::Flow::still());
         }

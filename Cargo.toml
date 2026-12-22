@@ -20,9 +20,12 @@ fluids_component = { workspace = true }
 # The engine seams the plugin registers into.
 engine_backend = { path = "../../../crates/core/engine_backend", default-features = false, features = ["render"] }
 pulsar_world_registry = { workspace = true }
+# Where the surface goes.
+helio-water-api = { workspace = true }
 inventory = { workspace = true }
 
 [dev-dependencies]
+pulsar_component_lifecycle = { workspace = true }
 fluids_sim = { workspace = true }
 glam = { workspace = true }
 pulsar_events = { workspace = true }

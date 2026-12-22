@@ -39,15 +39,28 @@ each frame and never waits for a step, except when a script moves fluid: that
 waits for the step under way, at most. The next level starts without this
 one's water; a container that outlives the level keeps what it holds.
 
+## Drawing it
+
+After its steps the fluid thread makes triangles of the surface, a few for
+water at rest and two a column where it moves, and only of the squares that
+changed. The session puts them in the scene as one `LiveSurface` a fluid
+(`helio_water_api::live`), and the water plugin draws those as it draws a
+river. The fluids know no renderer: without the water plugin they are there,
+unseen, and a headless session makes no triangles.
+
+It is drawn from above only, as the water plugin's rivers are, and moves at the
+30 steps a second of the fluid world. Lava does not glow. A body shows nothing
+in the editor until play begins.
+
 ## State
 
-Phase F1 (pond and bucket) is in progress. Still to come in it: drawing the
-fluid. Not saved with a game yet: what flowed, and what containers hold.
+Phase F1 (pond and bucket) is in progress. Still to come in it: a try in real
+levels on a real GPU. Not saved with a game yet: what flowed, and what containers hold.
 
 | Crate | Path | What |
 |---|---|---|
 | `fluids_plugin` | `.` | The root: the descriptor and everything the plugin registers |
-| `fluids_component` | `component/` | The components, the session and its thread, the ground, the events |
+| `fluids_component` | `component/` | The components, the session and its thread, the ground, the surface to draw, the events |
 | `fluids_sim` | `sim/` | The fluid world: ponds at rest, flow over any ground with caves, digging, soaking, buckets, pumps, springs, mixtures. No dependency, no GPU. `sim/KERNEL.md` |
 
 ## Build and test
@@ -57,12 +70,14 @@ fluid. Not saved with a game yet: what flowed, and what containers hold.
 ```
 cd sim
 cargo test --release
-cargo run --release --example throughput
+cargo run --release --example throughput     what a step costs
+cargo run --release --example surface        what the triangles cost
 ```
 
 The rest builds inside Pulsar-Native, from its root:
 
 ```
 just test-crate fluids_plugin
-cargo test -p installed_plugins --test fluids     with physics and a Blueprint
+cargo test -p installed_plugins --test fluids          with physics and a Blueprint
+cargo test -p installed_plugins --test fluids_render   the picture, on any GPU
 ```

@@ -11,13 +11,16 @@ use std::sync::Arc;
 use editor_task_queue::{ServiceDescription, ServiceHandle, ThreadRole};
 use fluids_sim::Place;
 use glam::DVec3;
-use pulsar_component_lifecycle::{ActorCx, SessionScope, WorldActor};
-use pulsar_scene_model::{Name, hierarchy_transform::world_matrix_of};
+use pulsar_component_lifecycle::{ActorCx, SessionKind, SessionScope, WorldActor};
+use pulsar_scene_model::hierarchy_transform::world_matrix_of;
+use pulsar_scene_model::world_ext::SceneWorldExt;
+use pulsar_scene_model::{Name, Transform, TransformValue, Transient, Visibility};
 use pulsar_scenedb::{Component, Entity, World};
 use pulsar_world_registry::SystemContext;
 
 use crate::events::Ids;
 use crate::ground::{self, Source, to_sim};
+use crate::picture::Picture;
 use crate::simulation::{Point, Shared, Thing};
 use crate::{FluidBodyComponent, FluidContainerComponent, FluidPortComponent, FluidSensorComponent};
 
@@ -127,16 +130,19 @@ pub struct FluidSession {
     names: Names,
     sources: Vec<Source>,
     events: Option<Ids>,
+    /// The objects that hold each fluid's surface, by the fluid.
+    drawn: BTreeMap<u16, Entity>,
+    drawn_at: Option<[f64; 3]>,
 }
 
 impl FluidSession {
-    fn start() -> Self {
+    fn start(kind: SessionKind) -> Self {
         let shared = Arc::new(Shared::default());
         let worker = shared.clone();
         let thread = editor_task_queue::spawn_service(
             ServiceDescription::new("Fluid simulation", "fluids", "Pulsar-Fluids", ThreadRole::Service)
                 .owner("fluids_plugin"),
-            move |ctx| crate::simulation::run(&worker, ctx),
+            move |ctx| crate::simulation::run(&worker, kind != SessionKind::Headless, ctx),
         )
         .inspect_err(|error| tracing::error!("could not start the fluid thread: {error}"))
         .ok();
@@ -147,11 +153,39 @@ impl FluidSession {
             names: Names::default(),
             sources: Vec::new(),
             events: None,
+            drawn: BTreeMap::new(),
+            drawn_at: None,
         }
     }
 
     pub fn shared(&self) -> &Arc<Shared> {
         &self.shared
+    }
+
+    /// Puts the surface in the scene, an object a fluid.
+    fn draw(&mut self, world: &mut World, picture: Picture) {
+        self.drawn.retain(|fluid, object| {
+            let stays = picture.surfaces.contains_key(fluid) && world.is_alive(*object);
+            if !stays && world.is_alive(*object) {
+                world.despawn_tree(*object);
+            }
+            stays
+        });
+        let transform = TransformValue {
+            position: picture.origin,
+            ..TransformValue::default()
+        };
+        for (fluid, surface) in picture.surfaces {
+            let object = *self.drawn.entry(fluid).or_insert_with(|| {
+                // No id or name, so nothing lists or saves it.
+                world.spawn_bundle((Transform::new(transform), Visibility::default(), Transient))
+            });
+            if self.drawn_at != Some(picture.origin) {
+                world.insert(object, Transform::new(transform));
+            }
+            world.insert(object, surface);
+        }
+        self.drawn_at = Some(picture.origin);
     }
 
     /// Waits until the fluid thread is done with every frame so far.
@@ -186,8 +220,8 @@ impl FluidLink {
 }
 
 fn begin<T: InFluid>(world: &mut World, cx: &mut ActorCx<'_>, instance: Entity) {
-    let owner = cx.entity;
-    let session = cx.session().get_or_insert_with(FluidSession::start);
+    let (owner, kind) = (cx.entity, cx.kind());
+    let session = cx.session().get_or_insert_with(|| FluidSession::start(kind));
     world.insert(instance, FluidLink(session.shared.clone()));
     let mut member = Member {
         instance,
@@ -212,6 +246,9 @@ fn end(world: &mut World, cx: &mut ActorCx<'_>) {
     session.members.remove(&instance.bits());
     session.shared.change(instance, None);
     if session.members.is_empty() {
+        for (_, object) in std::mem::take(&mut session.drawn) {
+            world.despawn_tree(object);
+        }
         scope.remove_resource::<FluidSession>();
     }
 }
@@ -258,6 +295,9 @@ pub fn step(ctx: &mut SystemContext<'_>) {
         member.tell(world, &mut session.names, &session.shared);
     }
     session.shared.frame(f64::from(ctx.delta_seconds));
+    if let Some(picture) = session.shared.picture() {
+        session.draw(ctx.world, picture);
+    }
 
     if !session.events.as_ref().is_some_and(|ids| ids.are_on(ctx.events)) {
         session.events = Some(Ids::on(ctx.events));

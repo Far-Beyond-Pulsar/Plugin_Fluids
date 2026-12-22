@@ -77,6 +77,9 @@ impl World {
             self.tile_mut(slot).sheets[usize::from(sheet)].carried_mut(fluid)[cell] += depth;
         }
 
+        if !awake.is_empty() {
+            self.touch();
+        }
         self.awake = awake;
         self.taken += 1;
         for (body, fluid, units) in scratch.crossed.drain(..) {
