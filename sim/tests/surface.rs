@@ -68,13 +68,18 @@ fn assert_covers(world: &World, min: [i32; 2], max: [i32; 2]) -> usize {
         };
         wet += 1;
         let near = near.get(&[i, j]).map_or(&[][..], Vec::as_slice);
+        // Lower water goes on into the ground under this column.
+        let shown = |mut heights: Vec<f64>| {
+            heights.retain(|height| *height > sample.floor - 0.1);
+            heights
+        };
         for (dx, dy) in [
             (0.2137, 0.1291),
             (-0.2137, 0.1291),
             (0.2137, -0.1291),
             (-0.2137, -0.1291),
         ] {
-            let found = over(near, middle[0] + dx * cell, middle[1] + dy * cell);
+            let found = shown(over(near, middle[0] + dx * cell, middle[1] + dy * cell));
             assert_eq!(
                 found.len(),
                 1,
@@ -169,6 +174,88 @@ fn a_river_under_a_bridge_is_drawn_under_it() {
             "at {x}: {found:?}"
         );
     }
+}
+
+/// Triangles steeper than any ground here, as `[lowest, highest]`, near a
+/// place.
+fn falling(triangles: &[Triangle], x: [f64; 2], y: [f64; 2]) -> Vec<[f64; 2]> {
+    let within = |[at_x, at_y, _]: &[f64; 3]| (x[0]..=x[1]).contains(at_x) && (y[0]..=y[1]).contains(at_y);
+    triangles
+        .iter()
+        .filter(|triangle| triangle.iter().all(within))
+        .map(|triangle| triangle.map(|corner| corner[2]))
+        .map(|[a, b, c]| [a.min(b).min(c), a.max(b).max(c)])
+        .filter(|[low, high]| high - low > 1.0)
+        .collect()
+}
+
+#[test]
+fn water_runs_to_the_lip_and_falls_as_a_sheet_from_there() {
+    // A shelf 5 m over the ground beyond x = 0.
+    let ground = HeightField(|x: f64, _: f64| if x < -20.0 { 9.0 } else if x < 0.0 { 5.0 } else { 0.0 });
+    let mut world = world(Settings::default());
+    world.add_body(pool(WATER, [-20.0, -10.0], [-1.0, 10.0], 6.0), &ground);
+    for _ in 0..45 {
+        world.step(&ground);
+    }
+    assert!(assert_covers(&world, [-40, -60], [60, 60]) > 1000);
+    let triangles = triangles(&world);
+    let lip = over(&triangles, -0.01, 0.1);
+    assert!(lip.iter().any(|&height| height > 5.0), "it ends before the lip: {lip:?}");
+    let sheets = falling(&triangles, [-0.001, 0.126], [-0.5, 0.5]);
+    assert!(!sheets.is_empty(), "nothing falls");
+    for [low, high] in sheets {
+        assert!(high > 5.0 && low < 1.0, "from {high} to {low}");
+    }
+    for corner in triangles.iter().flatten().filter(|corner| corner[2] > 1.0) {
+        assert!(corner[0] < 1.0e-6, "{corner:?} hangs in front of the shelf");
+    }
+}
+
+#[test]
+fn water_leaves_a_cave_by_its_mouth_and_nowhere_beside_it() {
+    // A pit, a hill with a tunnel 2 m wide through it, and a deeper valley.
+    let ground = Ground(|x: f64, y: f64| {
+        if x.abs() > 12.0 || y.abs() > 6.0 {
+            return open(8.0);
+        }
+        match x {
+            x if x < -4.0 => open(0.0),
+            x if x >= 4.0 => open(-5.0),
+            _ if y.abs() < 1.0 => vec![(1.0, 4.0), (6.0, f64::INFINITY)],
+            _ => open(6.0),
+        }
+    });
+    let mut world = world(Settings::default());
+    world.add_body(pool(WATER, [-12.0, -6.0], [-4.0, 6.0], 2.5), &ground);
+    world.transfer(End::Outside(WATER), place(-3.5, 0.0, 1.2, 0.4), Amount::from_m3(0.2), &ground);
+    let mut fell = 0;
+    for step in 0..240 {
+        world.step(&ground);
+        if step % 20 != 0 {
+            continue;
+        }
+        let triangles = triangles(&world);
+        // In front of the hill, beside the mouth, there is water only below.
+        for corner in triangles.iter().flatten().filter(|corner| corner[0] > 4.0 + 1.0e-6) {
+            assert!(corner[2] < 1.0, "{corner:?} sticks out of the hill");
+        }
+        // Where the tunnel begins the water in it goes on from the pit's.
+        if world.sample([-3.75, 0.25, 2.0]).is_some_and(|sample| sample.surface > 1.0) {
+            for x in [-4.4, -4.1, -3.9, -3.6] {
+                let found = over(&triangles, x, 0.1);
+                assert!(found.iter().any(|&height| height > 1.0 && height < 4.0), "at {x}: {found:?}");
+            }
+        }
+        if world.sample([3.75, 0.25, 2.0]).is_some_and(|sample| sample.surface > 1.02) {
+            let lip = over(&triangles, 3.99, 0.1);
+            assert!(lip.iter().any(|&height| height > 1.0 && height < 4.0), "at the lip: {lip:?}");
+            let sheets = falling(&triangles, [3.999, 4.126], [-1.001, 1.001]);
+            assert!(!sheets.is_empty(), "nothing falls from the mouth");
+            fell += 1;
+        }
+    }
+    assert!(fell > 2, "the tunnel ran {fell} times");
 }
 
 #[test]

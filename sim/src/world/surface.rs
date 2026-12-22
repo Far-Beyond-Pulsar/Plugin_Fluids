@@ -5,29 +5,44 @@
 //! level into higher ground, so that the shore is where the two meet, and
 //! down to lower ground, so that a front ends on it.
 //!
+//! Where the ground drops by more than [`STEP`] the surface ends at the lip,
+//! which is halfway between two columns, and a sheet falls from there. The
+//! water in a cave and in front of its mouth are in two layers that meet at
+//! the same halfway line.
+//!
 //! A square's triangles span from its columns to the next ones to the right
 //! and beyond. Those to the left and nearer are its own only where no square
 //! there draws them.
+
+use std::collections::BTreeMap;
 
 use super::World;
 use crate::body::Rest;
 use crate::fluid::FluidId;
 use crate::kernel::{CELLS, Ints, N, STRIDE, at};
-use crate::tile::{Around, Edge, NONE, Tile, TileKey};
-use crate::units::{SOLID, metres};
+use crate::tile::{Around, Edge, LinkEnd, NONE, Tile, TileKey};
+use crate::units::{SOLID, depth, metres};
 
 /// No fluid in a column.
 const DRY: i32 = i32::MIN;
 /// Metres that quads of level water overlap the ones beside them, whose
 /// corners do not meet theirs.
 const OVERLAP: f64 = 0.02;
+/// Columns' widths that the ground drops by from one to the next where water
+/// falls rather than runs: steeper than about 56 degrees.
+const STEP: f64 = 1.5;
+/// How far a falling sheet leaves the wall for each metre it falls, and at
+/// most, in columns.
+const LEAVE: f64 = 0.1;
+const LEAVE_MOST: f64 = 0.25;
 
 /// The surface of one layer of fluid over one square.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Patch {
     pub fluid: FluidId,
     /// Metres from the point the world was asked to draw around: along the
-    /// ground's axes, then height. Then the depth.
+    /// ground's axes, then height. Then the depth; of a falling sheet, that
+    /// of the water at its lip.
     pub vertices: Vec<[f32; 4]>,
     /// Three corners a triangle, counterclockwise from above.
     pub triangles: Vec<[u32; 3]>,
@@ -156,6 +171,7 @@ impl World {
             }
         };
         const END: usize = N + 1;
+        let mut dry = Vec::new();
         for row in 1..=N {
             for (edge, own, across) in [
                 (Edge::Left, [0, row], [N, row]),
@@ -177,8 +193,19 @@ impl World {
                 let (last_i, last_j) = (i.clamp(1, N), j.clamp(1, N));
                 if let Some(next) = around(x, last_j, y, across_i).or_else(|| around(y, last_i, x, across_j)) {
                     ring([i, j], next, [across_i, across_j]);
+                    continue;
+                }
+                // The squares beside it know the ground there.
+                for (first, row, cell) in [(x, last_j, at(across_i, j)), (y, last_i, at(i, across_j))] {
+                    if let Some(Layer::Sheet(tile, sheet)) = self.beyond(key, layer, first, row) {
+                        dry.push((at(i, j), tile.sheets[sheet].floor[cell]));
+                        break;
+                    }
                 }
             }
+        }
+        for (cell, floor) in dry {
+            view.set(cell, Column { floor, top: DRY });
         }
         for j in 0..N + 2 {
             let row = &view.top[at(0, j)..=at(END, j)];
@@ -198,6 +225,7 @@ impl World {
             // The middle of column (0, 0), outside the square.
             corner: [0, 1].map(|axis| (f64::from(first[axis]) - 0.5) * cell - origin[axis]),
             cell,
+            step: i64::from(depth(STEP * cell)),
             height: origin[2],
             shared: Box::new([u32::MAX; CELLS]),
             patch: Patch {
@@ -211,13 +239,22 @@ impl World {
                 triangles: Vec::new(),
             },
         };
+        let mouths = match layer {
+            Layer::Sheet(tile, sheet) => self.mouths(tile, sheet),
+            Layer::Rest(_) => BTreeMap::new(),
+        };
+        let mut apart = [0u64; N + 1];
+        for (&[j, i], across) in &mouths {
+            apart[j] |= 1 << i;
+            mesh.parts(&view, i, j, across);
+        }
         let level = quads_within(&view.level);
         let mut left = level;
         let wet = quads_within(&view.wet);
         for j in 0..=N {
             let either = view.wet[j] | view.wet[j + 1];
             let mut any = (either | either >> 1) & QUADS;
-            any &= !level[j];
+            any &= !(level[j] | apart[j]);
             while left[j] != 0 {
                 let i = left[j].trailing_zeros() as usize;
                 mesh.level(&view, [i, j], largest(&mut left, i, j));
@@ -225,14 +262,93 @@ impl World {
             while any != 0 {
                 let i = any.trailing_zeros() as usize;
                 any &= any - 1;
-                if i > 0 && j > 0 && wet[j] >> i & 1 == 1 {
+                let own = i > 0 && j > 0 && wet[j] >> i & 1 == 1;
+                if !own && view.is_drawn_elsewhere(i, j) {
+                    continue;
+                }
+                if mesh.may_fall(&view, i, j) {
+                    mesh.parts(&view, i, j, &[None; 4]);
+                } else if own {
                     mesh.water(&view, i, j);
-                } else if !view.is_drawn_elsewhere(i, j) {
+                } else {
                     mesh.shore(&view, i, j);
                 }
             }
         }
         mesh.patch
+    }
+
+    /// The quads of a sheet, by row, that a link to another sheet crosses,
+    /// with the columns it leads to at their corners.
+    fn mouths(&self, tile: &Tile, sheet: usize) -> BTreeMap<[usize; 2], [Option<Column>; 4]> {
+        let mut quads = BTreeMap::<[usize; 2], [Option<Column>; 4]>::new();
+        // Along a row or across them; the quads on both sides of the face.
+        let mut meet = |own: usize, other: usize, column: Column| {
+            let (first, beside) = (own.min(other), if own.abs_diff(other) == 1 { STRIDE } else { 1 });
+            for quad in [Some(first), first.checked_sub(beside)].into_iter().flatten() {
+                let (i, j) = (quad % STRIDE, quad / STRIDE);
+                if i > N || j > N {
+                    continue;
+                }
+                if let Some(corner) = corners(i, j).iter().position(|&cell| cell == other) {
+                    quads.entry([j, i]).or_default()[corner] = Some(column);
+                }
+            }
+        };
+        self.for_each_link(tile, |own, other, column| {
+            if usize::from(own.sheet) == sheet {
+                meet(own.cell.into(), other, column);
+            }
+        });
+        // In the ring, the links along this square's side.
+        for edge in Edge::ALL {
+            let Around::Tile(slot) = tile.around[edge as usize] else { continue };
+            let meets = &tile.sheets[sheet].meets[edge as usize];
+            if meets.iter().all(|&met| met == NONE) {
+                continue;
+            }
+            let (from, to) = (edge.opposite().inside(1), edge.beyond(1));
+            self.for_each_link(self.tile(slot), |own, other, column| {
+                let cell = usize::from(own.cell);
+                let row = if edge.is_x() { cell / STRIDE } else { cell % STRIDE };
+                let along = if edge.is_x() { 1 } else { STRIDE };
+                if edge.opposite().inside(row) == cell
+                    && cell.abs_diff(other) != along
+                    && meets[row - 1] == own.sheet
+                {
+                    meet(cell + to - from, other + to - from, column);
+                }
+            });
+        }
+        quads
+    }
+
+    /// Every link at a tile's columns: its end there, the cell beyond the
+    /// face, which may be in the ring, and the column that it leads to.
+    fn for_each_link(&self, tile: &Tile, mut visit: impl FnMut(LinkEnd, usize, Column)) {
+        let column = |tile: &Tile, end: LinkEnd| {
+            let cell = usize::from(end.cell);
+            self.column(Layer::Sheet(tile, end.sheet.into()), cell % STRIDE, cell / STRIDE)
+        };
+        for link in &tile.links {
+            visit(link.a, link.b.cell.into(), column(tile, link.b));
+            visit(link.b, link.a.cell.into(), column(tile, link.a));
+        }
+        // Links to the next tiles are in the one to the right or beyond.
+        for (edge, side, step) in [(Edge::Left, 0, 1), (Edge::Near, 1, STRIDE)] {
+            if let Around::Tile(slot) = tile.around[edge as usize] {
+                let behind = self.tile(slot);
+                for link in &tile.edge_links[side] {
+                    visit(link.b, usize::from(link.b.cell) - step, column(behind, link.a));
+                }
+            }
+            if let Around::Tile(slot) = tile.around[edge.opposite() as usize] {
+                let next = self.tile(slot);
+                for link in &next.edge_links[side] {
+                    visit(link.a, usize::from(link.a.cell) + step, column(next, link.b));
+                }
+            }
+        }
     }
 }
 
@@ -259,6 +375,21 @@ enum Layer<'a> {
 struct Column {
     floor: i32,
     top: i32,
+}
+
+impl Column {
+    fn is_wet(self) -> bool {
+        self.top != DRY
+    }
+
+    /// Where something falling on the column lands.
+    fn level(self) -> i32 {
+        if self.is_wet() { self.top } else { self.floor }
+    }
+
+    fn depth(self) -> i32 {
+        if self.is_wet() { self.top - self.floor } else { 0 }
+    }
 }
 
 /// A square's own columns and the ring around them.
@@ -314,6 +445,8 @@ fn largest(rows: &mut [u64; N + 1], i: usize, j: usize) -> [usize; 2] {
 struct Mesh {
     corner: [f64; 2],
     cell: f64,
+    /// [`STEP`] in depth units.
+    step: i64,
     height: f64,
     /// The vertex of each wet column that has one.
     shared: Box<[u32; CELLS]>,
@@ -379,6 +512,157 @@ impl Mesh {
             }
         });
         self.split(vertices, tops);
+    }
+
+    /// Whether water may fall somewhere in a quad. Looks at the quad as a
+    /// whole, so it can say yes where no two neighbours are that far apart.
+    fn may_fall(&self, view: &View, i: usize, j: usize) -> bool {
+        let (mut high, mut low) = (i32::MIN, i32::MAX);
+        for cell in corners(i, j) {
+            let (floor, top) = (view.floor[cell], view.top[cell]);
+            if top == DRY {
+                low = low.min(floor);
+            } else {
+                high = high.max(floor);
+                low = low.min(top);
+            }
+        }
+        i64::from(high) - i64::from(low) > self.step
+    }
+
+    fn falls(&self, from: Column, to: Column) -> bool {
+        from.is_wet() && i64::from(from.floor) - i64::from(to.level()) > self.step
+    }
+
+    /// A quad in which water falls, or that two layers share: every corner
+    /// has the quarter next to it. `across` are the corners in another layer,
+    /// which draws them.
+    fn parts(&mut self, view: &View, i: usize, j: usize, across: &[Option<Column>; 4]) {
+        // Counterclockwise, each corner next to the one before.
+        const PLACES: [[usize; 2]; 4] = [[0, 0], [1, 0], [1, 1], [0, 1]];
+        let cells = PLACES.map(|[x, y]| at(i + x, j + y));
+        let across = [across[0], across[1], across[3], across[2]];
+        let columns: [Column; 4] = std::array::from_fn(|k| {
+            across[k].unwrap_or(Column {
+                floor: view.floor[cells[k]],
+                top: view.top[cells[k]],
+            })
+        });
+        let own = |k: usize| across[k].is_none();
+        let place = |k: usize| PLACES[k].map(|side| side as f64);
+
+        // Water that is one surface has one number.
+        let mut surface_of = [0, 1, 2, 3];
+        for _ in 0..2 {
+            for k in 0..4 {
+                let next = (k + 1) % 4;
+                let (a, b) = (columns[k], columns[next]);
+                if a.is_wet() && b.is_wet() && !self.falls(a, b) && !self.falls(b, a) {
+                    let one = surface_of[k].min(surface_of[next]);
+                    (surface_of[k], surface_of[next]) = (one, one);
+                }
+            }
+        }
+        let mean = |heights: &[Option<i32>; 4]| {
+            let (sum, count) = heights
+                .iter()
+                .flatten()
+                .fold((0, 0), |(sum, count), &height| (sum + i64::from(height), count + 1));
+            (count > 0).then(|| (sum / count) as i32)
+        };
+        let mut middles = columns.map(Column::level);
+        for surface in 0..4 {
+            let within = |k: usize| columns[k].is_wet() && surface_of[k] == surface;
+            let wet: [Option<i32>; 4] = std::array::from_fn(|k| within(k).then(|| columns[k].top));
+            let Some(level) = mean(&wet) else { continue };
+            // It goes on into higher ground, and down to lower ground.
+            let heights: [Option<i32>; 4] = std::array::from_fn(|k| {
+                wet[k].or_else(|| {
+                    let reached = [(k + 1) % 4, (k + 3) % 4].into_iter().any(|beside| {
+                        within(beside) && own(beside) && !self.falls(columns[beside], columns[k])
+                    });
+                    reached.then(|| columns[k].floor.min(level))
+                })
+            });
+            let middle = mean(&heights).expect("a surface with a wet corner");
+            for k in (0..4).filter(|&k| within(k)) {
+                middles[k] = middle;
+            }
+            let depth = |k: usize| if within(k) { columns[k].depth() } else { 0 };
+            let halfway = |k: usize, other: usize| {
+                let (a, b) = (columns[k], columns[other]);
+                match heights[other] {
+                    Some(height) if !self.falls(a, b) && !self.falls(b, a) => {
+                        let height = (i64::from(heights[k].unwrap_or(height)) + i64::from(height)) / 2;
+                        (height as i32, depth(k).midpoint(depth(other)))
+                    }
+                    _ => (heights[k].unwrap_or(level), depth(k)),
+                }
+            };
+            let quarters: Vec<_> = (0..4)
+                .filter(|&k| heights[k].is_some() && (own(k) || !within(k)))
+                .map(|k| (k, halfway(k, (k + 1) % 4), halfway(k, (k + 3) % 4)))
+                .collect();
+            for (k, after, before) in quarters {
+                let height = heights[k].expect("it is drawn");
+                let [x, y] = place(k);
+                let side = |other: usize| {
+                    let [u, v] = place(other);
+                    [i as f64 + (x + u) / 2.0, j as f64 + (y + v) / 2.0]
+                };
+                let corner = if within(k) {
+                    self.wet(view, cells[k])
+                } else {
+                    self.vertex([i as f64 + x, j as f64 + y], height, 0)
+                };
+                let after = self.vertex(side((k + 1) % 4), after.0, after.1);
+                let centre = self.vertex([i as f64 + 0.5, j as f64 + 0.5], middle, columns[k].depth());
+                let before = self.vertex(side((k + 3) % 4), before.0, before.1);
+                self.patch.triangles.extend([[corner, after, centre], [corner, centre, before]]);
+            }
+        }
+
+        // What falls from each corner to those beside it.
+        let away = |from: usize, to: usize| {
+            let (a, b) = (place(from), place(to));
+            [b[0] - a[0], b[1] - a[1]]
+        };
+        let falling: Vec<(usize, usize)> = (0..4)
+            .flat_map(|k| [(k, (k + 1) % 4), (k, (k + 3) % 4)])
+            .filter(|&(from, to)| self.falls(columns[from], columns[to]))
+            .collect();
+        // Where two sheets meet they leave the wall together.
+        let both = falling.iter().fold([0.0f64; 2], |sum, &(from, to)| {
+            let way = away(from, to);
+            [0, 1].map(|axis| (sum[axis] + way[axis]).clamp(-1.0, 1.0))
+        });
+        for (from, to) in falling {
+            if !own(from) {
+                continue;
+            }
+            let (way, start) = (away(from, to), place(from));
+            let centre = [i as f64 + 0.5, j as f64 + 0.5];
+            let lip = [0, 1].map(|axis| [i, j][axis] as f64 + start[axis] + way[axis] / 2.0);
+            let depth = columns[from].depth();
+            let ends = [
+                (lip, way, columns[from].top, columns[to].level()),
+                (centre, both, middles[from], middles[to]),
+            ];
+            let [side, middle] = ends.map(|(place, way, top, bottom)| {
+                let bottom = bottom.min(top);
+                let out = (metres(top - bottom) * LEAVE / self.cell).min(LEAVE_MOST);
+                let foot = [0, 1].map(|axis| place[axis] + way[axis] * out);
+                [self.vertex(place, top, depth), self.vertex(foot, bottom, depth)]
+            });
+            // Counterclockwise from above, where the foot is in front.
+            let along = [centre[0] - lip[0], centre[1] - lip[1]];
+            let sheet = if way[0] * along[1] - way[1] * along[0] > 0.0 {
+                [[side[0], side[1], middle[1]], [side[0], middle[1], middle[0]]]
+            } else {
+                [[side[0], middle[1], side[1]], [side[0], middle[0], middle[1]]]
+            };
+            self.patch.triangles.extend(sheet);
+        }
     }
 
     /// Two triangles, along the diagonal that bends less.
