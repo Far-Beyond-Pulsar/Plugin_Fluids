@@ -1,0 +1,85 @@
+//! What the fluids plugin registers for a game and the editor.
+
+use engine_backend::scene::class_spec::ActorTable;
+use engine_backend::scene::game_hooks::LevelEndRegistration;
+use engine_backend::scene::{ClassSpec, ComponentsBuilder};
+use fluids_component::{
+    FluidBodyComponent, FluidContainerComponent, FluidPortComponent, FluidSensorComponent, events, session,
+};
+use pulsar_world_registry::{ComponentEventRegistration, System, systems::COMPONENTS};
+
+/// Hands the frame's changes to the fluid world, and its events to the game:
+/// after physics and the scripts moved things. The surface it leaves is drawn
+/// in the same frame.
+const STEP: System = System::new("pulsar.fluids.step", session::step)
+    .after(&[COMPONENTS])
+    .before(&[helio_water_api::LIVE_SURFACES_STEP]);
+
+// What a sensor tells scripts. Class-scoped, so they are link-time
+// registrations.
+inventory::submit! {
+    ComponentEventRegistration {
+        class_name: events::SENSOR,
+        descriptor: || events::descriptor(events::SUBMERGED),
+        declaration: || events::declaration(events::SUBMERGED),
+    }
+}
+inventory::submit! {
+    ComponentEventRegistration {
+        class_name: events::SENSOR,
+        descriptor: || events::descriptor(events::SURFACED),
+        declaration: || events::declaration(events::SURFACED),
+    }
+}
+
+pub(crate) fn build(p: &mut pulsar_plugins::PluginBuilder) {
+    // Each component joins the session's fluid world when it begins play and
+    // leaves it when it ends. The step comes with the body's class.
+    p.components()
+        .class::<FluidBodyComponent>(ClassSpec {
+            systems: &[STEP],
+            actor: Some(ActorTable::of_world::<FluidBodyComponent>()),
+            ..ClassSpec::default()
+        })
+        .class::<FluidPortComponent>(ClassSpec {
+            actor: Some(ActorTable::of_world::<FluidPortComponent>()),
+            ..ClassSpec::default()
+        })
+        .class::<FluidContainerComponent>(ClassSpec {
+            actor: Some(ActorTable::of_world::<FluidContainerComponent>()),
+            ..ClassSpec::default()
+        })
+        .class::<FluidSensorComponent>(ClassSpec {
+            actor: Some(ActorTable::of_world::<FluidSensorComponent>()),
+            ..ClassSpec::default()
+        });
+
+    // The next level starts without this one's water. What a player carries
+    // stays in the bucket.
+    p.add(LevelEndRegistration {
+        origin: p.origin(),
+        name: "fluids.level",
+        level_ended: session::level_ended,
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    /// Every registration of the plugin names this root, so it resolves to
+    /// the plugin's id.
+    #[test]
+    fn every_registration_resolves_to_the_plugin() {
+        let ours: Vec<_> = pulsar_plugins::contributions()
+            .into_iter()
+            .filter(|summary| summary.origin == pulsar_plugins::origin!())
+            .collect();
+        assert!(ours.iter().any(|summary| summary.category == "component.class"));
+        for summary in &ours {
+            assert_eq!(
+                pulsar_plugins::plugin_of(summary.origin).map(|plugin| plugin.id.as_str()),
+                Some("pulsar.fluids"),
+                "{summary:?}"
+            );
+        }
+    }
+}

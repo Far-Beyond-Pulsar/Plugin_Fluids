@@ -1,83 +1,104 @@
-//! Shared helpers for the gates. Floats appear only here, in tests, to
-//! compare the integer state with analytic solutions.
-#![allow(dead_code)]
+//! Grounds and checks the tests share.
+#![allow(dead_code, reason = "each test uses some of these")]
 
-use fluids_sim::units::HEIGHT_SHIFT;
-use fluids_sim::{Columns, GridSpec, LevelConsts, SegmentSpec};
+use fluids_sim::*;
 
-pub const G: f64 = 9.80665;
-pub const DELTA: f64 = 1.0 / (1u64 << HEIGHT_SHIFT) as f64;
+pub const WATER: FluidId = FluidId(0);
+pub const OIL: FluidId = FluidId(1);
 
-/// Metres to delta, nearest.
-pub fn delta(m: f64) -> i32 {
-    (m / DELTA).round() as i32
+pub fn fluids() -> Fluids {
+    let oil = Fluid {
+        name: "oil".into(),
+        density: 900.0,
+        viscosity: 1.0e-4,
+        chezy: 40.0,
+    };
+    Fluids::new(vec![Fluid::water(), oil])
 }
 
-/// Cell side of a level in metres.
-pub fn dx(level: u32) -> f64 {
-    0.25 * f64::from(1u32 << level)
+pub fn world(settings: Settings) -> World {
+    World::new(settings, fluids())
 }
 
-/// Seconds a step.
-pub fn dt(k: &LevelConsts) -> f64 {
-    1.0 / (60.0 * f64::from(k.substeps))
+/// A ground given as the spans of a column at a position in metres. It can be
+/// dug, and counts what is asked of it.
+pub struct Ground<F>(pub F);
+
+impl<F: Fn(f64, f64) -> Vec<(f64, f64)>> Terrain for Ground<F> {
+    fn columns(&self, area: CellRect, cell: CellSize, out: &mut Columns) -> bool {
+        for_each_centre(area, cell, |x, y| {
+            out.push((self.0)(x, y).into_iter().map(|(floor, ceiling)| Span {
+                floor: depth(floor),
+                ceiling: if ceiling.is_infinite() { SOLID } else { depth(ceiling) },
+            }));
+        });
+        true
+    }
 }
 
-/// Amount (units) of `depth_m` metres in one column of a level, nearest.
-pub fn amount_for_depth(depth_m: f64, k: &LevelConsts) -> i64 {
-    (depth_m / DELTA * k.units_per_delta() as f64).round() as i64
+/// Open ground at a height, or a solid column.
+pub fn open(height: f64) -> Vec<(f64, f64)> {
+    vec![(height, f64::INFINITY)]
 }
 
-/// Depth of a segment in metres (amount over its column area).
-pub fn depth_m(c: &Columns, s: usize) -> f64 {
-    c.amount[s] as f64 / c.consts.units_per_delta() as f64 * DELTA
+/// Repeatable noise from 0 to 1, the same over a quarter metre.
+pub fn noise(x: f64, y: f64) -> f64 {
+    let (i, j) = ((x * 4.0).floor() as i64, (y * 4.0).floor() as i64);
+    ((i * 7919 + j * 104_729).rem_euclid(1000)) as f64 / 1000.0
 }
 
-/// Head (free surface, or the slot head of a full segment) in metres.
-pub fn head_m(c: &Columns, s: usize) -> f64 {
-    c.head(s) as f64 / c.consts.units_per_delta() as f64 * DELTA
+pub fn pool(fluid: FluidId, min: [f64; 2], max: [f64; 2], level: f64) -> BodySpec {
+    BodySpec {
+        fluid,
+        min,
+        max,
+        bottom: -1000.0,
+        level,
+        endless: false,
+    }
 }
 
-/// One step, asserting the ledger identity (gate 2: the total is the same
-/// integer, up to what reservoirs booked, after every step).
-pub fn step(c: &mut Columns) {
-    c.step();
+pub fn place(x: f64, y: f64, z: f64, radius: f64) -> End {
+    End::Place(Place { at: [x, y, z], radius })
+}
+
+/// Every cell of a rectangle in metres.
+pub fn cells(min: [f64; 2], max: [f64; 2], cell: CellSize) -> CellRect {
+    let index = |metres: f64| (metres / cell.metres()).floor() as i32;
+    let (a, b) = (min.map(index), max.map(index));
+    CellRect {
+        min: a,
+        size: [(b[0] - a[0] + 1) as u32, (b[1] - a[1] + 1) as u32],
+    }
+}
+
+#[track_caller]
+pub fn assert_exact(world: &World) {
+    let balance = world.balance();
     assert!(
-        c.ledger_holds(),
-        "ledger broken at step {}: total {} vs initial {} + boundary {}",
-        c.steps,
-        c.total(),
-        c.ledger.initial,
-        c.ledger.boundary
+        balance.is_empty(),
+        "after {} steps the accounts are off by {balance:?}",
+        world.steps_taken()
     );
 }
 
-/// A 1D channel of `n` open columns (ny = 1), closed at both ends, with a
-/// bed `bed(x)` and initial depth `depth(x)` in metres at cell centres.
-pub fn channel(k: LevelConsts, n: usize, bed: impl Fn(f64) -> f64, depth: impl Fn(f64) -> f64) -> Columns {
-    let h = dx(k.level);
-    let columns = (0..n)
-        .map(|i| {
-            let x = (i as f64 + 0.5) * h;
-            vec![SegmentSpec::open(
-                delta(bed(x)),
-                amount_for_depth(depth(x).max(0.0), &k),
-            )]
-        })
-        .collect();
-    Columns::new(&GridSpec { nx: n, ny: 1, columns }, k)
+/// Steps until everything sleeps, and returns the steps it took.
+#[track_caller]
+pub fn settle(world: &mut World, terrain: &dyn Terrain, most: u32) -> u32 {
+    for step in 0..most {
+        if world.stats().awake == 0 {
+            return step;
+        }
+        world.step(terrain);
+        if step % 64 == 0 {
+            assert_exact(world);
+        }
+    }
+    panic!("still {:?} after {most} steps", world.stats());
 }
 
-/// Deterministic integer hash noise in [0, 1).
-pub fn hash01(i: u64, j: u64, seed: u64) -> f64 {
-    let mut v = i.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ j.wrapping_mul(0xC2B2_AE3D_27D4_EB4F) ^ seed;
-    v ^= v >> 31;
-    v = v.wrapping_mul(0xBF58_476D_1CE4_E5B9);
-    v ^= v >> 29;
-    (v >> 11) as f64 / (1u64 << 53) as f64
-}
-
-/// Snapshot of the whole state, for bit-identity checks.
-pub fn snapshot(c: &Columns) -> (Vec<i64>, Vec<i64>, Vec<i64>, Vec<i64>) {
-    (c.amount.clone(), c.c.clone(), c.r.clone(), c.flux.clone())
+pub fn surface(world: &World, x: f64, y: f64, z: f64) -> f64 {
+    world
+        .sample([x, y, z])
+        .map_or(f64::NEG_INFINITY, |sample| sample.surface)
 }

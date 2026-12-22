@@ -1,15 +1,8 @@
-[workspace]
-members = ["."]
-resolver = "3"
-
 [package]
 name = "fluids_sim"
 version = "0.1.0"
 edition = "2024"
-description = "Exact integer fluid state and kernels (columns for liquids)."
+description = "The fluid world: exact amounts, shallow flow over any ground, bodies at rest."
 publish = false
 
 [dependencies]
-
-[profile.release]
-debug = 1

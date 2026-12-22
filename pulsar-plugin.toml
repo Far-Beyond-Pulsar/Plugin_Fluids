@@ -1,0 +1,20 @@
+# The `pulsar.fluids` plugin's descriptor. A project enables or disables it in
+# its Pulsar.toml (`[plugins]`); disabled, its components are absent (see
+# crates/core/pulsar_plugins). Its root crate carries this file
+# (`pulsar_plugins::installed!`).
+id = "pulsar.fluids"
+name = "Fluids"
+description = "Ponds that flow when something disturbs them, buckets, pumps and springs: one world of exact amounts over whatever is solid in the level"
+enabled_by_default = true
+provides = [
+  { id = "pulsar.fluids.classes", kind = "class", members = ["FluidBodyComponent", "FluidPortComponent", "FluidContainerComponent", "FluidSensorComponent"], version = 1 },
+]
+requires = [
+  # Whoever draws the surface. Without it the fluids are there, unseen.
+  { id = "pulsar.water.api", optional = true },
+]
+
+# The plugin's root crate (the package in this directory): the one place it
+# registers everything it contributes. A game links it without its `editor`
+# feature; the editor links it with.
+root = "fluids_plugin"

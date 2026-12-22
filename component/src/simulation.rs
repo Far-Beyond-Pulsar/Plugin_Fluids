@@ -1,0 +1,472 @@
+//! The fluid world with everything the level put in it.
+//!
+//! [`Shared`] is what the game thread and the fluid thread both hold. The
+//! game thread leaves changes in the inbox, which costs it nothing; the fluid
+//! thread ([`run`]) takes them in, steps, and leaves readings and events. A
+//! script that moves fluid does it at once, under the same lock as a step, so
+//! what it is told moved has moved. The lock is let go between steps.
+
+use std::collections::{BTreeMap, HashMap};
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::time::Instant;
+
+use editor_task_queue::TaskContext;
+use fluids_sim::{
+    Amount, BodyId, BodySpec, ContainerId, Contents, End, FluidId, Place, PortId, Sample, Settings, World,
+};
+use parking_lot::{Condvar, Mutex, MutexGuard};
+use pulsar_scenedb::Entity;
+
+use crate::ground::{Ground, Source};
+use crate::picture::{Painter, Picture};
+
+/// Events kept for a game that does not collect them.
+const MOST_EVENTS: usize = 10_000;
+/// Metres above the surface a sensor surfaces at. It goes under at the
+/// surface itself: a ripple is not an event.
+const SURFACED: f64 = 0.02;
+/// Failures after which the fluid stays still.
+const MOST_FAILURES: u32 = 3;
+
+/// What a component puts in the fluid world. Points are in its axes
+/// ([`crate::ground::to_sim`]).
+#[derive(Clone, Debug, PartialEq)]
+pub enum Thing {
+    Body(BodySpec),
+    Port {
+        from: Point,
+        to: Point,
+        /// Cubic metres a second.
+        rate: f64,
+    },
+    Container {
+        /// The object it is on.
+        owner: Entity,
+        capacity: Amount,
+        /// What it holds when it is placed.
+        start: (FluidId, Amount),
+    },
+    Sensor {
+        owner: Entity,
+        at: [f64; 3],
+    },
+}
+
+/// An end of a port or a transfer.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Point {
+    /// Outside the world, where there is no end of this fluid.
+    Outside(FluidId),
+    Ground(Place),
+    /// The container on an object, or the ground there when it has none.
+    Object(Entity, Place),
+    /// A container component.
+    Container(Entity),
+    /// The container on an object.
+    ContainerOf(Entity),
+}
+
+enum Placed {
+    Body(BodyId),
+    Port(PortId),
+    Container(ContainerId),
+    Sensor { under: bool },
+}
+
+/// What a component can be asked without waiting for the fluid world.
+#[derive(Clone, Debug)]
+pub enum Reading {
+    Container {
+        capacity: Amount,
+        contents: Contents,
+    },
+    /// What is in the column at the sensor.
+    Sensor(Option<Sample>),
+}
+
+/// A sensor went under, or surfaced.
+#[derive(Clone, Copy, Debug)]
+pub struct Crossing {
+    pub owner: Entity,
+    pub sensor: Entity,
+    pub submerged: bool,
+}
+
+pub struct Simulation {
+    world: World,
+    ground: Ground,
+    /// By the component's bits, so that every run places them in one order.
+    things: BTreeMap<u64, (Entity, Thing, Placed)>,
+    /// The container on an object.
+    containers: HashMap<Entity, ContainerId>,
+    painter: Painter,
+    /// A step failed halfway: the world is made again before the next.
+    broken: bool,
+    failures: u32,
+}
+
+impl Default for Simulation {
+    fn default() -> Self {
+        Self {
+            world: new_world(),
+            ground: Ground::default(),
+            things: BTreeMap::new(),
+            containers: HashMap::new(),
+            painter: Painter::default(),
+            broken: false,
+            failures: 0,
+        }
+    }
+}
+
+fn new_world() -> World {
+    World::new(Settings::default(), crate::fluids::all())
+}
+
+impl Simulation {
+    pub fn world(&self) -> &World {
+        &self.world
+    }
+
+    fn take_in(&mut self, changes: Vec<(Entity, Option<Thing>)>, sources: Option<Vec<Source>>) {
+        if let Some(sources) = sources {
+            self.ground.set_sources(sources);
+        }
+        for area in self.ground.changes(self.world.settings().cell) {
+            self.world.terrain_changed(area, &self.ground);
+        }
+        if changes.is_empty() {
+            return;
+        }
+        for (id, thing) in changes {
+            self.change(id, thing);
+        }
+        self.connect();
+    }
+
+    fn change(&mut self, id: Entity, thing: Option<Thing>) {
+        // A container keeps what it holds, and a sensor what it told.
+        match (self.things.get_mut(&id.bits()), &thing) {
+            (Some((_, old, Placed::Container(container))), Some(Thing::Container { capacity, .. })) => {
+                self.world.set_capacity(*container, *capacity);
+                *old = thing.expect("matched above");
+                return;
+            }
+            (Some((_, old @ Thing::Sensor { .. }, _)), Some(Thing::Sensor { .. }))
+            | (Some((_, old @ Thing::Port { .. }, _)), Some(Thing::Port { .. })) => {
+                *old = thing.expect("matched above");
+                return;
+            }
+            _ => {}
+        }
+        match self.things.remove(&id.bits()) {
+            Some((_, _, Placed::Body(body))) => drop(self.world.remove_body(body)),
+            Some((_, _, Placed::Port(port))) => self.world.remove_port(port),
+            Some((_, _, Placed::Container(container))) => drop(self.world.remove_container(container)),
+            Some((_, _, Placed::Sensor { .. })) | None => {}
+        }
+        if let Some(thing) = thing {
+            self.place(id, thing, None);
+        }
+    }
+
+    /// Puts a thing in the world, a container with what it `holds` if that is
+    /// known.
+    fn place(&mut self, id: Entity, thing: Thing, holds: Option<Contents>) {
+        let placed = match &thing {
+            Thing::Body(spec) => Placed::Body(self.world.add_body(spec.clone(), &self.ground)),
+            // `connect` opens it.
+            Thing::Port { .. } => {
+                let nowhere = End::Outside(FluidId(0));
+                Placed::Port(self.world.add_port(nowhere, nowhere, 0.0))
+            }
+            Thing::Container { capacity, start, .. } => {
+                let container = self.world.add_container(*capacity);
+                for (fluid, amount) in holds.unwrap_or_else(|| Contents::of(start.0, start.1)).parts() {
+                    self.world
+                        .transfer(End::Outside(fluid), End::Container(container), amount, &self.ground);
+                }
+                Placed::Container(container)
+            }
+            Thing::Sensor { .. } => Placed::Sensor { under: false },
+        };
+        self.things.insert(id.bits(), (id, thing, placed));
+    }
+
+    /// Points every port at the containers there are now.
+    fn connect(&mut self) {
+        self.containers = self
+            .things
+            .values()
+            .filter_map(|(_, thing, placed)| match (thing, placed) {
+                (Thing::Container { owner, .. }, Placed::Container(container)) => Some((*owner, *container)),
+                _ => None,
+            })
+            .collect();
+        let ports: Vec<_> = self
+            .things
+            .values()
+            .filter_map(|(_, thing, placed)| match (thing, placed) {
+                (Thing::Port { from, to, rate }, Placed::Port(port)) => Some((*port, *from, *to, *rate)),
+                _ => None,
+            })
+            .collect();
+        for (port, from, to, rate) in ports {
+            match (self.end(from), self.end(to)) {
+                (Some(from), Some(to)) => self.world.set_port(port, from, to, rate),
+                _ => self
+                    .world
+                    .set_port(port, End::Outside(FluidId(0)), End::Outside(FluidId(0)), 0.0),
+            }
+        }
+    }
+
+    fn end(&self, point: Point) -> Option<End> {
+        Some(match point {
+            Point::Outside(fluid) => End::Outside(fluid),
+            Point::Ground(place) => End::Place(place),
+            Point::Object(owner, place) => match self.containers.get(&owner) {
+                Some(container) => End::Container(*container),
+                None => End::Place(place),
+            },
+            Point::ContainerOf(owner) => End::Container(*self.containers.get(&owner)?),
+            Point::Container(id) => match self.things.get(&id.bits())?.2 {
+                Placed::Container(container) => End::Container(container),
+                _ => return None,
+            },
+        })
+    }
+
+    /// Makes the fluid world again: bodies full and nothing flowing, and
+    /// containers with what they held.
+    fn rebuild(&mut self) {
+        let old = std::mem::replace(&mut self.world, new_world());
+        self.painter = Painter::default();
+        for (id, thing, placed) in std::mem::take(&mut self.things).into_values() {
+            let holds = match placed {
+                Placed::Container(container) => old.container(container).cloned(),
+                _ => None,
+            };
+            self.place(id, thing, holds);
+        }
+        self.connect();
+        self.broken = false;
+    }
+
+    /// Tells what containers hold and sensors see.
+    fn read(&mut self, readings: &mut HashMap<Entity, Reading>, mut crossed: impl FnMut(Crossing)) {
+        readings.clear();
+        for (id, thing, placed) in self.things.values_mut() {
+            let reading = match (thing, placed) {
+                (Thing::Container { capacity, .. }, Placed::Container(container)) => Reading::Container {
+                    capacity: *capacity,
+                    contents: self.world.container(*container).cloned().unwrap_or_default(),
+                },
+                (Thing::Sensor { owner, at }, Placed::Sensor { under }) => {
+                    let sample = self.world.sample(*at);
+                    let depth = sample.as_ref().map_or(f64::NEG_INFINITY, |sample| sample.under);
+                    let now = depth > if *under { -SURFACED } else { 0.0 };
+                    if now != *under {
+                        *under = now;
+                        crossed(Crossing {
+                            owner: *owner,
+                            sensor: *id,
+                            submerged: now,
+                        });
+                    }
+                    Reading::Sensor(sample)
+                }
+                _ => continue,
+            };
+            readings.insert(*id, reading);
+        }
+    }
+}
+
+#[derive(Default)]
+struct Inbox {
+    changes: Vec<(Entity, Option<Thing>)>,
+    sources: Option<Vec<Source>>,
+    /// Game time not simulated yet, in seconds.
+    seconds: f64,
+    /// Frames handed over.
+    frames: u64,
+    stop: bool,
+}
+
+#[derive(Default)]
+pub struct Shared {
+    /// Taken after `simulation` when both are.
+    inbox: Mutex<Inbox>,
+    wake: Condvar,
+    simulation: Mutex<Simulation>,
+    /// These three are taken last, and only for a moment.
+    readings: Mutex<HashMap<Entity, Reading>>,
+    crossings: Mutex<Vec<Crossing>>,
+    /// The surface to draw from now on, if it changed.
+    picture: Mutex<Option<Picture>>,
+    /// Frames the fluid thread is done with.
+    done: Mutex<u64>,
+    finished: Condvar,
+}
+
+impl Shared {
+    /// Places, changes or takes away what a component puts in the world.
+    pub fn change(&self, id: Entity, thing: Option<Thing>) {
+        self.inbox.lock().changes.push((id, thing));
+    }
+
+    pub fn set_sources(&self, sources: Vec<Source>) {
+        self.inbox.lock().sources = Some(sources);
+    }
+
+    /// `seconds` of game time went by.
+    pub fn frame(&self, seconds: f64) {
+        let mut inbox = self.inbox.lock();
+        inbox.seconds += seconds.max(0.0);
+        inbox.frames += 1;
+        drop(inbox);
+        self.wake.notify_one();
+    }
+
+    pub fn stop(&self) {
+        self.inbox.lock().stop = true;
+        self.wake.notify_one();
+    }
+
+    /// Waits until the fluid thread is done with every frame so far.
+    pub fn wait(&self) {
+        let frames = self.inbox.lock().frames;
+        let mut done = self.done.lock();
+        while *done < frames {
+            self.finished.wait(&mut done);
+        }
+    }
+
+    /// Runs `work` on the fluid world as it is after every change so far.
+    /// None when it failed.
+    pub fn with<R>(&self, work: impl FnOnce(&mut Simulation) -> R) -> Option<R> {
+        let mut simulation = self.simulation.lock();
+        if simulation.failures >= MOST_FAILURES {
+            return None;
+        }
+        let (changes, sources) = {
+            let mut inbox = self.inbox.lock();
+            (std::mem::take(&mut inbox.changes), inbox.sources.take())
+        };
+        let result = catch_unwind(AssertUnwindSafe(|| {
+            if simulation.broken {
+                simulation.rebuild();
+            }
+            simulation.take_in(changes, sources);
+            let result = work(&mut simulation);
+            let mut crossings = self.crossings.lock();
+            simulation.read(&mut self.readings.lock(), |crossing| crossings.push(crossing));
+            let extra = crossings.len().saturating_sub(MOST_EVENTS);
+            crossings.drain(..extra);
+            result
+        }));
+        if result.is_err() {
+            simulation.broken = true;
+            simulation.failures += 1;
+            if simulation.failures < MOST_FAILURES {
+                tracing::error!("the fluid simulation failed: it starts again with every body full");
+            } else {
+                tracing::error!("the fluid simulation failed {MOST_FAILURES} times: fluids stay still");
+            }
+        }
+        // Whoever waits goes next, so a script never waits for two steps.
+        MutexGuard::unlock_fair(simulation);
+        result.ok()
+    }
+
+    /// Moves up to `amount` and returns what moved. An error when an end is
+    /// not there.
+    pub fn transfer(&self, from: Point, to: Point, amount: Amount) -> Result<Contents, String> {
+        self.with(|simulation| {
+            let missing = || "there is no fluid container there".to_string();
+            let from = simulation.end(from).ok_or_else(missing)?;
+            let to = simulation.end(to).ok_or_else(missing)?;
+            Ok(simulation.world.transfer(from, to, amount, &simulation.ground))
+        })
+        .unwrap_or_else(|| Err("the fluid simulation is not running".into()))
+    }
+
+    /// What a container holds or a sensor sees.
+    pub fn reading(&self, id: Entity) -> Option<Reading> {
+        let reading = |id| self.readings.lock().get(&id).cloned();
+        // One that was only just placed is not read yet.
+        reading(id).or_else(|| {
+            self.with(|_| ())?;
+            reading(id)
+        })
+    }
+
+    pub fn crossings(&self) -> Vec<Crossing> {
+        std::mem::take(&mut self.crossings.lock())
+    }
+
+    /// Makes the surface as it is now.
+    fn paint(&self) {
+        if let Some(picture) = self
+            .with(|simulation| simulation.painter.paint(&simulation.world))
+            .flatten()
+        {
+            *self.picture.lock() = Some(picture);
+        }
+    }
+
+    /// The surface, if it is not what it was at the last call.
+    pub fn picture(&self) -> Option<Picture> {
+        self.picture.lock().take()
+    }
+
+    /// The level ended: its ground is gone, and with it what lay on it.
+    /// Containers still here keep what they hold.
+    pub fn level_ended(&self) {
+        self.with(|simulation| {
+            simulation.ground = Ground::default();
+            simulation.rebuild();
+        });
+    }
+}
+
+/// The fluid thread: a step at a time while there is game time to simulate,
+/// and the surface after them if anyone `draws` it.
+pub fn run(shared: &Shared, draws: bool, ctx: &TaskContext) {
+    profiling::set_thread_name("Pulsar-Fluids");
+    ctx.set_phase("Simulating");
+    let settings = Settings::default();
+    let step = 1.0 / f64::from(settings.steps_per_second);
+    loop {
+        ctx.set_idle(true);
+        let (mut seconds, frames) = {
+            let mut inbox = shared.inbox.lock();
+            while !inbox.stop && inbox.frames == *shared.done.lock() {
+                shared.wake.wait(&mut inbox);
+            }
+            if inbox.stop {
+                return;
+            }
+            (std::mem::take(&mut inbox.seconds), inbox.frames)
+        };
+        ctx.set_idle(false);
+        let started = Instant::now();
+        // The rest of a long hitch is dropped: catching up would make another.
+        seconds = seconds.min(step * f64::from(settings.most_steps));
+        loop {
+            profiling::profile_scope!("Fluids::Step");
+            shared.with(|simulation| simulation.world.advance(seconds.min(step), &simulation.ground));
+            seconds -= step;
+            if seconds <= 0.0 {
+                break;
+            }
+        }
+        if draws {
+            shared.paint();
+        }
+        *shared.done.lock() = frames;
+        shared.finished.notify_all();
+        ctx.tick(started.elapsed());
+    }
+}

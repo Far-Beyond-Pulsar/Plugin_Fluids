@@ -1,8 +1,8 @@
 # Plugin_Fluids
 
-`pulsar.fluids`: fluids (water, air, clouds, smoke) as one conserved state: substances, the integer solvers, the gameplay components and the renderer feature that shows them.
-Pulsar-Native will vendor this repository at `plugins/vendor/fluids`. Until the
-plugin's root crate lands, only `sim/` (`fluids_sim`) is here, and it builds alone.
+`pulsar.fluids`: fluids (water, air, clouds, smoke) as one conserved state: the fluid world, the gameplay components and the renderer feature that shows them.
+Pulsar-Native vendors this repository at `plugins/vendor/fluids`. `sim/` (`fluids_sim`) also builds alone;
+the rest builds only inside a Pulsar-Native checkout (see `README.md`).
 
 ## Required for every agent
 
@@ -22,19 +22,30 @@ rather than copying rules here.
 
 | File | What |
 |---|---|
-| [Helio `docs/architecture/fluids.md`](https://github.com/Far-Beyond-Pulsar/Helio/blob/main/docs/architecture/fluids.md) | The fluid system's design, its phases and "As built" notes |
-| `sim/KERNEL.md`, `sim/UNITS.md` | The column kernel's derivation and the integer units |
+| `README.md` | The design in short, and what is built |
+| `sim/KERNEL.md` | What a step computes, why amounts are exact, limits, measurements |
 | Pulsar-Native `AGENTS.md`, `.agents/PLUGIN_SYSTEM.md`, `.agents/CRATES.md` | Plugin descriptors, the installed set, submodule pins |
 
 ## Rules of `fluids_sim`
 
-- Integer only: no float token in the library (`sim/tests/no_floats.rs`).
-- No dependency, no engine type.
-- A step's result does not depend on visiting order or thread count.
-- Tests assert properties derived from the scheme, with the derivation in the test's header.
+- Amounts are integers that only move. Every new operation keeps `World::balance` at zero, and its test says so.
+- Motion is `f32`. Nothing may depend on two machines agreeing to the last bit.
+- No dependency, no engine type: the ground comes in through `Terrain`.
+- A step costs what moves, never what exists. Nothing walks every body or tile each step for work.
+- A phase of the step reads only what the phases before it wrote.
+- Tests assert behaviour or an exact solution, with bounds that say where they come from.
+
+## Rules of the plugin
+
+- Only `fluids_component::simulation` touches the `World`, under one lock that is let go between steps.
+- Every component is a `Thing` that says what it puts there. The game thread compares and sends differences; it keeps no other state.
+- What is solid comes from `pulsar_solids`. Name no kind of ground.
 
 ## Key commands
 
 ```
+just test-crate fluids_plugin                     from the Pulsar-Native root
+cargo test -p installed_plugins --test fluids     from the Pulsar-Native root
 cd sim && cargo test --release
+cd sim && cargo run --release --example throughput
 ```

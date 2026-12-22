@@ -1,24 +1,71 @@
 # Plugin_Fluids
 
-Fluids (water, air, clouds, smoke) as one conserved state: substances, the integer solvers, the gameplay components and the renderer feature that shows them.
+Fluids (water, fog, clouds, smoke) behind one interface: the fluid world, the gameplay components and what shows them.
 
 `pulsar.fluids` ("Fluids") is a plugin of
 [Pulsar-Native](https://github.com/Far-Beyond-Pulsar/Pulsar-Native), the engine and editor that renders with
-[Helio](https://github.com/Far-Beyond-Pulsar/Helio). Pulsar-Native will vendor this repository as a git submodule
+[Helio](https://github.com/Far-Beyond-Pulsar/Helio). Pulsar-Native vendors this repository as a git submodule
 at `plugins/vendor/fluids`.
 
-The design and its phases are in Helio's
-[`docs/architecture/fluids.md`](https://github.com/Far-Beyond-Pulsar/Helio/blob/main/docs/architecture/fluids.md).
+## Design
+
+Every fluid is a rest shape plus the difference from it. A pond nobody touched
+is a level and an amount, and costs nothing. Where a player digs, pours or
+pumps, the world makes tiles of columns that flow, and folds them back when
+they settle. Every interaction is one operation, `World::transfer`: move an
+exact amount between two ends and return what really moved.
+
+## Components
+
+| Component | What it does |
+|---|---|
+| Fluid Body | A pond, a lake, a sea: fluid standing at the object's height over whatever ground is in a box under it |
+| Fluid Port | A spring, a drain, or a pump to the object it names, at a steady rate |
+| Fluid Container | A bucket or a tank. Scripts call `fill_from`, `pour_at`, `pour_into`, `litres`, `room`, `contents` |
+| Fluid Sensor | Raises `submerged` and `surfaced` on its object. Scripts call `is_submerged`, `metres_under`, `fluid`, `flow` |
+
+A port on an object with a container, or aimed at one, uses the container and
+not the ground there. Every method that moves fluid returns the litres that
+really moved, at once.
+
+The ground is whatever `pulsar_solids` says is solid: voxel terrains and fixed
+physics colliders today. A pond over ground that is still loading waits for it.
+
+## Running beside the game
+
+A play session has one fluid world while any fluid component is in play, on a
+thread of its own at 30 steps a second. The game thread hands over what changed
+each frame and never waits for a step, except when a script moves fluid: that
+waits for the step under way, at most. The next level starts without this
+one's water; a container that outlives the level keeps what it holds.
+
+## Drawing it
+
+After its steps the fluid thread makes triangles of the surface, a few for
+water at rest and two a column where it moves, and only of the squares that
+changed. The session puts them in the scene as one `LiveSurface` a fluid
+(`helio_water_api::live`), and the water plugin draws those as it draws a
+river. The fluids know no renderer: without the water plugin they are there,
+unseen, and a headless session makes no triangles.
+
+Where the ground drops away the surface ends at the lip and falls as a white
+sheet, seen from any height; the rest is drawn from above only, as the water
+plugin's rivers are. A wall under water steeper than about 56 degrees counts
+as a drop. There is no spray or foam where a fall lands. The surface moves at the
+30 steps a second of the fluid world. Lava does not glow. A body shows nothing
+in the editor until play begins.
 
 ## State
 
-Phase f1 is in progress. What is here:
+Phase F1 (pond and bucket) is in progress. It was tried in the
+editor on an RTX 3060, in a mesh and in a voxel level; what falling water looks
+like there, and what it all costs a frame, are still to be checked. Not saved with a game yet: what flowed, and what containers hold.
 
 | Crate | Path | What |
 |---|---|---|
-| `fluids_sim` | `sim/` | The authoritative solvers: pure integer Rust with no dependency. Today the column kernel for liquids (`sim/KERNEL.md`, `sim/UNITS.md`) and its gates |
-
-The plugin's descriptor, root crate, components and feature are not here yet.
+| `fluids_plugin` | `.` | The root: the descriptor and everything the plugin registers |
+| `fluids_component` | `component/` | The components, the session and its thread, the ground, the surface to draw, the events |
+| `fluids_sim` | `sim/` | The fluid world: ponds at rest, flow over any ground with caves, digging, soaking, buckets, pumps, springs, mixtures. No dependency, no GPU. `sim/KERNEL.md` |
 
 ## Build and test
 
@@ -27,5 +74,14 @@ The plugin's descriptor, root crate, components and feature are not here yet.
 ```
 cd sim
 cargo test --release
-cargo run --release --example throughput
+cargo run --release --example throughput     what a step costs
+cargo run --release --example surface        what the triangles cost
+```
+
+The rest builds inside Pulsar-Native, from its root:
+
+```
+just test-crate fluids_plugin
+cargo test -p installed_plugins --test fluids          with physics and a Blueprint
+cargo test -p installed_plugins --test fluids_render   the picture, on any GPU
 ```

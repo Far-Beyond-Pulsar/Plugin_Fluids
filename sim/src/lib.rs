@@ -1,21 +1,30 @@
-//! Exact integer fluid state and its kernels (`fluids.md`, section 3).
+//! The fluid world of `pulsar.fluids`: how much fluid is where, how it flows,
+//! and how gameplay moves it.
 //!
-//! This crate holds the liquid column kernel (phase f1 step 2): integer
-//! amounts moved as integer fluxes, so a domain's total never drifts and
-//! the state is the same bits on every machine and for any thread count.
-//! `UNITS.md` derives the units; `KERNEL.md` derives the scheme.
+//! Amounts are exact integers that only ever move. Motion is `f32`. Fluid at
+//! rest is a [`World::add_body`] shape and one amount; tiles of columns exist
+//! only where something disturbed it. The crate has no dependency and no
+//! engine type: it runs the same on a server without a GPU.
 //!
-//! No float type or float arithmetic appears in this library: the crate
-//! denies `clippy::float_arithmetic`, and `tests/no_floats.rs` rejects any
-//! `f32`/`f64` token in `src/`.
+//! Start at [`World`]. `KERNEL.md` derives the step and its limits.
 
-#![deny(clippy::float_arithmetic, clippy::float_cmp, clippy::cast_precision_loss)]
+mod body;
+mod contents;
+mod fluid;
+mod kernel;
+mod mix;
+mod terrain;
+mod tile;
+mod units;
+mod world;
 
-pub mod columns;
-pub mod fixed;
-pub mod kernel;
-pub mod units;
-
-pub use columns::{Columns, GridSpec, Ledger, SegmentSpec};
-pub use kernel::Schedule;
-pub use units::LevelConsts;
+pub use body::{BodyId, BodySpec};
+pub use contents::Contents;
+pub use fluid::{Fluid, FluidId, Fluids};
+pub use kernel::N as TILE_CELLS;
+pub use terrain::{CellRect, Columns, HeightField, Span, Terrain, for_each_centre};
+pub use tile::TileKey;
+pub use units::{Amount, CellSize, SOLID, depth, metres};
+pub use world::{
+    ContainerId, End, Ledger, Patch, Place, PortId, Sample, Settings, Stamp, Stats, TileView, WetColumn, World,
+};

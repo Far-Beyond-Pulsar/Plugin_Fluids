@@ -1,0 +1,143 @@
+//! Buckets, tanks and bottles: fluid carried outside the ground.
+
+use engine_class_derive::{engine_class, world_component};
+use fluids_sim::{Amount, Contents, Place};
+use glam::Vec3;
+use pulsar_scenedb::{Entity, World, component_methods};
+
+use crate::fluids;
+use crate::ground::to_sim;
+use crate::session::{FluidLink, InFluid, Scene};
+use crate::simulation::{Point, Reading, Thing};
+
+/// Holds fluid. Scripts fill it and pour it out, and ports on its object, or
+/// aimed at it, use it instead of the ground. It keeps what it holds while it
+/// is in play, wherever it goes.
+#[engine_class(category = "Fluids", clone, debug, serialize, deserialize)]
+#[category("Container", category_color = "#3BA7D9")]
+#[serde(default)]
+pub struct FluidContainerComponent {
+    #[property(category = "Container")]
+    pub enabled: bool,
+    #[property(min = 0.0, max = 1000000.0, step = 1.0, category = "Container")]
+    pub capacity_litres: f32,
+    /// What it holds when play begins.
+    #[property(min = 0.0, max = 1000000.0, step = 1.0, category = "Container")]
+    pub start_litres: f32,
+    /// The fluid it starts with: water, oil, honey or lava.
+    #[property(category = "Container")]
+    pub fluid: String,
+    /// Metres around a point it scoops from and pours over.
+    #[property(min = 0.0, max = 50.0, step = 0.1, category = "Container")]
+    pub mouth_radius: f32,
+}
+
+impl Default for FluidContainerComponent {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            capacity_litres: 10.0,
+            start_litres: 0.0,
+            fluid: fluids::DEFAULT.into(),
+            mouth_radius: 0.5,
+        }
+    }
+}
+
+fn litres(litres: f32) -> Amount {
+    Amount::from_litres(f64::from(litres.max(0.0)))
+}
+
+#[world_component]
+impl FluidContainerComponent {}
+
+impl InFluid for FluidContainerComponent {
+    fn thing(&self, scene: &mut Scene<'_>) -> Result<Thing, String> {
+        Ok(Thing::Container {
+            owner: scene.owner,
+            capacity: litres(self.capacity_litres),
+            start: (fluids::named(&self.fluid)?, litres(self.start_litres)),
+        })
+    }
+}
+
+/// The ground at a point of the scene, as wide as the container's mouth.
+fn at(world: &World, container: Entity, point: Vec3) -> Result<Point, String> {
+    let component = world
+        .get::<FluidContainerComponent>(container)
+        .ok_or("the object has no fluid container")?;
+    if !point.is_finite() {
+        return Err("the point is not a place".into());
+    }
+    Ok(Point::Ground(Place {
+        at: to_sim(point.as_dvec3().to_array()),
+        radius: f64::from(component.mouth_radius),
+    }))
+}
+
+fn moved(contents: Contents) -> f64 {
+    contents.total().litres()
+}
+
+fn held(world: &World, container: Entity) -> Result<(Amount, Contents), String> {
+    match FluidLink::of(world, container)?.reading(container) {
+        Some(Reading::Container { capacity, contents }) => Ok((capacity, contents)),
+        _ => Err("the fluid container is not in play".into()),
+    }
+}
+
+#[component_methods]
+impl FluidContainerComponent {
+    /// Fills from the fluid at `point`, up to `litres`. Returns the litres
+    /// that moved: fewer when there is less there, or less room.
+    #[world_method(category = "Fluids")]
+    fn fill_from(world: &mut World, entity: Entity, point: Vec3, litres: f64) -> Result<f64, String> {
+        let from = at(world, entity, point)?;
+        FluidLink::of(world, entity)?
+            .transfer(from, Point::Container(entity), Amount::from_litres(litres))
+            .map(moved)
+    }
+
+    /// Pours up to `litres` out over the ground at `point`. Returns the
+    /// litres that moved.
+    #[world_method(category = "Fluids")]
+    fn pour_at(world: &mut World, entity: Entity, point: Vec3, litres: f64) -> Result<f64, String> {
+        let to = at(world, entity, point)?;
+        FluidLink::of(world, entity)?
+            .transfer(Point::Container(entity), to, Amount::from_litres(litres))
+            .map(moved)
+    }
+
+    /// Pours up to `litres` into the container on another object. Returns the
+    /// litres that moved.
+    #[world_method(category = "Fluids")]
+    fn pour_into(world: &mut World, entity: Entity, object: Entity, litres: f64) -> Result<f64, String> {
+        FluidLink::of(world, entity)?
+            .transfer(
+                Point::Container(entity),
+                Point::ContainerOf(object),
+                Amount::from_litres(litres),
+            )
+            .map(moved)
+    }
+
+    /// The litres it holds.
+    #[world_method(pure, category = "Fluids")]
+    fn litres(world: &World, entity: Entity) -> Result<f64, String> {
+        Ok(moved(held(world, entity)?.1))
+    }
+
+    /// The litres it has room for.
+    #[world_method(pure, category = "Fluids")]
+    fn room(world: &World, entity: Entity) -> Result<f64, String> {
+        let (capacity, contents) = held(world, entity)?;
+        Ok((capacity - contents.total()).litres().max(0.0))
+    }
+
+    /// The name of the fluid it holds most of, or nothing when it is empty.
+    #[world_method(pure, category = "Fluids")]
+    fn contents(world: &World, entity: Entity) -> Result<String, String> {
+        let (_, contents) = held(world, entity)?;
+        Ok(contents.main().map_or_else(String::new, fluids::name))
+    }
+}
