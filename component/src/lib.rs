@@ -10,10 +10,12 @@
 //!   its own thread and clock.
 //! - [`ground`]: what is solid in the level, as that world asks for it.
 //! - [`picture`]: its surface as triangles, which the water plugin draws.
+//! - [`at_rest`]: what a body looks like while its level is edited.
 //! - [`events`]: what a sensor tells scripts.
 //!
 //! The crate registers nothing: the plugin's root (`fluids_plugin`) does.
 
+pub mod at_rest;
 pub mod body;
 pub mod container;
 pub mod events;

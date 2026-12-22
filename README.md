@@ -52,14 +52,16 @@ Where the ground drops away the surface ends at the lip and falls as a white
 sheet, seen from any height; the rest is drawn from above only, as the water
 plugin's rivers are. A wall under water steeper than about 56 degrees counts
 as a drop. There is no spray or foam where a fall lands. The surface moves at the
-30 steps a second of the fluid world. Lava does not glow. A body shows nothing
-in the editor until play begins.
+30 steps a second of the fluid world. Lava does not glow.
+
+While a level is edited nothing is simulated: every body is shown at rest, flat over
+its whole box, and the ground hides what lies under it (`fluids_component::at_rest`).
 
 ## State
 
-Phase F1 (pond and bucket) is in progress. It was tried in the
-editor on an RTX 3060, in a mesh and in a voxel level; what falling water looks
-like there, and what it all costs a frame, are still to be checked. Not saved with a game yet: what flowed, and what containers hold.
+Phase F1 (pond and bucket) is built and was tried in the editor on an RTX 3060, in a
+mesh and in a voxel level. Phase F2 (looks right) is in progress. Not saved with a game
+yet: what flowed, and what containers hold.
 
 | Crate | Path | What |
 |---|---|---|
