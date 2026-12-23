@@ -485,8 +485,38 @@ fn blocks_stand_at_whole_steps_with_sides_down_to_what_is_lower() {
         world.step(&ground);
     }
     let mut blocks: Vec<Triangle> = Vec::new();
+    let mut steps = 0;
     for key in world.squares_in_use() {
         for patch in world.patches(key, ORIGIN, Style::Blocks) {
+            // Behind a mere step is all the water below it, and a fall is a
+            // white curtain.
+            for corners in &patch.triangles {
+                let corners = corners.map(|corner| patch.vertices[corner as usize]);
+                let heights = corners.map(|corner| f64::from(corner.at[2]) + ORIGIN[2]);
+                let [low, high] = [
+                    heights.iter().copied().fold(f64::MAX, f64::min),
+                    heights.iter().copied().fold(f64::MIN, f64::max),
+                ];
+                if high - low < 1.0e-3 {
+                    continue;
+                }
+                if high - low > step + 1.0e-3 {
+                    assert!(corners.iter().all(|corner| corner.foam >= 0.55), "{corners:?}");
+                    continue;
+                }
+                steps += 1;
+                let bed = if f64::from(corners[0].at[0]) + ORIGIN[0] <= 0.0 {
+                    5.0
+                } else {
+                    0.0
+                };
+                assert!(
+                    corners
+                        .iter()
+                        .all(|corner| (f64::from(corner.depth) - (high - bed)).abs() < 2.0e-3),
+                    "{corners:?} up to {high}"
+                );
+            }
             let place = |corner: u32| patch.vertices[corner as usize].at.map(f64::from);
             blocks.extend(patch.triangles.iter().map(|corners| {
                 corners.map(|corner| {
@@ -527,5 +557,8 @@ fn blocks_stand_at_whole_steps_with_sides_down_to_what_is_lower() {
             falls += usize::from(high - low > 2.0);
         }
     }
-    assert!(wet > 60 && falls > 0, "{wet} columns, {falls} falls");
+    assert!(
+        wet > 60 && falls > 0 && steps > 0,
+        "{wet} columns, {falls} falls, {steps} steps"
+    );
 }

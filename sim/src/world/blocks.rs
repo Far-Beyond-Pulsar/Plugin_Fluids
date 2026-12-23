@@ -110,7 +110,8 @@ impl World {
 
 impl Mesh {
     /// The side of a column of water that stands higher than what is beyond
-    /// its `edge`. One that falls far is white.
+    /// its `edge`. One that falls far is white and as thick as the column;
+    /// behind a mere step is all the water that is under the top beside it.
     fn side(&mut self, view: &View, cell: usize, edge: Edge, top: i32, level: i32) {
         if level >= top {
             return;
@@ -124,7 +125,7 @@ impl Mesh {
             let point = Point {
                 height,
                 foam: if falls { column.foam.max(STREAKED) } else { column.foam },
-                depth: depth(self.cell),
+                depth: if falls { depth(self.cell) } else { top - view.floor[cell] },
                 ..column
             };
             self.vertex([0, 1].map(|axis| place[axis] + out[axis] + side * along[axis]), point)
