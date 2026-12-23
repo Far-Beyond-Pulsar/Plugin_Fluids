@@ -79,6 +79,11 @@ impl Edge {
         }
     }
 
+    /// The cell beyond this side of a cell.
+    pub(crate) fn beyond_from(self, cell: usize) -> usize {
+        cell + self.beyond(1) - self.inside(1)
+    }
+
     /// The own column at `row` (1 to `N`) along this side.
     pub(crate) fn inside(self, row: usize) -> usize {
         match self {
@@ -175,6 +180,16 @@ impl Sheet {
 
     pub(crate) fn flow_mut(&mut self) -> &mut Flow {
         self.flow.as_mut().expect("an awake sheet has a flow")
+    }
+
+    /// Gives it a flow, at rest if it has none, that knows the surface as it
+    /// is now.
+    pub(crate) fn start(&mut self) {
+        let mut flow = self.flow.take().unwrap_or_else(Flow::still);
+        for (cell, surface) in flow.surface.iter_mut().enumerate() {
+            *surface = self.top(cell);
+        }
+        self.flow = Some(flow);
     }
 
     /// The opening between two columns of the sheet's arrays.

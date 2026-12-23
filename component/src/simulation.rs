@@ -12,7 +12,7 @@ use std::time::Instant;
 
 use editor_task_queue::TaskContext;
 use fluids_sim::{
-    Amount, BodyId, BodySpec, ContainerId, Contents, End, FluidId, Place, PortId, Sample, Settings, World,
+    Amount, BodyId, BodySpec, ContainerId, Contents, End, FluidId, Place, PortId, Sample, Settings, Style, World,
 };
 use parking_lot::{Condvar, Mutex, MutexGuard};
 use pulsar_scenedb::Entity;
@@ -241,7 +241,7 @@ impl Simulation {
     /// containers with what they held.
     fn rebuild(&mut self) {
         let old = std::mem::replace(&mut self.world, new_world());
-        self.painter = Painter::default();
+        self.painter = Painter::new(self.painter.style);
         for (id, thing, placed) in std::mem::take(&mut self.things).into_values() {
             let holds = match placed {
                 Placed::Container(container) => old.container(container).cloned(),
@@ -289,6 +289,8 @@ struct Inbox {
     sources: Option<Vec<Source>>,
     /// Game time not simulated yet, in seconds.
     seconds: f64,
+    /// All the game time there was.
+    now: f64,
     /// Frames handed over.
     frames: u64,
     stop: bool,
@@ -311,6 +313,13 @@ pub struct Shared {
 }
 
 impl Shared {
+    /// The fluid world of a session that draws it in this style.
+    pub fn drawn(style: Style) -> Self {
+        let shared = Self::default();
+        shared.simulation.lock().painter = Painter::new(style);
+        shared
+    }
+
     /// Places, changes or takes away what a component puts in the world.
     pub fn change(&self, id: Entity, thing: Option<Thing>) {
         self.inbox.lock().changes.push((id, thing));
@@ -320,13 +329,16 @@ impl Shared {
         self.inbox.lock().sources = Some(sources);
     }
 
-    /// `seconds` of game time went by.
-    pub fn frame(&self, seconds: f64) {
+    /// `seconds` of game time went by. Returns what it is now.
+    pub fn frame(&self, seconds: f64) -> f64 {
         let mut inbox = self.inbox.lock();
         inbox.seconds += seconds.max(0.0);
+        inbox.now += seconds.max(0.0);
         inbox.frames += 1;
+        let now = inbox.now;
         drop(inbox);
         self.wake.notify_one();
+        now
     }
 
     pub fn stop(&self) {
@@ -406,10 +418,10 @@ impl Shared {
         std::mem::take(&mut self.crossings.lock())
     }
 
-    /// Makes the surface as it is now.
-    fn paint(&self) {
+    /// Makes the surface as it is `now`, in game time.
+    fn paint(&self, now: f64) {
         if let Some(picture) = self
-            .with(|simulation| simulation.painter.paint(&simulation.world))
+            .with(|simulation| simulation.painter.paint(&simulation.world, now))
             .flatten()
         {
             *self.picture.lock() = Some(picture);
@@ -440,7 +452,7 @@ pub fn run(shared: &Shared, draws: bool, ctx: &TaskContext) {
     let step = 1.0 / f64::from(settings.steps_per_second);
     loop {
         ctx.set_idle(true);
-        let (mut seconds, frames) = {
+        let (mut seconds, now, frames) = {
             let mut inbox = shared.inbox.lock();
             while !inbox.stop && inbox.frames == *shared.done.lock() {
                 shared.wake.wait(&mut inbox);
@@ -448,7 +460,7 @@ pub fn run(shared: &Shared, draws: bool, ctx: &TaskContext) {
             if inbox.stop {
                 return;
             }
-            (std::mem::take(&mut inbox.seconds), inbox.frames)
+            (std::mem::take(&mut inbox.seconds), inbox.now, inbox.frames)
         };
         ctx.set_idle(false);
         let started = Instant::now();
@@ -463,7 +475,7 @@ pub fn run(shared: &Shared, draws: bool, ctx: &TaskContext) {
             }
         }
         if draws {
-            shared.paint();
+            shared.paint(now);
         }
         *shared.done.lock() = frames;
         shared.finished.notify_all();

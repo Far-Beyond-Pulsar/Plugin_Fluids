@@ -27,7 +27,7 @@ fn main() {
         columns += world.tiles().map(|tile| tile.wet_columns().count()).sum::<usize>();
         let start = Instant::now();
         for key in world.squares_in_use() {
-            for patch in world.patches(key, [0.0; 3]) {
+            for patch in world.patches(key, [0.0; 3], Style::Smooth) {
                 triangles += patch.triangles.len();
             }
         }

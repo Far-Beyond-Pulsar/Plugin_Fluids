@@ -6,6 +6,7 @@
 //! is buried by an edit. [`World::balance`] adds all of it up, per fluid, and
 //! is zero at all times.
 
+mod blocks;
 mod moves;
 mod rest;
 mod step;
@@ -14,7 +15,7 @@ mod surface;
 use std::collections::HashMap;
 
 pub use moves::{ContainerId, End, Place, PortId, Sample};
-pub use surface::{Patch, Stamp};
+pub use surface::{Patch, Stamp, Style, Vertex};
 
 use crate::body::{Body, BodyId, Rest};
 use crate::contents::Contents;
@@ -228,6 +229,12 @@ impl World {
             self.step(terrain);
         }
         steps
+    }
+
+    /// Seconds until enough time went by for the next step: how far behind
+    /// now a picture is that glides from one step to the next.
+    pub fn until_next_step(&self) -> f64 {
+        (1.0 / f64::from(self.settings.steps_per_second.max(1)) - self.behind).max(0.0)
     }
 
     pub fn stats(&self) -> Stats {

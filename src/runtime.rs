@@ -3,17 +3,16 @@
 use engine_backend::scene::class_spec::ActorTable;
 use engine_backend::scene::game_hooks::LevelEndRegistration;
 use engine_backend::scene::{ClassSpec, ComponentsBuilder};
+use fluids_component::at_rest::BodiesAtRest;
 use fluids_component::{
     FluidBodyComponent, FluidContainerComponent, FluidPortComponent, FluidSensorComponent, events, session,
 };
-use pulsar_world_registry::{ComponentEventRegistration, System, systems::COMPONENTS};
+use pulsar_world_registry::{ComponentEventRegistration, SceneSubsystemRegistration, System, systems::COMPONENTS};
 
 /// Hands the frame's changes to the fluid world, and its events to the game:
 /// after physics and the scripts moved things. The surface it leaves is drawn
 /// in the same frame.
-const STEP: System = System::new("pulsar.fluids.step", session::step)
-    .after(&[COMPONENTS])
-    .before(&[helio_water_api::LIVE_SURFACES_STEP]);
+const STEP: System = System::new("pulsar.fluids.step", session::step).after(&[COMPONENTS]);
 
 // What a sensor tells scripts. Class-scoped, so they are link-time
 // registrations.
@@ -53,6 +52,13 @@ pub(crate) fn build(p: &mut pulsar_plugins::PluginBuilder) {
             actor: Some(ActorTable::of_world::<FluidSensorComponent>()),
             ..ClassSpec::default()
         });
+
+    // While a level is edited, its bodies are seen at rest.
+    p.add(SceneSubsystemRegistration {
+        origin: p.origin(),
+        name: BodiesAtRest::NAME,
+        install: |scene| scene.register_subsystem(BodiesAtRest::default()),
+    });
 
     // The next level starts without this one's water. What a player carries
     // stays in the bucket.

@@ -47,17 +47,23 @@ impl Default for FluidBodyComponent {
 #[world_component]
 impl FluidBodyComponent {}
 
-impl InFluid for FluidBodyComponent {
-    fn thing(&self, scene: &mut Scene<'_>) -> Result<Thing, String> {
-        let [x, y, level] = scene.point([0.0; 3]);
+impl FluidBodyComponent {
+    /// The body with its object at a point of the fluid world's axes.
+    pub(crate) fn spec(&self, [x, y, level]: [f64; 3]) -> Result<BodySpec, String> {
         let half = self.size.map(|size| f64::from(size.max(0.0)) * 0.5);
-        Ok(Thing::Body(BodySpec {
+        Ok(BodySpec {
             fluid: fluids::named(&self.fluid)?,
             min: [x - half[0], y - half[1]],
             max: [x + half[0], y + half[1]],
             bottom: level - f64::from(self.depth.max(0.0)),
             level,
             endless: self.endless,
-        }))
+        })
+    }
+}
+
+impl InFluid for FluidBodyComponent {
+    fn thing(&self, scene: &mut Scene<'_>) -> Result<Thing, String> {
+        self.spec(scene.point([0.0; 3])).map(Thing::Body)
     }
 }

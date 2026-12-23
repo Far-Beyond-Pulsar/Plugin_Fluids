@@ -48,18 +48,31 @@ changed. The session puts them in the scene as one `LiveSurface` a fluid
 river. The fluids know no renderer: without the water plugin they are there,
 unseen, and a headless session makes no triangles.
 
-Where the ground drops away the surface ends at the lip and falls as a white
-sheet, seen from any height; the rest is drawn from above only, as the water
-plugin's rivers are. A wall under water steeper than about 56 degrees counts
-as a drop. There is no spray or foam where a fall lands. The surface moves at the
-30 steps a second of the fluid world. Lava does not glow. A body shows nothing
-in the editor until play begins.
+Every corner of the triangles carries what the solver knows there: the depth,
+the flow, how fast it rises, and its foam. The picture uses them so that it
+moves at the frame rate of the game and not at the 30 steps a second of the
+world, so that ripples run with the flow, and so that foam goes where the water
+takes it.
+
+Where the ground drops away the surface leaves the lip at the speed of the flow
+and falls in an arc, with a front, a back and an end. Foam comes from where a
+fall lands and where flows meet, and fades. A wall under water steeper than
+about 56 degrees counts as a drop. The surface itself is drawn from above only,
+as the water plugin's rivers are. There is no spray in the air. Lava does not
+glow.
+
+The level setting "Show Fluids As Blocks" (World Settings, Fluids) shows the
+same fluid as blocks: flat tops at eighths of a cell and upright sides. Nothing
+in the simulation changes.
+
+While a level is edited nothing is simulated: every body is shown at rest, flat over
+its whole box, and the ground hides what lies under it (`fluids_component::at_rest`).
 
 ## State
 
-Phase F1 (pond and bucket) is in progress. It was tried in the
-editor on an RTX 3060, in a mesh and in a voxel level; what falling water looks
-like there, and what it all costs a frame, are still to be checked. Not saved with a game yet: what flowed, and what containers hold.
+Phase F1 (pond and bucket) is built and was tried in the editor on an RTX 3060, in a
+mesh and in a voxel level. Phase F2 (looks right) is in progress. Not saved with a game
+yet: what flowed, and what containers hold.
 
 | Crate | Path | What |
 |---|---|---|
@@ -69,18 +82,12 @@ like there, and what it all costs a frame, are still to be checked. Not saved wi
 
 ## Build and test
 
-`fluids_sim` builds alone:
+From the root of Pulsar-Native:
 
 ```
-cd sim
-cargo test --release
-cargo run --release --example throughput     what a step costs
-cargo run --release --example surface        what the triangles cost
-```
-
-The rest builds inside Pulsar-Native, from its root:
-
-```
+cargo test --release -p fluids_sim
+cargo run --release -p fluids_sim --example throughput     what a step costs
+cargo run --release -p fluids_sim --example surface        what the triangles cost
 just test-crate fluids_plugin
 cargo test -p installed_plugins --test fluids          with physics and a Blueprint
 cargo test -p installed_plugins --test fluids_render   the picture, on any GPU

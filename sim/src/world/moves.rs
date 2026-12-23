@@ -460,12 +460,7 @@ impl World {
         if sheet.depth[cell] == 0 {
             return None;
         }
-        let velocity = sheet.flow.as_ref().map_or([0.0; 2], |flow| {
-            [
-                0.5 * (flow.vx[cell] + flow.vx[cell + 1]),
-                0.5 * (flow.vy[cell] + flow.vy[cell + STRIDE]),
-            ]
-        });
+        let velocity = sheet.flow.as_ref().map_or([0.0; 2], |flow| flow.velocity(cell));
         let mut rest = sheet.depth[cell];
         let mut most = (FluidId(0), 0);
         for carried in &sheet.carried {

@@ -1,8 +1,8 @@
 # Plugin_Fluids
 
 `pulsar.fluids`: fluids (water, air, clouds, smoke) as one conserved state: the fluid world, the gameplay components and the renderer feature that shows them.
-Pulsar-Native vendors this repository at `plugins/vendor/fluids`. `sim/` (`fluids_sim`) also builds alone;
-the rest builds only inside a Pulsar-Native checkout (see `README.md`).
+Pulsar-Native vendors this repository at `plugins/vendor/fluids`; it builds only
+inside a Pulsar-Native checkout (see `README.md`).
 
 ## Required for every agent
 
@@ -41,11 +41,11 @@ rather than copying rules here.
 - Every component is a `Thing` that says what it puts there. The game thread compares and sends differences; it keeps no other state.
 - What is solid comes from `pulsar_solids`. Name no kind of ground.
 
-## Key commands
+## Key commands (from the Pulsar-Native root)
 
 ```
-just test-crate fluids_plugin                     from the Pulsar-Native root
-cargo test -p installed_plugins --test fluids     from the Pulsar-Native root
-cd sim && cargo test --release
-cd sim && cargo run --release --example throughput
+just test-crate fluids_plugin
+cargo test -p installed_plugins --test fluids
+cargo test --release -p fluids_sim
+cargo run --release -p fluids_sim --example throughput
 ```

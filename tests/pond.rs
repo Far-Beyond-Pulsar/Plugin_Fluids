@@ -16,10 +16,11 @@ use pulsar_events::gamma::{Channel, SubscribeOptions};
 use pulsar_events::{EventHub, FlushPoint};
 use pulsar_scene_model::attachments::{self, NewInstance};
 use pulsar_scene_model::hierarchy_transform::world_matrix_of;
+use pulsar_scene_model::world_ext::SceneWorldExt;
 use pulsar_scene_model::{Name, Transform, TransformValue};
-use pulsar_scenedb::{Component, Entity, World, component_id};
+use pulsar_scenedb::{Component, Entity, SceneDb, World, component_id};
 use pulsar_solids::{ChangeLog, ColumnArea, PlacedSource, Region, SolidColumns, SolidSource, SolidsRegistration};
-use pulsar_world_registry::{ComponentRuntimeState, tick_live_components};
+use pulsar_world_registry::{ComponentRuntimeState, install_scene_subsystems, tick_live_components};
 
 /// Ground whose height is `height(x, z, dug)`, where `dug` is how many metres
 /// of a channel were dug. Nothing is known until it is loaded.
@@ -86,6 +87,16 @@ fn plateau(x: f64, z: f64, dug: f64) -> f64 {
     }
 }
 
+fn level_object(world: &mut World, position: [f64; 3]) -> Entity {
+    let object = world.spawn();
+    let place = TransformValue {
+        position,
+        ..TransformValue::default()
+    };
+    world.insert(object, Transform::new(place));
+    object
+}
+
 struct Level {
     world: World,
     state: ComponentRuntimeState,
@@ -114,15 +125,8 @@ impl Level {
     }
 
     fn object(&mut self, name: &str, position: [f64; 3]) -> Entity {
-        let object = self.world.spawn();
+        let object = level_object(&mut self.world, position);
         self.world.insert(object, Name(name.into()));
-        self.world.insert(
-            object,
-            Transform::new(TransformValue {
-                position,
-                ..TransformValue::default()
-            }),
-        );
         object
     }
 
@@ -424,7 +428,7 @@ fn the_surface_is_in_the_scene_while_there_is_fluid() {
             let corners = surface
                 .vertices
                 .iter()
-                .map(|&[x, y, z, _]| Vec3::new(x, y, z).as_dvec3());
+                .map(|vertex| Vec3::from_array(vertex.place).as_dvec3());
             let heights = corners.map(|corner| placed.transform_point3(corner).y);
             let highest = heights.fold(f64::NEG_INFINITY, f64::max);
             (surface.vertices.clone(), highest)
@@ -447,7 +451,105 @@ fn the_surface_is_in_the_scene_while_there_is_fluid() {
     let (moved, _) = seen(&level).unwrap();
     assert!(!Arc::ptr_eq(&still, &moved), "the water moved");
 
+    // There are two frames a step, and between steps the surface glides.
+    let behind: Vec<f32> = (0..8)
+        .map(|_| {
+            level.play(1.0 / 60.0);
+            level.world.query::<&LiveSurface>().next().unwrap().1.behind * 60.0
+        })
+        .collect();
+    let is = |frames: f32| behind.iter().filter(|behind| (**behind - frames).abs() < 0.01).count();
+    assert!(is(0.0) >= 3 && is(1.0) >= 3, "frames behind: {behind:?}");
+    assert_eq!(is(0.0) + is(1.0) + is(2.0), 8, "frames behind: {behind:?}");
+
     level.world.despawn(pond);
     level.play(0.1);
     assert!(seen(&level).is_none(), "nothing is left to draw it");
+}
+
+/// A level that is edited has no session: its bodies are seen at rest, and in
+/// play the fluid world draws them.
+#[test]
+fn a_body_is_seen_before_play_begins() {
+    let mut scene = SceneDb::new();
+    install_scene_subsystems(&mut scene);
+    let mut level = Level::new();
+    std::mem::swap(&mut scene.world, &mut level.world);
+    let object = level_object(&mut scene.world, [16.0, -0.5, 16.0]);
+    let instance = attachments::spawn_instance(&mut scene.world, object, NewInstance::new("test")).unwrap();
+    let size = [28.0, 10.0];
+    scene.world.insert(
+        instance,
+        FluidBodyComponent {
+            size,
+            ..Default::default()
+        },
+    );
+    // Where each surface there is lies, and its extent.
+    let seen = |scene: &mut SceneDb| {
+        scene.simulate();
+        let world = &scene.world;
+        let found: Vec<([f64; 3], [f32; 2])> = world
+            .query::<(&LiveSurface, &Transform)>()
+            .map(|(_, (surface, transform))| {
+                let across = |axis: usize| {
+                    let along = surface.vertices.iter().map(|vertex| vertex.place[axis]);
+                    along.clone().fold(f32::MIN, f32::max) - along.fold(f32::MAX, f32::min)
+                };
+                (transform.load().position, [across(0), across(2)])
+            })
+            .collect();
+        found
+    };
+    assert_eq!(seen(&mut scene), [([16.0, -0.5, 16.0], size)]);
+    let before = scene.world.revision();
+    assert_eq!(seen(&mut scene).len(), 1);
+    assert_eq!(
+        scene.world.revision(),
+        before,
+        "nothing changed, so nothing is made again"
+    );
+
+    scene.world.get_mut::<Transform>(object).unwrap().get_mut().position[1] = 3.0;
+    assert_eq!(seen(&mut scene), [([16.0, 3.0, 16.0], size)], "it follows its object");
+    scene.world.get_mut::<FluidBodyComponent>(instance).unwrap().enabled = false;
+    assert_eq!(seen(&mut scene), []);
+    scene.world.get_mut::<FluidBodyComponent>(instance).unwrap().enabled = true;
+    assert_eq!(seen(&mut scene).len(), 1);
+
+    std::mem::swap(&mut scene.world, &mut level.world);
+    level.play(0.1);
+    std::mem::swap(&mut scene.world, &mut level.world);
+    let rest = seen(&mut scene);
+    assert!(rest.iter().all(|(_, across)| *across != size), "{rest:?}");
+    scene.world.despawn_tree(object);
+    assert_eq!(seen(&mut scene).len(), rest.len());
+}
+
+#[test]
+fn a_level_can_show_its_fluids_as_blocks() {
+    let mut level = Level::new();
+    let settings = serde_json::json!({ (session::BLOCKS_SETTING): true });
+    level.state.scope_mut().set_settings(settings);
+    level.pond();
+    for metre in 21..=40 {
+        level.ground.dig(f64::from(metre));
+        level.play(0.05);
+    }
+    let step = level.fluid(|world| world.settings().cell.metres()) / 8.0;
+    let mut heights = std::collections::BTreeSet::new();
+    for (object, surface) in level.world.query::<&LiveSurface>() {
+        let placed = world_matrix_of(&level.world, object).unwrap();
+        for vertex in surface.vertices.iter().filter(|vertex| vertex.foam == 0.0) {
+            let height = placed.transform_point3(Vec3::from_array(vertex.place).as_dvec3()).y;
+            heights.insert((height * 1000.0).round() as i64);
+        }
+    }
+    let whole = heights.iter().filter(|&&height| {
+        let steps = height as f64 / 1000.0 / step;
+        (steps - steps.round()).abs() < 0.02
+    });
+    // The rest are the feet of sides on the ground.
+    assert!(whole.count() * 2 > heights.len() && heights.len() > 3, "{heights:?}");
+    level.assert_exact();
 }
