@@ -82,18 +82,12 @@ yet: what flowed, and what containers hold.
 
 ## Build and test
 
-`fluids_sim` builds alone:
+From the root of Pulsar-Native:
 
 ```
-cd sim
-cargo test --release
-cargo run --release --example throughput     what a step costs
-cargo run --release --example surface        what the triangles cost
-```
-
-The rest builds inside Pulsar-Native, from its root:
-
-```
+cargo test --release -p fluids_sim
+cargo run --release -p fluids_sim --example throughput     what a step costs
+cargo run --release -p fluids_sim --example surface        what the triangles cost
 just test-crate fluids_plugin
 cargo test -p installed_plugins --test fluids          with physics and a Blueprint
 cargo test -p installed_plugins --test fluids_render   the picture, on any GPU

@@ -102,14 +102,15 @@ hydraulic jump. A pond that sways makes none.
 ## Measured
 
 `cargo run --release --example throughput`, one thread of a 2.3 GHz Xeon cloud
-machine, 22 December 2026, best of eight runs:
+machine, 23 December 2026, best of five runs, alternating with the version
+before foam:
 
-| Case | M column-steps/s | 100,000 columns at 30 Hz |
-|---|---|---|
-| Dam break | 88 | 3.4% of a core |
-| Still water, sleeping off | 87 | 3.4% |
-| A third of it over flooded caves | 61 | 4.9% |
-| Two fluids in every column | 60 | 5.0% |
+| Case | M column-steps/s | 100,000 columns at 30 Hz | Before foam |
+|---|---|---|---|
+| Dam break | 70 | 4.3% of a core | 3.4% |
+| Still water, before it sleeps | 68 | 4.4% | 3.5% |
+| A third of it over flooded caves | 50 | 6.0% | 4.9% |
+| Two fluids in every column | 50 | 6.0% | 5.0% |
 
 Dam break against the exact solution after 4 s, area of the error in m^2
 (`tests/dam_break.rs`):
