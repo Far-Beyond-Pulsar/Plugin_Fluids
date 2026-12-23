@@ -2,10 +2,10 @@
 //! whole steps, and upright sides down to lower water or ground.
 
 use super::World;
-use super::surface::{Layer, Mesh, Patch, Point, STREAKED, View};
+use super::surface::{Layer, Mesh, Patch, Point, View, whitened};
 use crate::kernel::{CELLS, N, STRIDE, at};
 use crate::tile::{Edge, TileKey};
-use crate::units::{CellSize, depth};
+use crate::units::{CellSize, depth, metres};
 
 /// Steps of height in a column's width: water in a world of blocks stands
 /// at eighths of one.
@@ -16,6 +16,10 @@ const SPARE: f64 = 0.1;
 /// Metres that large tops overlap the ones beside them, whose corners do not
 /// meet theirs.
 const OVERLAP: f64 = 0.005;
+
+/// Metres that falling water is in front of the face it falls along, which is
+/// upright and at the edge of a column too: in one plane they would flicker.
+const OFF_THE_WALL: f64 = 0.02;
 
 /// Heights in whole steps.
 #[derive(Clone, Copy)]
@@ -110,8 +114,9 @@ impl World {
 
 impl Mesh {
     /// The side of a column of water that stands higher than what is beyond
-    /// its `edge`. One that falls far is white and as thick as the column;
-    /// behind a mere step is all the water that is under the top beside it.
+    /// its `edge`. One that falls far whitens on its way down, and is as thick
+    /// as the column; behind a mere step is all the water that is under the
+    /// top beside it.
     fn side(&mut self, view: &View, cell: usize, edge: Edge, top: i32, level: i32) {
         if level >= top {
             return;
@@ -121,15 +126,32 @@ impl Mesh {
         let along = [-out[1], out[0]];
         let column = Point::on(view.column(cell)).now();
         let falls = i64::from(top) - i64::from(level) > self.step;
-        let corners = [(-1.0, top), (1.0, top), (-1.0, level), (1.0, level)].map(|(side, height)| {
-            let point = Point {
-                height,
-                foam: if falls { column.foam.max(STREAKED) } else { column.foam },
-                depth: if falls { depth(self.cell) } else { top - view.floor[cell] },
-                ..column
-            };
-            self.vertex([0, 1].map(|axis| place[axis] + out[axis] + side * along[axis]), point)
-        });
-        self.split(corners, [0; 4]);
+        let off = if falls { OFF_THE_WALL / self.cell } else { 0.0 };
+        let mut pair = |height: i32, off: f64| {
+            [-1.0, 1.0].map(|side| {
+                let point = Point {
+                    height,
+                    foam: if falls {
+                        column.foam.max(whitened(metres(top - height)))
+                    } else {
+                        column.foam
+                    },
+                    depth: if falls {
+                        depth(self.cell)
+                    } else {
+                        top - view.floor[cell]
+                    },
+                    ..column
+                };
+                let to = out.map(|part| part * (1.0 + 2.0 * off));
+                self.vertex([0, 1].map(|axis| place[axis] + to[axis] + side * along[axis]), point)
+            })
+        };
+        let (lip, foot) = (pair(top, off), pair(level, off));
+        let edge = falls.then(|| pair(top, 0.0));
+        self.split([lip[0], lip[1], foot[0], foot[1]], [0; 4]);
+        if let Some(edge) = edge {
+            self.split([edge[0], edge[1], lip[0], lip[1]], [0; 4]);
+        }
     }
 }

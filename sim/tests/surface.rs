@@ -488,8 +488,9 @@ fn blocks_stand_at_whole_steps_with_sides_down_to_what_is_lower() {
     let mut steps = 0;
     for key in world.squares_in_use() {
         for patch in world.patches(key, ORIGIN, Style::Blocks) {
-            // Behind a mere step is all the water below it, and a fall is a
-            // white curtain.
+            // Behind a mere step is all the water below it. A fall whitens on
+            // its way down: what is left of its clear part, 0.45 at the top,
+            // is e times less each 2 m.
             for corners in &patch.triangles {
                 let corners = corners.map(|corner| patch.vertices[corner as usize]);
                 let heights = corners.map(|corner| f64::from(corner.at[2]) + ORIGIN[2]);
@@ -501,7 +502,12 @@ fn blocks_stand_at_whole_steps_with_sides_down_to_what_is_lower() {
                     continue;
                 }
                 if high - low > step + 1.0e-3 {
-                    assert!(corners.iter().all(|corner| corner.foam >= 0.55), "{corners:?}");
+                    let white = |height: f64| 1.0 - 0.45 * ((height - high) / 2.0).exp() - 1.0e-3;
+                    let whitens = corners
+                        .iter()
+                        .zip(heights)
+                        .all(|(corner, at)| f64::from(corner.foam) >= white(at));
+                    assert!(whitens, "{corners:?}");
                     continue;
                 }
                 steps += 1;
@@ -549,7 +555,8 @@ fn blocks_stand_at_whole_steps_with_sides_down_to_what_is_lower() {
         let (high, low) = (up(sample.surface), up(next.surface));
         if i % 2 != 0 && high > low + 1.0e-6 {
             let side = blocks.iter().filter(|triangle| {
-                let within = |corner: &[f64; 3]| (corner[0] - edge).abs() < 1.0e-4;
+                // A fall hangs 2 cm in front of the edge.
+                let within = |corner: &[f64; 3]| (corner[0] - edge).abs() < 0.021;
                 let spans = |height: f64| triangle.iter().any(|corner| (corner[2] - height).abs() < 1.0e-3);
                 triangle.iter().all(within) && spans(high) && spans(low)
             });

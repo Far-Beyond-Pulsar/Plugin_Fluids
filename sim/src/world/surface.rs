@@ -39,8 +39,13 @@ const LEAST_OUT: f64 = 0.2;
 const MOST_OUT: f64 = 0.9;
 /// The foam of water as it begins to fall: streaks. Over how many metres it
 /// turns white.
-pub(super) const STREAKED: f32 = 0.55;
+const STREAKED: f32 = 0.55;
 const BREAKS_UP: f64 = 2.0;
+
+/// The foam of water that has fallen some metres.
+pub(super) fn whitened(fallen: f64) -> f32 {
+    1.0 - (1.0 - STREAKED) * (-fallen / BREAKS_UP).exp() as f32
+}
 
 /// A corner of the surface's triangles, and how the fluid moves there.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -910,9 +915,7 @@ impl Mesh {
                 flow: way.map(|along| (along * speed) as f32),
                 slope: way.map(|along| (-2.0 * drop * time / out * along) as f32),
                 rise: (mix(metres(top.rise) as f32, metres(bottom.rise) as f32) * self.per_second as f32),
-                foam: top
-                    .foam
-                    .max(1.0 - (1.0 - STREAKED) * (-fallen / BREAKS_UP).exp() as f32),
+                foam: top.foam.max(whitened(fallen)),
             };
             for (edge, (back, down)) in edges.iter_mut().zip([(0.0, 0.0), (behind, under)]) {
                 let [x, y] = [0, 1].map(|axis| self.corner[axis] + place[axis] * self.cell + way[axis] * (gone - back));
