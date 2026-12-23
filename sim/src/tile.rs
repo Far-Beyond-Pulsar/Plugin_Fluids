@@ -154,7 +154,7 @@ pub struct Sheet {
 }
 
 impl Sheet {
-    fn empty(fluid: FluidId) -> Self {
+    pub(crate) fn empty(fluid: FluidId) -> Self {
         Self {
             floor: Box::new([SOLID; CELLS]),
             ceiling: Box::new([SOLID; CELLS]),

@@ -9,6 +9,7 @@
 //! which sheets are visited cannot change the result. `KERNEL.md` derives the
 //! scheme and its limits.
 
+use crate::tile::Carried;
 use crate::units::{DEPTH_PER_METRE, DEPTH_UNIT, SOLID};
 
 /// Columns along a sheet's side.
@@ -58,8 +59,8 @@ pub struct Flow {
     /// White water, 0 to 1. For whoever draws it: nothing moves by it.
     pub foam: Box<Floats>,
     pub next_foam: Box<Floats>,
-    /// What fell on each column through links in the last step: the drop
-    /// times the flux, both in depth units.
+    /// What fell on each column through links since the foam last moved: the
+    /// drop times the flux, both in depth units.
     pub landed: Floats,
 }
 
@@ -113,6 +114,13 @@ impl Flow {
         }
     }
 
+    /// What a column gives through its four faces in the step.
+    pub fn given(&self, cell: usize) -> i32 {
+        let (left, right) = (-self.qx[cell], self.qx[cell + 1]);
+        let (near, far) = (-self.qy[cell], self.qy[cell + STRIDE]);
+        left.max(0) + right.max(0) + near.max(0) + far.max(0)
+    }
+
     /// The flow in a column, in metres a second.
     pub fn velocity(&self, cell: usize) -> [f32; 2] {
         [
@@ -140,18 +148,22 @@ pub struct Step {
     pub settle: f32,
     /// Below this speed (m/s) the extra decay acts.
     pub settle_below: f32,
-    /// How much of its foam a column keeps.
+    /// How much of its foam a column keeps over [`FOAM_EVERY`] steps.
     pub foam_kept: f32,
     /// The drop, in depth units, from which water lands rather than runs.
     pub fall: f32,
     /// Foam made for each depth unit of flux that falls one, and where flows
-    /// meet by a whole cell in the step.
+    /// meet by a whole cell.
     pub foam_landing: f32,
     pub foam_meeting: f32,
-    /// The share of a cell that they meet by without making any.
+    /// The share of a cell that they meet by over [`FOAM_EVERY`] steps
+    /// without making any.
     pub meeting: f32,
 }
 
+/// Foam is only looked at, and changes over seconds: it moves once in so many
+/// steps, by what the last of them did.
+pub const FOAM_EVERY: u32 = 2;
 /// The share of its foam that fluid loses in a second.
 const FOAM_LOST: f64 = 0.4;
 /// Foam made by a cubic metre that lands on a square metre from one metre up:
@@ -181,11 +193,11 @@ impl Step {
             thick: (3.0 * dt * f64::from(viscosity) * DEPTH_PER_METRE * DEPTH_PER_METRE) as f32,
             settle: 1.0 / (1.0 + dt as f32 * settle),
             settle_below: 0.15,
-            foam_kept: (1.0 - dt * FOAM_LOST) as f32,
+            foam_kept: (1.0 - dt * f64::from(FOAM_EVERY) * FOAM_LOST) as f32,
             fall: (FALL * cell * DEPTH_PER_METRE) as f32,
             foam_landing: (FOAM_LANDING * DEPTH_UNIT * DEPTH_UNIT) as f32,
             foam_meeting: FOAM_MEETING as f32,
-            meeting: (MEETING * dt) as f32,
+            meeting: (MEETING * dt * f64::from(FOAM_EVERY)) as f32,
         }
     }
 
@@ -325,9 +337,9 @@ fn row_mut<T, const LEN: usize>(array: &mut [T; CELLS], start: usize) -> &mut [T
 /// picks at run time. Neither build fuses multiply and add, so both give the
 /// same bits.
 macro_rules! vectorised {
-    ($(#[$doc:meta])* pub fn $name:ident($($arg:ident: $ty:ty),* $(,)?) $(-> $out:ty)? $body:block) => {
+    ($(#[$doc:meta])* $vis:vis fn $name:ident($($arg:ident: $ty:ty),* $(,)?) $(-> $out:ty)? $body:block) => {
         $(#[$doc])*
-        pub fn $name($($arg: $ty),*) $(-> $out)? {
+        $vis fn $name($($arg: $ty),*) $(-> $out)? {
             #[inline(always)]
             fn body($($arg: $ty),*) $(-> $out)? $body
             #[cfg(target_arch = "x86_64")]
@@ -572,10 +584,64 @@ pub fn apply(depth: &mut Ints, flow: &mut Flow) -> i32 {
 }
 
 vectorised! {
+/// Splits what each column gives through its four faces among the fluids it
+/// holds, in proportion: takes each part from `carried` and adds it to that
+/// fluid's `gained`, at the column it goes to. What leaves the tile lands in
+/// the halo. Reads the depths from before the step.
+///
+/// The faces and the fluids take turns, each from what those before left, so
+/// that no part is ever more than there is: with `want <= of`, a part between
+/// `want - (of - held)` and `min(want, held)` leaves enough for the rest.
+pub(crate) fn parts(depth: &Ints, flow: &Flow, carried: &mut [Carried], gained: &mut [Ints]) {
+    for j in 1..=N {
+        let k = at(1, j);
+        let mut any = 0;
+        for carried in carried.iter() {
+            any = row::<_, N>(&carried.depth, k).iter().fold(any, |any, held| any | held);
+        }
+        if any == 0 {
+            continue;
+        }
+        let out = |flux: &[i32; N], outward: i32| -> [i32; N] { std::array::from_fn(|i| (outward * flux[i]).max(0)) };
+        let faces = [
+            (k - 1, out(row(&flow.qx, k), -1)),
+            (k + 1, out(row(&flow.qx, k + 1), 1)),
+            (k - STRIDE, out(row(&flow.qy, k), -1)),
+            (k + STRIDE, out(row(&flow.qy, k + STRIDE), 1)),
+        ];
+        let mut before = *row::<_, N>(depth, k);
+        for (beside, mut want) in faces {
+            let mut of = before;
+            for i in 0..N {
+                before[i] -= want[i];
+            }
+            for (carried, gained) in carried.iter_mut().zip(gained.iter_mut()) {
+                let held = row_mut::<_, N>(&mut carried.depth, k);
+                let gained = row_mut::<_, N>(gained, beside);
+                for i in 0..N {
+                    let share = f64::from(want[i]) * f64::from(held[i]) / f64::from(of[i].max(1));
+                    let share = share.max(0.0).min(f64::from(want[i]));
+                    // SAFETY: between zero and an `i32`, by the line above.
+                    let part = unsafe { share.to_int_unchecked::<i32>() };
+                    let part = part.max(want[i] - (of[i] - held[i])).min(want[i]).min(held[i]);
+                    want[i] -= part;
+                    of[i] -= held[i];
+                    held[i] -= part;
+                    gained[i] += part;
+                }
+            }
+        }
+    }
+}
+}
+
+vectorised! {
 /// Carries the foam along with the flow, lets it fade, and makes more where
 /// fluid lands and where flows meet. Reads the surfaces from before the step.
+/// Call it every [`FOAM_EVERY`] steps.
 pub fn foam(step: &Step, floor: &Ints, depth: &Ints, flow: &mut Flow) {
     let Flow { surface, vx, vy, qx, qy, foam, next_foam, landed, .. } = flow;
+    let steps = FOAM_EVERY as f32;
     for j in 1..=N {
         let k = at(1, j);
         let (here, own, bed) = (row::<_, N>(foam, k), row::<_, N>(surface, k), row::<_, N>(floor, k));
@@ -590,14 +656,15 @@ pub fn foam(step: &Step, floor: &Ints, depth: &Ints, flow: &mut Flow) {
                 row::<_, N>(floor, beside),
             );
             for i in 0..N {
-                let speed = into * speed[i] * step.courant;
-                let come = speed.clamp(0.0, 0.5);
+                // At most half a cell a step.
+                let speed = steps * into * speed[i] * step.courant;
+                let come = speed.max(0.0);
                 comes[i] += come;
                 brings[i] += come * (foam[i] - here[i]);
                 made[i] += step.foam_meeting * speed;
                 let falls = ground[i].wrapping_sub(own[i].max(bed[i])) as f32 > step.fall;
                 let drop = top[i].wrapping_sub(own[i]) as f32;
-                let lands = (into * flux[i] as f32).max(0.0) * drop * step.foam_landing;
+                let lands = steps * (into * flux[i] as f32).max(0.0) * drop * step.foam_landing;
                 made[i] += if falls && ground[i] != SOLID { lands } else { 0.0 };
             }
         };
