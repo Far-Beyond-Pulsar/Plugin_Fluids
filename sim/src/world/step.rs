@@ -8,7 +8,7 @@ use super::{SOAK_EVERY, World};
 use crate::body::BodyId;
 use crate::contents::Contents;
 use crate::fluid::FluidId;
-use crate::kernel::{self, CELLS, Flow, Gap, N, STRIDE, Step, at};
+use crate::kernel::{self, CELLS, FOAM_EVERY, Flow, Gap, Ints, N, STRIDE, Step, at};
 use crate::mix::{self, Way};
 use crate::terrain::Terrain;
 use crate::tile::{Around, Edge, Link, LinkEnd, NONE, Sheet, Tile, TileKey};
@@ -22,6 +22,8 @@ pub(super) struct Scratch {
     wake: Vec<u32>,
     /// Parts of mixed fluxes on their way: tile, sheet, column, fluid, depth.
     arrivals: Vec<(u32, u8, usize, FluidId, i32)>,
+    /// Room for [`mix::depart`].
+    gained: Vec<Ints>,
     /// Depth units that crossed into or out of bodies at rest.
     crossed: Vec<(BodyId, FluidId, i64)>,
 }
@@ -30,6 +32,7 @@ impl World {
     /// Advances the world by one step.
     pub fn step(&mut self, terrain: &dyn Terrain) {
         self.run_ports(terrain);
+        let foams = self.taken.is_multiple_of(u64::from(FOAM_EVERY));
         let mut scratch = std::mem::take(&mut self.scratch);
         let awake = std::mem::take(&mut self.awake);
 
@@ -37,7 +40,7 @@ impl World {
             self.surfaces(slot);
         }
         for &slot in &awake {
-            self.with_tile(slot, |world, tile| world.fill_halo(tile));
+            self.with_tile(slot, |world, tile| world.fill_halo(tile, foams));
         }
         for &slot in &awake {
             self.velocities(slot);
@@ -71,7 +74,7 @@ impl World {
             }
         }
         for &slot in &awake {
-            self.with_tile(slot, |world, tile| world.move_fluid(tile, &mut scratch));
+            self.with_tile(slot, |world, tile| world.move_fluid(tile, foams, &mut scratch));
         }
         for (slot, sheet, cell, fluid, depth) in scratch.arrivals.drain(..) {
             self.tile_mut(slot).sheets[usize::from(sheet)].carried_mut(fluid)[cell] += depth;
@@ -143,7 +146,7 @@ impl World {
     }
 
     /// Fills a tile's halo: surfaces, depths and the last step's motion.
-    fn fill_halo(&self, tile: &mut Tile) {
+    fn fill_halo(&self, tile: &mut Tile, foams: bool) {
         for edge in Edge::ALL {
             match tile.around[edge as usize] {
                 Around::Tile(slot) => {
@@ -152,7 +155,11 @@ impl World {
                         for sheet in &mut tile.sheets {
                             for_each_run(&sheet.meets[edge as usize], |first, len, met| {
                                 let other = across.sheets[usize::from(met)].flow();
-                                copy_halo(sheet.flow.as_mut().expect("awake"), other, edge, first, len);
+                                let flow = sheet.flow.as_mut().expect("awake");
+                                copy_halo(flow, other, edge, first, len);
+                                if foams {
+                                    copy_line(&mut flow.foam, &other.foam, edge, first, len);
+                                }
                             });
                         }
                     } else {
@@ -491,26 +498,30 @@ impl World {
                     scratch.arrivals.push((to_slot, sheet, cell, fluid, depth));
                 }
             };
-            mix::depart(&mut tile.sheets[index], &gives, |way, fluid, depth| match way {
-                Way::Column(cell) => send(slot, index as u8, cell, fluid, depth),
-                Way::Link(number) => {
-                    let (to_slot, end) = ends[number];
-                    send(to_slot, end.sheet, usize::from(end.cell), fluid, depth);
-                }
-                Way::Edge(edge, row) => {
-                    let met = meets[edge as usize][row - 1];
-                    if let (Around::Tile(to), true) = (around[edge as usize], met != NONE) {
-                        send(to, met, edge.opposite().inside(row), fluid, depth);
-                    } else if let Some(rest) = self.rests.get(&tile.key.neighbour(edge)) {
-                        scratch.crossed.push((rest.body, fluid, i64::from(depth)));
+            mix::depart(
+                &mut tile.sheets[index],
+                &gives,
+                &mut scratch.gained,
+                |way, fluid, depth| match way {
+                    Way::Link(number) => {
+                        let (to_slot, end) = ends[number];
+                        send(to_slot, end.sheet, usize::from(end.cell), fluid, depth);
                     }
-                }
-            });
+                    Way::Edge(edge, row) => {
+                        let met = meets[edge as usize][row - 1];
+                        if let (Around::Tile(to), true) = (around[edge as usize], met != NONE) {
+                            send(to, met, edge.opposite().inside(row), fluid, depth);
+                        } else if let Some(rest) = self.rests.get(&tile.key.neighbour(edge)) {
+                            scratch.crossed.push((rest.body, fluid, i64::from(depth)));
+                        }
+                    }
+                },
+            );
         }
     }
 
     /// Moves every flux, and notes what crossed into bodies at rest.
-    fn move_fluid(&self, tile: &mut Tile, scratch: &mut Scratch) {
+    fn move_fluid(&self, tile: &mut Tile, foams: bool, scratch: &mut Scratch) {
         for edge in Edge::ALL {
             if tile.around[edge as usize] != Around::Ground {
                 continue;
@@ -605,7 +616,9 @@ impl World {
             let step = &self.steps[usize::from(sheet.fluid.0)];
             let flow = sheet.flow.as_mut().expect("awake");
             largest = largest.max(kernel::apply(&mut sheet.depth, flow));
-            kernel::foam(step, &sheet.floor, &sheet.depth, flow);
+            if foams {
+                kernel::foam(step, &sheet.floor, &sheet.depth, flow);
+            }
             debug_assert!(
                 sheet.depth.iter().all(|&h| h >= 0),
                 "a column below zero in {:?}",
@@ -765,7 +778,6 @@ fn for_each_run(meets: &[u8; N], mut act: impl FnMut(usize, usize, u8)) {
 fn copy_halo(flow: &mut Flow, other: &Flow, edge: Edge, first: usize, len: usize) {
     copy_line(&mut flow.surface, &other.surface, edge, first, len);
     copy_line(&mut flow.reach, &other.reach, edge, first, len);
-    copy_line(&mut flow.foam, &other.foam, edge, first, len);
     let in_x = usize::from(edge == Edge::Right);
     let in_y = usize::from(edge == Edge::Far) * STRIDE;
     let (more_x, more_y) = if edge.is_x() { (0, 1) } else { (1, 0) };

@@ -76,7 +76,8 @@ carried momentum.
 
 A column stores its whole depth and, for each fluid other than the sheet's
 own, how much of the depth it is. A flux takes each fluid in proportion, split
-with integers that add up (`src/mix.rs`). Fluids mix evenly: oil does not rise
+into integers that add up: row by row between columns (`kernel::parts`), one by
+one through links (`src/mix.rs`). Fluids mix evenly: oil does not rise
 to the top.
 
 ## Foam
@@ -85,7 +86,8 @@ Foam is a share from 0 to 1 a column, for the picture only: nothing in the
 step reads it. It travels with the flow (upwind), loses 0.4 of itself a second,
 and is made in two places: where fluid drops 1.5 cells or more onto a column, by how much
 lands, and where flows run into each other or slow down sharply, as in a
-hydraulic jump. A pond that sways makes none.
+hydraulic jump. A pond that sways makes none. It moves every second step, twice
+as far.
 
 ## Rest
 
@@ -103,14 +105,16 @@ hydraulic jump. A pond that sways makes none.
 
 `cargo run --release --example throughput`, one thread of a 2.3 GHz Xeon cloud
 machine, 23 December 2026, best of five runs, alternating with the version
-before foam:
+before (foam in every step, and mixed fluxes split column by column):
 
-| Case | M column-steps/s | 100,000 columns at 30 Hz | Before foam |
+| Case | M column-steps/s | 100,000 columns at 30 Hz | Before |
 |---|---|---|---|
-| Dam break | 70 | 4.3% of a core | 3.4% |
-| Still water, before it sleeps | 68 | 4.4% | 3.5% |
-| A third of it over flooded caves | 50 | 6.0% | 4.9% |
-| Two fluids in every column | 50 | 6.0% | 5.0% |
+| Dam break | 86 | 3.5% of a core | 3.9% |
+| Still water, before it sleeps | 86 | 3.5% | 3.9% |
+| A third of it over flooded caves | 63 | 4.8% | 5.2% |
+| Two fluids in every column | 67 | 4.5% | 5.5% |
+
+Other work on the machine slows single runs by up to a third.
 
 Dam break against the exact solution after 4 s, area of the error in m^2
 (`tests/dam_break.rs`):
