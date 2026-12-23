@@ -12,7 +12,7 @@ use pulsar_scene_model::attachments::enabled_components;
 use pulsar_scene_model::hierarchy_transform::world_matrix_of;
 use pulsar_scene_model::world_ext::SceneWorldExt;
 use pulsar_scene_model::{Transform, TransformValue, Transient, Visibility};
-use pulsar_scenedb::gpu::SimulateA;
+use pulsar_scenedb::phase::SimulateA;
 use pulsar_scenedb::{Entity, Subsystem, World};
 
 use crate::FluidBodyComponent;
