@@ -1,0 +1,52 @@
+# The fluids plugin's rows of the SceneDB closure ledger (Pulsar-Native#1035):
+# its classes, GPU schemas, buffers, pass crates and call sites. A plugin owns
+# the rows of what it ships (Pulsar-Native#1606); `cargo test -p scene_inventory`
+# in a Pulsar-Native checkout recomputes every fact column, checks the human
+# columns, and fails on a missing, stale or misplaced row. The columns are
+# described in Pulsar-Native's crates/core/scene_inventory/ledger.toml.
+
+# ── Exposed component classes ───────────────────────────────────
+
+[[class]]
+name = "FluidBodyComponent"
+category = "Fluids"
+world_registered = true
+own_gpu_columns = false
+owner = "fluids_component::body"
+disposition = "gameplay, no GPU row of its own. In play the session puts the body in the fluid world and publishes its surface as a LiveSurface, which the water plugin draws; while a level is edited BodiesAtRest publishes it at rest"
+target_contract = "Pulsar-Native#2446; plugins/vendor/fluids/README.md"
+test = "plugins/vendor/fluids/tests/pond.rs; plugins/installed/tests/fluids.rs; plugins/installed/tests/fluids_render.rs"
+status = "verified"
+
+[[class]]
+name = "FluidPortComponent"
+category = "Fluids"
+world_registered = true
+own_gpu_columns = false
+owner = "fluids_component::port"
+disposition = "gameplay, no GPU row. A spring, a drain or a pump in the session's fluid world"
+target_contract = "Pulsar-Native#2446; plugins/vendor/fluids/README.md"
+test = "plugins/vendor/fluids/tests/pond.rs (a_pump_fills_the_tank_it_names_and_a_drain_empties_it)"
+status = "verified"
+
+[[class]]
+name = "FluidContainerComponent"
+category = "Fluids"
+world_registered = true
+own_gpu_columns = false
+owner = "fluids_component::container"
+disposition = "gameplay, no GPU row. A bucket or a tank: an account of the session's fluid world that scripts fill and pour"
+target_contract = "Pulsar-Native#2446; plugins/vendor/fluids/README.md"
+test = "plugins/vendor/fluids/tests/pond.rs; plugins/installed/tests/fluids.rs (a_blueprint_fills_a_bucket)"
+status = "verified"
+
+[[class]]
+name = "FluidSensorComponent"
+category = "Fluids"
+world_registered = true
+own_gpu_columns = false
+owner = "fluids_component::sensor"
+disposition = "gameplay, no GPU row. Reads the session's fluid world and raises submerged and surfaced on its object"
+target_contract = "Pulsar-Native#2446; plugins/vendor/fluids/README.md"
+test = "plugins/vendor/fluids/tests/pond.rs (a_sensor_tells_when_it_goes_under_and_surfaces)"
+status = "verified"
