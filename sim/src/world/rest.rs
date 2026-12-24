@@ -474,6 +474,10 @@ impl World {
         if !tile.links.is_empty() || tile.sheets[1..].iter().any(|sheet| !sheet.is_dry()) {
             return false;
         }
+        // What stands in it holds part of the level up: it sleeps as a tile.
+        if tile.sheets[0].sunk.is_some() {
+            return false;
+        }
         let sheet = &tile.sheets[0];
         let mut floor = no_floors();
         let (mut low, mut high, mut brim) = (SOLID, i32::MIN, SOLID);

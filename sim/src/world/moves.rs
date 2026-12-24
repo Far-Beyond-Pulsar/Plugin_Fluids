@@ -288,7 +288,7 @@ impl World {
 
     /// The sheet of a tile whose span in a column holds height `z`, else the
     /// nearest below it.
-    fn sheet_at(&self, slot: u32, cell: usize, z: i32) -> Option<usize> {
+    pub(super) fn sheet_at(&self, slot: u32, cell: usize, z: i32) -> Option<usize> {
         // A point on the ground may be a little under it.
         let slack = depth(self.settings.cell.metres());
         let sheets = &self.tile(slot).sheets;

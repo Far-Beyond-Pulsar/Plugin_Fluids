@@ -33,7 +33,7 @@ physics colliders today. A pond over ground that is still loading waits for it.
 
 Whatever floats or swims asks the engine's `pulsar_liquids`, which names no
 plugin. This one answers for its fluid world: how deep a point is, how the fluid
-there flows and what it weighs, caves included. Bodies do not push the fluid yet.
+there flows and what it weighs, caves included. The simulation makes room for solids (`World::displace`); physics bodies are not handed to it yet.
 
 ## Running beside the game
 

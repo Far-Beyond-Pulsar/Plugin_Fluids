@@ -7,6 +7,7 @@
 //! is zero at all times.
 
 mod blocks;
+mod displace;
 mod moves;
 mod rest;
 mod step;
@@ -14,6 +15,7 @@ mod surface;
 
 use std::collections::HashMap;
 
+pub use displace::{Hull, HullColumn};
 pub use moves::{ContainerId, End, Place, PortId, Sample};
 pub use surface::{Patch, Stamp, Style, Vertex};
 
@@ -130,6 +132,8 @@ pub struct World {
     bodies: Vec<Option<Body>>,
     containers: Vec<Option<Container>>,
     ports: Vec<Option<Port>>,
+    /// The squares whose tiles have solids in them.
+    displaced: Vec<TileKey>,
     ledger: Ledger,
     /// Whether any two fluids may meet. While not, nothing looks for mixtures.
     mixing: bool,
@@ -180,6 +184,7 @@ impl World {
             bodies: Vec::new(),
             containers: Vec::new(),
             ports: Vec::new(),
+            displaced: Vec::new(),
             ledger: Ledger::default(),
             mixing: false,
             only: None,

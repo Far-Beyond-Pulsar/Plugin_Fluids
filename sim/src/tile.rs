@@ -146,6 +146,9 @@ pub struct Sheet {
     /// The fluid of what is not `carried`.
     pub(crate) fluid: FluidId,
     pub(crate) carried: Vec<Carried>,
+    /// How deep solids stand in each column ([`crate::World::displace`]): the
+    /// surface is that much higher than the fluid alone would reach.
+    pub(crate) sunk: Option<Box<Ints>>,
     pub(crate) roofed: bool,
     /// The sheet each edge column meets in the next tile, or [`NONE`].
     pub(crate) meets: [[u8; N]; 4],
@@ -161,6 +164,7 @@ impl Sheet {
             depth: Box::new([0; CELLS]),
             fluid,
             carried: Vec::new(),
+            sunk: None,
             roofed: false,
             meets: [[NONE; N]; 4],
             flow: None,
@@ -197,10 +201,15 @@ impl Sheet {
         Gap::between(self.floor[a], self.ceiling[a], self.floor[b], self.ceiling[b])
     }
 
+    /// How deep solids stand in a column.
+    pub(crate) fn sunk(&self, cell: usize) -> i32 {
+        self.sunk.as_ref().map_or(0, |sunk| sunk[cell])
+    }
+
     /// The free surface of a column, or its ceiling when it is full.
     pub(crate) fn top(&self, cell: usize) -> i32 {
         self.floor[cell]
-            .saturating_add(self.depth[cell])
+            .saturating_add(self.depth[cell] + self.sunk(cell))
             .min(self.ceiling[cell])
     }
 

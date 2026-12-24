@@ -124,6 +124,9 @@ impl World {
             let step = &self.steps[usize::from(sheet.fluid.0)];
             let flow = sheet.flow.as_mut().expect("awake");
             kernel::surfaces(step, &sheet.floor, &sheet.ceiling, &sheet.depth, sheet.roofed, flow);
+            if let Some(sunk) = &sheet.sunk {
+                kernel::raise(sunk, flow);
+            }
         }
     }
 
@@ -209,6 +212,7 @@ impl World {
     fn head(&self, sheet: &Sheet, cell: usize) -> i32 {
         let step = self.consts(sheet.fluid);
         step.head(sheet.floor[cell], sheet.ceiling[cell], sheet.depth[cell])
+            .saturating_add(sheet.sunk(cell))
     }
 
     /// Which way fluid would run through a shut face, if enough would to be
