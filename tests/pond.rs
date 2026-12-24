@@ -68,6 +68,7 @@ inventory::submit! {
         sources: |world, out| {
             out.extend(world.query::<&HillsHere>().map(|(entity, hills)| PlacedSource {
                 id: entity.bits(),
+                of: None,
                 source: hills.0.clone(),
             }));
         },
