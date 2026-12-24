@@ -14,10 +14,11 @@ use editor_task_queue::TaskContext;
 use fluids_sim::{
     Amount, BodyId, BodySpec, ContainerId, Contents, End, FluidId, Place, PortId, Sample, Settings, Style, World,
 };
-use parking_lot::{Condvar, Mutex, MutexGuard};
+use parking_lot::{Condvar, Mutex, MutexGuard, RwLock};
 use pulsar_scenedb::Entity;
 
 use crate::ground::{Ground, Source};
+use crate::liquids::Squares;
 use crate::picture::{Painter, Picture};
 
 /// Events kept for a game that does not collect them.
@@ -102,6 +103,8 @@ pub struct Simulation {
     painter: Painter,
     /// A step failed halfway: the world is made again before the next.
     broken: bool,
+    /// Times the world was made again: its revisions start over.
+    rebuilt: u32,
     failures: u32,
 }
 
@@ -114,6 +117,7 @@ impl Default for Simulation {
             containers: HashMap::new(),
             painter: Painter::default(),
             broken: false,
+            rebuilt: 0,
             failures: 0,
         }
     }
@@ -251,6 +255,7 @@ impl Simulation {
         }
         self.connect();
         self.broken = false;
+        self.rebuilt += 1;
     }
 
     /// Tells what containers hold and sensors see.
@@ -307,6 +312,8 @@ pub struct Shared {
     crossings: Mutex<Vec<Crossing>>,
     /// The surface to draw from now on, if it changed.
     picture: Mutex<Option<Picture>>,
+    /// Where there is fluid at all, as of the last frame.
+    squares: RwLock<Squares>,
     /// Frames the fluid thread is done with.
     done: Mutex<u64>,
     finished: Condvar,
@@ -392,6 +399,30 @@ impl Shared {
         result.ok()
     }
 
+    /// Reads the fluid world as the last step left it. None while it is not
+    /// whole.
+    pub(crate) fn look<R>(&self, read: impl FnOnce(&World) -> R) -> Option<R> {
+        let simulation = self.simulation.lock();
+        let result = (!simulation.broken).then(|| read(&simulation.world));
+        MutexGuard::unlock_fair(simulation);
+        result
+    }
+
+    pub(crate) fn squares<R>(&self, read: impl FnOnce(&Squares) -> R) -> R {
+        read(&self.squares.read())
+    }
+
+    /// Notes where there is fluid now.
+    fn survey(&self) {
+        let now = {
+            let simulation = self.simulation.lock();
+            self.squares.read().since(simulation.rebuilt, &simulation.world)
+        };
+        if let Some(now) = now {
+            *self.squares.write() = now;
+        }
+    }
+
     /// Moves up to `amount` and returns what moved. An error when an end is
     /// not there.
     pub fn transfer(&self, from: Point, to: Point, amount: Amount) -> Result<Contents, String> {
@@ -474,6 +505,7 @@ pub fn run(shared: &Shared, draws: bool, ctx: &TaskContext) {
                 break;
             }
         }
+        shared.survey();
         if draws {
             shared.paint(now);
         }

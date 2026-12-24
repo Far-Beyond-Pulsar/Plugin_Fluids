@@ -14,6 +14,7 @@ use helio_water_api::LiveSurface;
 use pulsar_component_lifecycle::SessionKind;
 use pulsar_events::gamma::{Channel, SubscribeOptions};
 use pulsar_events::{EventHub, FlushPoint};
+use pulsar_liquids::{Liquid, Liquids};
 use pulsar_scene_model::attachments::{self, NewInstance};
 use pulsar_scene_model::hierarchy_transform::world_matrix_of;
 use pulsar_scene_model::world_ext::SceneWorldExt;
@@ -552,4 +553,51 @@ fn a_level_can_show_its_fluids_as_blocks() {
     // The rest are the feet of sides on the ground.
     assert!(whole.count() * 2 > heights.len() && heights.len() > 3, "{heights:?}");
     level.assert_exact();
+}
+
+/// What a floating body asks, without naming this plugin.
+#[test]
+fn whatever_floats_is_told_how_deep_it_is_and_how_the_water_flows() {
+    let mut level = Level::new();
+    assert!(Liquids::of(&level.world).is_empty(), "no fluid is in play");
+    let pond = level.pond();
+    level.play(0.2);
+    let waters = Liquids::of(&level.world);
+    let wet = waters.at(DVec3::new(16.0, -1.25, 16.0)).expect("it is in the pond");
+    assert_eq!(wet.liquid, Liquid::named("water"));
+    assert_eq!((wet.depth, wet.room, wet.density), (0.75, 0.75, 1000.0));
+    assert_eq!((wet.up, wet.flow), (DVec3::Y, DVec3::ZERO));
+    // In the air over it, beside it, and in the ground under it.
+    let over = waters.at(DVec3::new(16.0, 0.5, 16.0)).expect("the pond is under it");
+    assert_eq!(over.depth, -1.0);
+    assert_eq!(waters.at(DVec3::new(3.0, -0.6, 3.0)), None);
+    assert_eq!(waters.at(DVec3::new(16.0, -5.0, 16.0)), None);
+    // One far away is told without asking the fluid world.
+    assert!(waters.is_near(DVec3::new(16.0, 0.0, 16.0), 0.5));
+    assert!(waters.is_near(DVec3::new(60.0, 0.0, 16.0), 1.0e12));
+    assert!(!waters.is_near(DVec3::new(60.0, 0.0, 16.0), 1.0));
+
+    // The channel lets it out: it flows along, and gets where there was none.
+    for metre in 21..=40 {
+        level.ground.dig(f64::from(metre));
+        level.play(0.1);
+    }
+    level.play(4.0);
+    let waters = Liquids::of(&level.world);
+    let flowing = waters.at(DVec3::new(30.0, -2.9, 16.0)).expect("the channel has water");
+    assert!(
+        flowing.flow.x > 0.5 && flowing.flow.x > 4.0 * flowing.flow.z.abs(),
+        "{flowing:?}"
+    );
+    assert!(waters.is_near(DVec3::new(41.0, -6.0, 16.0), 1.0));
+
+    // The next level has none of it, and still has a fluid world.
+    level.bucket(1.0);
+    level.world.despawn(pond);
+    level.play(0.1);
+    session::level_ended(&mut level.world, level.state.scope_mut());
+    level.play(0.1);
+    let waters = Liquids::of(&level.world);
+    assert!(!waters.is_empty() && !waters.is_near(DVec3::new(41.0, -6.0, 16.0), 1.0));
+    assert_eq!(waters.at(DVec3::new(60.0, -5.0, 16.0)), None);
 }

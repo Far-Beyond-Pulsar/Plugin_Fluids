@@ -241,6 +241,10 @@ impl Drop for FluidSession {
 pub(crate) struct FluidLink(Arc<Shared>);
 
 impl FluidLink {
+    pub fn shared(&self) -> &Arc<Shared> {
+        &self.0
+    }
+
     pub fn of(world: &World, instance: Entity) -> Result<&Shared, String> {
         world
             .get::<Self>(instance)
