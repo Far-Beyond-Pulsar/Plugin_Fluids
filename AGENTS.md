@@ -1,6 +1,6 @@
 # Plugin_Fluids
 
-`pulsar.fluids`: fluids (water, air, clouds, smoke) as one conserved state: the fluid world, the gameplay components and the renderer feature that shows them.
+`pulsar.fluids`: liquids as one conserved state: the fluid world and the gameplay components. It has no renderer feature: the water plugin draws its surface (`README.md`, "Drawing it").
 Pulsar-Native vendors this repository at `plugins/vendor/fluids`; it builds only
 inside a Pulsar-Native checkout (see `README.md`).
 
