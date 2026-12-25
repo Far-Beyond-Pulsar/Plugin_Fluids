@@ -1,0 +1,10 @@
+# fluids plugin translations - zh-CN
+
+# Property categories (keyed by the English text)
+"Container": "容器"
+"Fluid": "流体"
+"Port": "端口"
+"Sensor": "传感器"
+
+Fluids.World.AsBlocks: "以方块显示流体"
+Fluids.World.Section: "流体"

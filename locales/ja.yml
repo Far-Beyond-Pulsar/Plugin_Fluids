@@ -1,0 +1,10 @@
+# fluids plugin translations - ja
+
+# Property categories (keyed by the English text)
+"Container": "コンテナ"
+"Fluid": "流体"
+"Port": "ポート"
+"Sensor": "センサー"
+
+Fluids.World.AsBlocks: "流体をブロックで表示"
+Fluids.World.Section: "流体"
