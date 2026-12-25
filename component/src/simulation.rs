@@ -12,7 +12,8 @@ use std::time::Instant;
 
 use editor_task_queue::TaskContext;
 use fluids_sim::{
-    Amount, BodyId, BodySpec, ContainerId, Contents, End, FluidId, Hull, Place, PortId, Sample, Settings, Style, World,
+    Amount, BodyId, BodySpec, ContainerId, Contents, End, FluidId, Hull, Place, PortId, Sample, Saved, Settings, Style,
+    World,
 };
 use parking_lot::{Condvar, Mutex, MutexGuard, RwLock};
 use pulsar_liquids::Solid;
@@ -20,6 +21,7 @@ use pulsar_scenedb::Entity;
 
 use crate::ground::{Ground, Source};
 use crate::hulls::hull;
+use crate::kept::{self, Part, State};
 use crate::liquids::Squares;
 use crate::picture::{Painter, Picture};
 
@@ -28,6 +30,9 @@ const MOST_EVENTS: usize = 10_000;
 /// Metres above the surface a sensor surfaces at. It goes under at the
 /// surface itself: a ripple is not an event.
 const SURFACED: f64 = 0.02;
+/// Metres a saved body may be off its component and still be its own: a place
+/// is worked out again when the level loads.
+const SAME_PLACE: f64 = 1.0e-3;
 /// Failures after which the fluid stays still.
 const MOST_FAILURES: u32 = 3;
 
@@ -47,7 +52,7 @@ pub enum Thing {
         owner: Entity,
         capacity: Amount,
         /// What it holds when it is placed.
-        start: (FluidId, Amount),
+        holds: Contents,
     },
     Sensor {
         owner: Entity,
@@ -102,6 +107,9 @@ pub struct Simulation {
     things: BTreeMap<u64, (Entity, Thing, Placed)>,
     /// The container on an object.
     containers: HashMap<Entity, ContainerId>,
+    /// Bodies that came back with a saved game, until their components claim
+    /// them.
+    unclaimed: Vec<BodyId>,
     /// What floats or stands in the fluid.
     hulls: Vec<Hull>,
     painter: Painter,
@@ -119,6 +127,7 @@ impl Default for Simulation {
             ground: Ground::default(),
             things: BTreeMap::new(),
             containers: HashMap::new(),
+            unclaimed: Vec::new(),
             hulls: Vec::new(),
             painter: Painter::default(),
             broken: false,
@@ -130,6 +139,24 @@ impl Default for Simulation {
 
 fn new_world() -> World {
     World::new(Settings::default(), crate::fluids::all())
+}
+
+fn is_same(a: &BodySpec, b: &BodySpec) -> bool {
+    let metres = |spec: &BodySpec| {
+        [
+            spec.min[0],
+            spec.min[1],
+            spec.max[0],
+            spec.max[1],
+            spec.bottom,
+            spec.level,
+        ]
+    };
+    (a.fluid, a.endless) == (b.fluid, b.endless)
+        && metres(a)
+            .iter()
+            .zip(metres(b))
+            .all(|(a, b)| (a - b).abs() <= SAME_PLACE)
 }
 
 impl Simulation {
@@ -183,15 +210,26 @@ impl Simulation {
     /// known.
     fn place(&mut self, id: Entity, thing: Thing, holds: Option<Contents>) {
         let placed = match &thing {
-            Thing::Body(spec) => Placed::Body(self.world.add_body(spec.clone(), &self.ground)),
+            Thing::Body(spec) => {
+                let is_its = |id: &BodyId| self.world.spec(*id).is_some_and(|saved| is_same(saved, spec));
+                let body = match self.unclaimed.iter().position(is_its) {
+                    Some(saved) => self.unclaimed.swap_remove(saved),
+                    None => self.world.add_body(spec.clone(), &self.ground),
+                };
+                Placed::Body(body)
+            }
             // `connect` opens it.
             Thing::Port { .. } => {
                 let nowhere = End::Outside(FluidId(0));
                 Placed::Port(self.world.add_port(nowhere, nowhere, 0.0))
             }
-            Thing::Container { capacity, start, .. } => {
+            Thing::Container {
+                capacity,
+                holds: at_first,
+                ..
+            } => {
                 let container = self.world.add_container(*capacity);
-                for (fluid, amount) in holds.unwrap_or_else(|| Contents::of(start.0, start.1)).parts() {
+                for (fluid, amount) in holds.unwrap_or_else(|| at_first.clone()).parts() {
                     self.world
                         .transfer(End::Outside(fluid), End::Container(container), amount, &self.ground);
                 }
@@ -253,10 +291,16 @@ impl Simulation {
         self.world.advance(seconds, &self.ground);
     }
 
-    /// Makes the fluid world again: bodies full and nothing flowing, and
-    /// containers with what they held.
-    fn rebuild(&mut self) {
+    /// Makes the fluid world again, as it was `saved` or with its bodies full
+    /// and nothing flowing. Containers have what they held.
+    fn rebuild(&mut self, saved: Option<Saved>) {
         let old = std::mem::replace(&mut self.world, new_world());
+        self.unclaimed.clear();
+        if let Some(saved) = saved {
+            let ids = self.world.restore(saved, &self.ground).into_values();
+            // They claim theirs in the order they were made in.
+            self.unclaimed.extend(ids);
+        }
         self.painter = Painter::new(self.painter.style);
         for (id, thing, placed) in std::mem::take(&mut self.things).into_values() {
             let holds = match placed {
@@ -270,15 +314,36 @@ impl Simulation {
         self.rebuilt += 1;
     }
 
+    /// The world's parts for a saved game, those of `before` where nothing
+    /// changed.
+    pub(crate) fn parts(&self, before: &BTreeMap<Part, State>) -> BTreeMap<Part, State> {
+        kept::parts(&self.world, self.rebuilt, before)
+    }
+
     /// Tells what containers hold and sensors see.
-    fn read(&mut self, readings: &mut HashMap<Entity, Reading>, mut crossed: impl FnMut(Crossing)) {
-        readings.clear();
+    fn read(
+        &mut self,
+        readings: &mut HashMap<Entity, Reading>,
+        poured: &mut HashMap<Entity, Contents>,
+        mut crossed: impl FnMut(Crossing),
+    ) {
+        let before = std::mem::take(readings);
         for (id, thing, placed) in self.things.values_mut() {
             let reading = match (thing, placed) {
-                (Thing::Container { capacity, .. }, Placed::Container(container)) => Reading::Container {
-                    capacity: *capacity,
-                    contents: self.world.container(*container).cloned().unwrap_or_default(),
-                },
+                (Thing::Container { capacity, holds, .. }, Placed::Container(container)) => {
+                    let contents = self.world.container(*container).cloned().unwrap_or_default();
+                    let was = match before.get(id) {
+                        Some(Reading::Container { contents, .. }) => contents,
+                        _ => holds,
+                    };
+                    if *was != contents {
+                        poured.insert(*id, contents.clone());
+                    }
+                    Reading::Container {
+                        capacity: *capacity,
+                        contents,
+                    }
+                }
                 (Thing::Sensor { owner, at }, Placed::Sensor { under }) => {
                     let sample = self.world.sample(*at);
                     let depth = sample.as_ref().map_or(f64::NEG_INFINITY, |sample| sample.under);
@@ -302,6 +367,11 @@ impl Simulation {
 
 #[derive(Default)]
 struct Inbox {
+    /// The world as it was saved, to begin with.
+    saved: Option<Saved>,
+    /// Every component there is of the level has been placed: what was saved
+    /// of others goes.
+    all_placed: bool,
     changes: Vec<(Entity, Option<Thing>)>,
     sources: Option<Vec<Source>>,
     solids: Option<Vec<Solid>>,
@@ -320,8 +390,10 @@ pub struct Shared {
     inbox: Mutex<Inbox>,
     wake: Condvar,
     simulation: Mutex<Simulation>,
-    /// These three are taken last, and only for a moment.
+    /// These four are taken last, and only for a moment.
     readings: Mutex<HashMap<Entity, Reading>>,
+    /// What containers hold now, of those whose components do not say so yet.
+    poured: Mutex<HashMap<Entity, Contents>>,
     crossings: Mutex<Vec<Crossing>>,
     /// The surface to draw from now on, if it changed.
     picture: Mutex<Option<Picture>>,
@@ -343,6 +415,16 @@ impl Shared {
     /// Places, changes or takes away what a component puts in the world.
     pub fn change(&self, id: Entity, thing: Option<Thing>) {
         self.inbox.lock().changes.push((id, thing));
+    }
+
+    /// Begins with the world as it was saved. The components there are of the
+    /// level are placed before [`Self::all_placed`].
+    pub(crate) fn restore(&self, saved: Saved) {
+        self.inbox.lock().saved = Some(saved);
+    }
+
+    pub(crate) fn all_placed(&self) {
+        self.inbox.lock().all_placed = true;
     }
 
     pub fn set_sources(&self, sources: Vec<Source>) {
@@ -387,26 +469,35 @@ impl Shared {
         if simulation.failures >= MOST_FAILURES {
             return None;
         }
-        let (changes, sources, solids) = {
+        let (saved, all_placed, changes, sources, solids) = {
             let mut inbox = self.inbox.lock();
             (
+                inbox.saved.take(),
+                std::mem::take(&mut inbox.all_placed),
                 std::mem::take(&mut inbox.changes),
                 inbox.sources.take(),
                 inbox.solids.take(),
             )
         };
         let result = catch_unwind(AssertUnwindSafe(|| {
-            if simulation.broken {
-                simulation.rebuild();
+            if simulation.broken || saved.is_some() {
+                simulation.rebuild(saved);
             }
             simulation.take_in(changes, sources);
+            if all_placed {
+                for body in std::mem::take(&mut simulation.unclaimed) {
+                    simulation.world.remove_body(body);
+                }
+            }
             if let Some(solids) = solids {
                 let cell = simulation.world.settings().cell.metres();
                 simulation.hulls = solids.iter().map(|solid| hull(solid, cell)).collect();
             }
             let result = work(&mut simulation);
             let mut crossings = self.crossings.lock();
-            simulation.read(&mut self.readings.lock(), |crossing| crossings.push(crossing));
+            simulation.read(&mut self.readings.lock(), &mut self.poured.lock(), |crossing| {
+                crossings.push(crossing);
+            });
             let extra = crossings.len().saturating_sub(MOST_EVENTS);
             crossings.drain(..extra);
             result
@@ -471,6 +562,12 @@ impl Shared {
         })
     }
 
+    /// The containers whose contents changed since the last call, and what
+    /// they hold.
+    pub(crate) fn poured(&self) -> HashMap<Entity, Contents> {
+        std::mem::take(&mut self.poured.lock())
+    }
+
     pub fn crossings(&self) -> Vec<Crossing> {
         std::mem::take(&mut self.crossings.lock())
     }
@@ -496,7 +593,7 @@ impl Shared {
         self.with(|simulation| {
             simulation.ground = Ground::default();
             simulation.hulls.clear();
-            simulation.rebuild();
+            simulation.rebuild(None);
         });
     }
 }

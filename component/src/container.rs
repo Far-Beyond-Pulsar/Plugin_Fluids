@@ -1,5 +1,7 @@
 //! Buckets, tanks and bottles: fluid carried outside the ground.
 
+use std::collections::BTreeMap;
+
 use engine_class_derive::{engine_class, world_component};
 use fluids_sim::{Amount, Contents, Place};
 use glam::Vec3;
@@ -11,8 +13,8 @@ use crate::session::{FluidLink, InFluid, Scene};
 use crate::simulation::{Point, Reading, Thing};
 
 /// Holds fluid. Scripts fill it and pour it out, and ports on its object, or
-/// aimed at it, use it instead of the ground. It keeps what it holds while it
-/// is in play, wherever it goes.
+/// aimed at it, use it instead of the ground. It keeps what it holds wherever
+/// it goes, and in a saved game.
 #[engine_class(category = "Fluids", clone, debug, serialize, deserialize)]
 #[category("Container", category_color = "#3BA7D9")]
 #[serde(default)]
@@ -30,6 +32,11 @@ pub struct FluidContainerComponent {
     /// Metres around a point it scoops from and pours over.
     #[property(min = 0.0, max = 50.0, step = 0.1, category = "Container")]
     pub mouth_radius: f32,
+    /// What it holds now, by the fluid's name, in the fluid world's own units
+    /// ([`Amount`]). None before play: it holds what it starts with. The
+    /// session writes it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub holds: Option<BTreeMap<String, i64>>,
 }
 
 impl Default for FluidContainerComponent {
@@ -40,6 +47,7 @@ impl Default for FluidContainerComponent {
             start_litres: 0.0,
             fluid: fluids::DEFAULT.into(),
             mouth_radius: 0.5,
+            holds: None,
         }
     }
 }
@@ -51,12 +59,30 @@ fn litres(litres: f32) -> Amount {
 #[world_component]
 impl FluidContainerComponent {}
 
+impl FluidContainerComponent {
+    pub(crate) fn hold(&mut self, contents: &Contents) {
+        let parts = contents.parts();
+        self.holds = Some(parts.map(|(fluid, amount)| (fluids::name(fluid), amount.0)).collect());
+    }
+
+    fn holds(&self) -> Result<Contents, String> {
+        let Some(holds) = &self.holds else {
+            return Ok(Contents::of(fluids::named(&self.fluid)?, litres(self.start_litres)));
+        };
+        let mut contents = Contents::default();
+        for (fluid, amount) in holds {
+            contents.add(fluids::known(fluid), Amount((*amount).max(0)));
+        }
+        Ok(contents)
+    }
+}
+
 impl InFluid for FluidContainerComponent {
     fn thing(&self, scene: &mut Scene<'_>) -> Result<Thing, String> {
         Ok(Thing::Container {
             owner: scene.owner,
             capacity: litres(self.capacity_litres),
-            start: (fluids::named(&self.fluid)?, litres(self.start_litres)),
+            holds: self.holds()?,
         })
     }
 }

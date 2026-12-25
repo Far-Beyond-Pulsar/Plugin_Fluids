@@ -46,6 +46,24 @@ waits for the step under way, at most. So does a body in fluid or right over it,
 the physics thread; one with no fluid under it is told so without waiting. The next level starts without this
 one's water; a container that outlives the level keeps what it holds.
 
+## Saving it
+
+What is not as the level made it is saved with the game, kept by a server that
+keeps its world, and there again when a player comes back to a level: water on
+its way, where it settled, how full a pond is, and what containers hold. A pond
+nobody touched is not in a save, however large.
+
+Before a save the session writes the fluid into the scene
+(`fluids_component::kept`): objects named "Fluid state", each with a
+`FluidStateComponent` for 4 x 4 squares, of which only those that changed are
+written again. A container's contents are in its own component, so they go
+wherever its object goes. The next session begins with the fluid of the save,
+and each Fluid Body takes back the one that was made from the same values. One
+that the level has elsewhere by then, or with another size, is full again.
+
+It is a frame or two after the level before the water is there, when physics
+has made the ground it lies on.
+
 ## Drawing it
 
 After its steps the fluid thread makes triangles of the surface, a few for
@@ -78,8 +96,9 @@ its whole box, and the ground hides what lies under it (`fluids_component::at_re
 ## State
 
 Phase F1 (pond and bucket) is built and was tried in the editor on an RTX 3060, in a
-mesh and in a voxel level. Phase F2 (looks right) is in progress. Not saved with a game
-yet: what flowed, and what containers hold.
+mesh and in a voxel level. Phase F2 (looks right) is built. Phase F3 (whole world) is in progress: fluids are
+saved with a game. Not yet: players on other machines see their own water, and
+not the server's; seas and planets.
 
 | Crate | Path | What |
 |---|---|---|
@@ -97,5 +116,6 @@ cargo run --release -p fluids_sim --example throughput     what a step costs
 cargo run --release -p fluids_sim --example surface        what the triangles cost
 just test-crate fluids_plugin
 cargo test -p installed_plugins --test fluids          with physics and a Blueprint
+cargo test -p installed_plugins --test fluids_saved    saved games, levels left, a kept world
 cargo test -p installed_plugins --test fluids_render   the picture, on any GPU
 ```

@@ -1,13 +1,16 @@
 //! What the fluids plugin registers for a game and the editor.
 
 use engine_backend::scene::class_spec::ActorTable;
-use engine_backend::scene::game_hooks::LevelEndRegistration;
+use engine_backend::scene::game_hooks::{BeforeSaveRegistration, LevelEndRegistration};
 use engine_backend::scene::{ClassSpec, ComponentsBuilder};
 use fluids_component::at_rest::BodiesAtRest;
 use fluids_component::{
-    FluidBodyComponent, FluidContainerComponent, FluidPortComponent, FluidSensorComponent, events, session,
+    FluidBodyComponent, FluidContainerComponent, FluidPortComponent, FluidSensorComponent, FluidStateComponent, events,
+    session,
 };
-use pulsar_world_registry::{ComponentEventRegistration, SceneSubsystemRegistration, System, systems::COMPONENTS};
+use pulsar_world_registry::{
+    ComponentEventRegistration, Presentation, SceneSubsystemRegistration, System, systems::COMPONENTS,
+};
 
 /// Hands the frame's changes to the fluid world, and its events to the game:
 /// after physics and the scripts moved things. The surface it leaves is drawn
@@ -51,6 +54,11 @@ pub(crate) fn build(p: &mut pulsar_plugins::PluginBuilder) {
         .class::<FluidSensorComponent>(ClassSpec {
             actor: Some(ActorTable::of_world::<FluidSensorComponent>()),
             ..ClassSpec::default()
+        })
+        // What a saved game keeps of the fluid. The session makes these.
+        .class::<FluidStateComponent>(ClassSpec {
+            presentation: Presentation::Internal,
+            ..ClassSpec::default()
         });
 
     // While a level is edited, its bodies are seen at rest.
@@ -73,6 +81,11 @@ pub(crate) fn build(p: &mut pulsar_plugins::PluginBuilder) {
         origin: p.origin(),
         name: "fluids.level",
         level_ended: session::level_ended,
+    });
+    p.add(BeforeSaveRegistration {
+        origin: p.origin(),
+        name: "fluids.state",
+        before_save: session::before_save,
     });
 }
 

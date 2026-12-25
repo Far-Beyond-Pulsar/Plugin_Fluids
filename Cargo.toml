@@ -36,6 +36,7 @@ pulsar_events = { workspace = true }
 pulsar_scenedb = { workspace = true }
 pulsar_scene_model = { workspace = true }
 pulsar_solids = { workspace = true }
+serde = { workspace = true }
 serde_json = { workspace = true }
 
 [lints]

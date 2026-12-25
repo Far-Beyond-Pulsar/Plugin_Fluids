@@ -14,7 +14,7 @@ use crate::units::{Amount, HEIGHT_LIMIT};
 
 /// A body of a world.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct BodyId(pub(crate) u32);
+pub struct BodyId(pub u32);
 
 /// What a body is made from: fluid standing at `level` in every column of a
 /// box, over whatever ground is there.

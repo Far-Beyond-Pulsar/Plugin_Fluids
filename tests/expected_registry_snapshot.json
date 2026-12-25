@@ -621,6 +621,11 @@
           }
         }
       ]
+    },
+    {
+      "name": "FluidStateComponent",
+      "properties": [],
+      "methods": []
     }
   ]
 }

@@ -20,7 +20,7 @@ pub use displace::{Hull, HullColumn};
 pub use moves::{ContainerId, End, Place, PortId, Sample};
 pub use surface::{Patch, Stamp, Style, Vertex};
 
-use crate::body::{Body, BodyId, Rest};
+use crate::body::{Body, BodyId, BodySpec, Rest};
 use crate::contents::Contents;
 use crate::fluid::{FluidId, Fluids};
 use crate::kernel::{N, Step};
@@ -331,7 +331,12 @@ impl World {
         self.by_key.get(&key).map(|&slot| TileView { tile: self.tile(slot) })
     }
 
-    /// The resting squares of a body and its level.
+    /// What a body was made from.
+    pub fn spec(&self, body: BodyId) -> Option<&BodySpec> {
+        self.body(body).map(|body| &body.spec)
+    }
+
+    /// The resting squares of a body.
     pub fn squares(&self, body: BodyId) -> impl Iterator<Item = TileKey> + '_ {
         self.body(body)
             .into_iter()

@@ -7,7 +7,7 @@ name = "Fluids"
 description = "Ponds that flow when something disturbs them, buckets, pumps and springs: one world of exact amounts over whatever is solid in the level"
 enabled_by_default = true
 provides = [
-  { id = "pulsar.fluids.classes", kind = "class", members = ["FluidBodyComponent", "FluidPortComponent", "FluidContainerComponent", "FluidSensorComponent"], version = 1 },
+  { id = "pulsar.fluids.classes", kind = "class", members = ["FluidBodyComponent", "FluidPortComponent", "FluidContainerComponent", "FluidSensorComponent", "FluidStateComponent"], version = 1 },
 ]
 requires = [
   # Whoever draws the surface. Without it the fluids are there, unseen.

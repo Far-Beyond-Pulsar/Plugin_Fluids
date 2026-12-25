@@ -20,7 +20,7 @@ fn scripts_see_what_they_did() {
         .filter(|registration| registration.origin == env!("CARGO_PKG_NAME"))
         .map(|registration| registration.class_name)
         .collect();
-    assert_eq!(own.len(), 4, "{own:?}");
+    assert_eq!(own.len(), 5, "{own:?}");
     let mut now = metadata_snapshot_json();
     now["classes"]
         .as_array_mut()

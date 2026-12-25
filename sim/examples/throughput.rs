@@ -4,7 +4,8 @@
 //! 0.25 m, stepped with sleeping off: a dam break over a rough bed; still
 //! water; the same with every third 8 m square over a flooded cave; and the
 //! dam break with two fluids in every column. Then what it takes to read the
-//! fluid at a point, as what floats does for each of its cells.
+//! fluid at a point, as what floats does for each of its cells, and to copy all
+//! of it for a saved game and write that down.
 
 use std::time::Instant;
 
@@ -102,6 +103,20 @@ fn measure(name: &str, high: f64, caves: bool, mixed: bool) {
         "{name}: {rate:.1} M column-steps/s; 100,000 columns at 30 Hz take {:.1}% of a core; {read:.0} ns to read a point ({wet} wet) ({:?})",
         3.0 / rate * 100.0,
         world.stats()
+    );
+    let start = Instant::now();
+    let saved = world.saved();
+    let copied = start.elapsed();
+    let mut bytes = Vec::new();
+    for square in saved.squares.values() {
+        square.write(&mut bytes);
+    }
+    let squares = saved.squares.len();
+    println!(
+        "    saved: a square in {:.1} us to copy, {:.1} us to write as {} bytes",
+        copied.as_secs_f64() * 1.0e6 / squares as f64,
+        (start.elapsed() - copied).as_secs_f64() * 1.0e6 / squares as f64,
+        bytes.len() / squares
     );
 }
 
