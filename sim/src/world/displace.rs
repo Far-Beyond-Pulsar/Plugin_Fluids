@@ -50,6 +50,7 @@ impl World {
         }
         let mut stands: Vec<(Cell, i32, i32)> = Vec::new();
         for hull in hulls {
+            self.look_under(hull, terrain);
             self.measure(hull, &mut stands);
         }
         let mut sunk: HashMap<(u32, usize), Box<Ints>> = HashMap::new();

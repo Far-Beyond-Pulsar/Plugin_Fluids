@@ -322,10 +322,11 @@ impl World {
 
     fn take_at(&mut self, place: Place, amount: Amount, terrain: &dyn Terrain) -> Contents {
         let columns = self.columns(place);
+        self.look_at(columns.iter().map(|column| column.key), terrain);
         let per_depth = self.limits.amount_per_depth;
         if let Some(id) = self.still_body(&columns, amount) {
             let body = self.body_mut(id).expect("found above");
-            if body.spec.endless {
+            if body.spec.is_endless() {
                 body.contents.add(body.spec.fluid, -amount);
                 return Contents::of(body.spec.fluid, amount);
             }
@@ -374,6 +375,7 @@ impl World {
 
     fn give_at(&mut self, place: Place, mut contents: Contents, terrain: &dyn Terrain) -> Contents {
         let columns = self.columns(place);
+        self.look_at(columns.iter().map(|column| column.key), terrain);
         let per_depth = self.limits.amount_per_depth;
         if let Some(id) = self.still_body(&columns, contents.total()) {
             contents.parts().for_each(|part| self.meet(part.0));
@@ -467,11 +469,18 @@ impl World {
             let fluid = body
                 .contents
                 .main()
-                .filter(|_| !body.spec.endless)
+                .filter(|_| !body.spec.is_endless())
                 .unwrap_or(body.spec.fluid);
             return (body.level > floor).then(|| made(fluid, floor, body.level, [0.0; 2]));
         }
-        let slot = *self.by_key.get(&column.key)?;
+        let Some(&slot) = self.by_key.get(&column.key) else {
+            let sea = self.unseen_sea(column.key, [column.i, column.j])?;
+            return Some(Sample {
+                floor: f64::NEG_INFINITY,
+                depth: f64::INFINITY,
+                ..made(sea.spec.fluid, 0, sea.level, [0.0; 2])
+            });
+        };
         let cell = at(column.i, column.j);
         let sheet = &self.tile(slot).sheets[self.sheet_at(slot, cell, z)?];
         // Under a solid that sits on the ground there is no fluid, but it stands in it.

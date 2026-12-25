@@ -18,7 +18,7 @@ fn main() {
             },
             bottom: -100.0,
             level: 3.0,
-            endless: false,
+            supply: Supply::Own,
         },
         &ground,
     );

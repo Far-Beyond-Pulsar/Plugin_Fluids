@@ -13,7 +13,7 @@
 use std::collections::BTreeMap;
 
 use crate::area::Area;
-use crate::body::{BodyId, BodySpec, Rest, Stage};
+use crate::body::{BodyId, BodySpec, Rest, Stage, Supply};
 use crate::contents::Contents;
 use crate::fluid::FluidId;
 use crate::grid::{Ball, BallId, Land};
@@ -456,7 +456,12 @@ impl Standing {
         let mut out = Writer(out);
         let spec = &self.spec;
         let round = matches!(spec.area, Area::Round { .. });
-        out.byte(u8::from(self.found) | u8::from(spec.endless) << 1 | u8::from(round) << 2);
+        out.byte(
+            u8::from(self.found)
+                | u8::from(spec.supply == Supply::Endless) << 1
+                | u8::from(round) << 2
+                | u8::from(spec.is_sea()) << 3,
+        );
         out.count(usize::from(spec.fluid.0));
         let mut metres = |parts: &[f64]| parts.iter().for_each(|part| out.0.extend(part.to_le_bytes()));
         match &spec.area {
@@ -486,10 +491,19 @@ impl Standing {
         let mut from = Reader(bytes);
         let flags = from.byte()?;
         let fluid = from.fluid()?;
-        let mut metres = || Some(f64::from_le_bytes(from.bytes()?)).filter(|value| value.abs() <= FARTHEST);
+        let supply = match (flags & 2 != 0, flags & 8 != 0) {
+            (false, false) => Supply::Own,
+            (true, false) => Supply::Endless,
+            (false, true) => Supply::Sea,
+            (true, true) => return None,
+        };
+        let is_sea = supply == Supply::Sea;
+        let mut number = || Some(f64::from_le_bytes(from.bytes()?)).filter(|value| !value.is_nan());
+        // A sea has no end, and nobody walks over all of it.
+        let mut end = || number().filter(|value| is_sea || value.abs() <= FARTHEST);
         let mut area = if flags & 4 == 0 {
-            let [x0, y0, x1, y1] = [metres()?, metres()?, metres()?, metres()?];
-            if (x1 - x0).max(y1 - y0) > WIDEST {
+            let [x0, y0, x1, y1] = [end()?, end()?, end()?, end()?];
+            if !is_sea && (x1 - x0).max(y1 - y0) > WIDEST {
                 return None;
             }
             Area::Flat {
@@ -497,11 +511,11 @@ impl Standing {
                 max: [x1, y1],
             }
         } else {
-            let middle = [metres()?, metres()?, metres()?];
-            let along = [metres()?, metres()?, metres()?];
-            let half = [metres()?, metres()?];
+            let middle = [end()?, end()?, end()?];
+            let along = [end()?, end()?, end()?];
+            let half = [end()?, end()?];
             let is_way = |way: [f64; 3]| (way.iter().map(|part| part * part).sum::<f64>() - 1.0).abs() < 1.0e-6;
-            if half[0].max(half[1]) > WIDEST / 2.0 || !is_way(middle) || !is_way(along) {
+            if (!is_sea && half[0].max(half[1]) > WIDEST / 2.0) || !is_way(middle) || !is_way(along) {
                 return None;
             }
             Area::Round {
@@ -511,6 +525,7 @@ impl Standing {
                 half,
             }
         };
+        let mut metres = || number().filter(|value| value.abs() <= FARTHEST);
         let (bottom, level) = (metres()?, metres()?);
         if let Area::Round { ball, .. } = &mut area {
             *ball = BallId(from.count(BallId::END as usize - 1)? as u32);
@@ -520,14 +535,14 @@ impl Standing {
             area,
             bottom,
             level,
-            endless: flags & 2 != 0,
+            supply,
         };
         let level = i32::try_from(from.number()?).ok()?;
         let mut contents = Contents::default();
         for _ in 0..from.count(MOST_FLUIDS)? {
             let (fluid, amount) = (from.fluid()?, Amount(from.number()?));
             // Only an endless body can owe.
-            if amount.0 < 0 && !spec.endless {
+            if amount.0 < 0 && !spec.is_endless() {
                 return None;
             }
             contents.add(fluid, amount);

@@ -12,6 +12,7 @@ mod follow;
 mod moves;
 mod rest;
 mod save;
+mod sea;
 mod step;
 mod surface;
 
@@ -45,6 +46,8 @@ pub struct Settings {
     /// Metres. A drop from a body at rest that makes tiles of its edge.
     /// Smaller drops only move fluid in or out of the body.
     pub disturb: f64,
+    /// Metres. The same of an endless body, which has waves of its own.
+    pub swell: f64,
     /// m^2/s. Flow below this does not keep a tile awake.
     pub still: f64,
     /// Seconds without flow before a tile sleeps.
@@ -65,6 +68,7 @@ impl Default for Settings {
             most_steps: 4,
             wake: 0.002,
             disturb: 0.02,
+            swell: 0.1,
             still: 0.002,
             sleep_after: 1.0,
             settle: 1.0,
@@ -80,6 +84,9 @@ struct Limits {
     amount_per_depth: i64,
     wake: i32,
     disturb: i32,
+    swell: i32,
+    /// How far from an endless body's level its own swell hides what is left of a wave.
+    calm: i32,
     /// Depth units a step through a face.
     still: i32,
     sleep_after: u32,
@@ -101,6 +108,8 @@ impl Limits {
             amount_per_depth: settings.cell.amount_per_depth(),
             wake: depth(settings.wake).max(1),
             disturb: depth(settings.disturb).max(1),
+            swell: depth(settings.swell).max(1),
+            calm: depth(settings.swell / 4.0).max(1),
             still: (settings.still * dt / settings.cell.metres() * DEPTH_PER_METRE) as i32,
             sleep_after: (settings.sleep_after / dt).ceil() as u32,
             film: depth(settings.film),
@@ -146,6 +155,8 @@ pub struct World {
     stirred: HashSet<TileKey>,
     /// Tiles put back whose ground is not known yet.
     coming: BTreeMap<TileKey, SavedTile>,
+    /// What of the seas was looked at.
+    seas: sea::Seas,
     ledger: Ledger,
     /// Whether any two fluids may meet. While not, nothing looks for mixtures.
     mixing: bool,
@@ -216,6 +227,7 @@ impl World {
             changed: HashSet::new(),
             stirred: HashSet::new(),
             coming: BTreeMap::new(),
+            seas: sea::Seas::default(),
             ledger: Ledger::default(),
             mixing: false,
             only: None,
@@ -268,6 +280,7 @@ impl World {
         self.changed.retain(|key| !on_it(key.land));
         self.stirred.retain(|key| !on_it(key.land));
         self.displaced.retain(|key| !on_it(key.land));
+        self.seas.retain(|key| !on_it(key.land));
         self.grid.balls.remove(&id);
         self.steps.balls.remove(&id);
     }

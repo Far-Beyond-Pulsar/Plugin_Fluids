@@ -251,6 +251,35 @@ impl Step {
         self.brake(speed, speed + self.push * gap.drop(a, b) as f32, opening)
     }
 
+    /// The velocity from `a` to `b` of a face that a wave leaves by, into fluid
+    /// that stands at `b` without end: a wave's crest moves with it by its
+    /// height times the root of gravity over the depth, and none comes back.
+    pub fn away(&self, gap: Gap, a: i32, b: i32) -> f32 {
+        let opening = gap.wet(a.max(b)).max(1.0);
+        let speed = gap.drop(a, b) as f32 * (self.push / self.courant / opening).sqrt();
+        let limit = 0.5 / self.courant;
+        speed.clamp(-limit, limit)
+    }
+
+    /// Whether every column stands within `most` of `level`, and moves no more
+    /// than a wave that high does.
+    pub fn is_calm(&self, floor: &Ints, depth: &Ints, flow: &Flow, level: i32, most: i32) -> bool {
+        // The height of a wave is what it moves by times this and the root of
+        // the depth: [`Self::away`] the other way round.
+        let height = self.courant / self.push;
+        let most_speed = (most as f32).powi(2) / height;
+        (1..=N).all(|j| {
+            let k = at(1, j);
+            let (floor, depth) = (row::<_, N>(floor, k), row::<_, N>(depth, k));
+            let (vx, vy) = (row::<_, N>(&flow.vx, k), row::<_, N>(&flow.vy, k));
+            (0..N).fold(true, |calm, i| {
+                let off = floor[i].wrapping_add(depth[i]).wrapping_sub(level);
+                let speed = (vx[i] * vx[i] + vy[i] * vy[i]) * depth[i] as f32;
+                calm & ((depth[i] == 0) | ((off.unsigned_abs() <= most as u32) & (speed <= most_speed)))
+            })
+        })
+    }
+
     /// The flux of a face, in depth units a step.
     pub fn flux(&self, gap: Gap, a: i32, b: i32, speed: f32) -> i32 {
         let depth = gap.wet(if speed > 0.0 { a } else { b });

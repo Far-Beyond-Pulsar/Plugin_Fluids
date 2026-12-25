@@ -33,6 +33,7 @@ impl World {
     /// Advances the world by one step.
     pub fn step(&mut self, terrain: &dyn Terrain) {
         self.run_ports(terrain);
+        self.look_around(terrain);
         let foams = self.taken.is_multiple_of(u64::from(FOAM_EVERY));
         let mut scratch = std::mem::take(&mut self.scratch);
         let awake = std::mem::take(&mut self.awake);
@@ -106,6 +107,7 @@ impl World {
         self.scratch = scratch;
         self.level_bodies(terrain);
         self.rest_quiet_tiles(terrain);
+        self.leave_sea();
     }
 
     /// Lends one tile out of the world, so that it can read the others.
@@ -288,13 +290,30 @@ impl World {
                 }
                 Around::Ground => {
                     let rest = self.rests.get(&key);
+                    let spec = rest.and_then(|rest| self.body(rest.body)).map(|body| &body.spec);
+                    let has_end = spec.is_none_or(|spec| !spec.is_endless());
+                    let disturb = if has_end {
+                        self.limits.disturb
+                    } else {
+                        self.limits.swell
+                    };
                     for sheet in &mut tile.sheets {
                         let step = step(sheet);
                         let mut enter = false;
                         for row in 1..=N {
                             if rest.is_some_and(|rest| rests_at(rest, sheet, (edge, joint), row)) {
                                 let (gap, inside, beyond) = face(sheet, edge, row);
-                                enter |= gap.drop(inside, beyond).abs() > self.limits.disturb;
+                                enter |= gap.drop(inside, beyond).abs() > disturb;
+                                if !has_end {
+                                    let speed = step.away(gap, inside, beyond) * edge.outward() as f32;
+                                    let flow = sheet.flow_mut();
+                                    let own = if edge.is_x() {
+                                        &mut flow.next_vx
+                                    } else {
+                                        &mut flow.next_vy
+                                    };
+                                    own[edge.face(row)] = speed;
+                                }
                             } else {
                                 enter |= self.pushes(shut(sheet, edge, row), &step) == Some(Push::Out);
                             }
@@ -591,7 +610,7 @@ impl World {
                             }
                         }
                     };
-                    if self.mixing && !body.spec.endless {
+                    if self.mixing && !body.spec.is_endless() {
                         for (fluid, held) in body.contents.parts().filter(|part| part.0 != own) {
                             let units = mix::split(come, held.0, left);
                             arrive(fluid, units);
@@ -667,6 +686,13 @@ impl World {
         } else {
             0
         };
+        let home = tile.home.and_then(|home| self.body(home));
+        let is_calm = home.filter(|home| home.spec.is_endless()).is_some_and(|home| {
+            let [step, _] = self.consts(tile, tile.sheets[0].fluid);
+            let sheet = &tile.sheets[0];
+            step.is_calm(&sheet.floor, &sheet.depth, sheet.flow(), home.level, self.limits.calm)
+        });
+        tile.calm = if is_calm { tile.calm + 1 } else { 0 };
         tile.revision += 1;
     }
 
@@ -718,7 +744,7 @@ impl World {
 
     pub(super) fn wake(&mut self, slot: u32) {
         let tile = self.tile_mut(slot);
-        tile.quiet = 0;
+        (tile.quiet, tile.calm) = (0, 0);
         if !tile.awake {
             tile.awake = true;
             for sheet in &mut tile.sheets {

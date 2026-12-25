@@ -22,7 +22,7 @@ mod units;
 mod world;
 
 pub use area::Area;
-pub use body::{BodyId, BodySpec};
+pub use body::{BodyId, BodySpec, Supply};
 pub use contents::Contents;
 pub use fluid::{Fluid, FluidId, Fluids};
 pub use grid::{Ball, BallId, Cell, Frame, Land, Spot};

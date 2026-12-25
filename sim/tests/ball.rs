@@ -93,7 +93,7 @@ fn around(middle: Vector, half: f64, level: f64) -> BodySpec {
         },
         bottom: -1000.0,
         level,
-        endless: false,
+        supply: Supply::Own,
     }
 }
 
