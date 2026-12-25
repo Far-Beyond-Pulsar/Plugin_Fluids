@@ -10,6 +10,7 @@
 //!   its own thread and clock.
 //! - [`ground`]: what is solid in the level, as that world asks for it.
 //! - [`liquids`]: the fluid as whatever floats or swims asks for it.
+//! - [`hulls`]: what floats or stands in it, by the columns it covers.
 //! - [`picture`]: its surface as triangles, which the water plugin draws.
 //! - [`at_rest`]: what a body looks like while its level is edited.
 //! - [`events`]: what a sensor tells scripts.
@@ -22,6 +23,7 @@ pub mod container;
 pub mod events;
 pub mod fluids;
 pub mod ground;
+pub mod hulls;
 pub mod liquids;
 pub mod picture;
 pub mod port;

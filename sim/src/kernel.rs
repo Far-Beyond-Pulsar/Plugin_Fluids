@@ -390,12 +390,21 @@ pub fn surfaces(step: &Step, floor: &Ints, ceiling: &Ints, depth: &Ints, roofed:
 }
 
 /// Adds how deep solids stand in the columns to their surfaces.
+///
+/// A solid stands as deep as the fluid around it, which is the fluid it just
+/// pushed away: a step late, that would feed its own waves for ever. So its
+/// columns push with the surface they are about to have, a step of the last
+/// change ahead. That slows only how fast a column fills and empties, and lets
+/// a current through as it is. As a viscosity it is `g D dt`, a quarter of
+/// `cell^2 / dt` at most by [`Step::reach`], which is what a step carries.
 pub fn raise(sunk: &Ints, flow: &mut Flow) {
+    let Flow { surface, qx, qy, .. } = flow;
     for j in 1..=N {
-        let k = at(1, j);
-        let surface = row_mut::<_, N>(&mut flow.surface, k);
-        for (surface, sunk) in surface.iter_mut().zip(row::<_, N>(sunk, k)) {
-            *surface = surface.saturating_add(*sunk);
+        for k in at(1, j)..at(1, j) + N {
+            if sunk[k] > 0 {
+                let filled = qx[k] - qx[k + 1] + qy[k] - qy[k + STRIDE];
+                surface[k] = surface[k].saturating_add(sunk[k] + filled);
+            }
         }
     }
 }

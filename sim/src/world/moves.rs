@@ -464,7 +464,8 @@ impl World {
         let slot = *self.by_key.get(&column.key)?;
         let cell = at(column.i, column.j);
         let sheet = &self.tile(slot).sheets[self.sheet_at(slot, cell, z)?];
-        if sheet.depth[cell] == 0 {
+        // Under a solid that sits on the ground there is no fluid, but it stands in it.
+        if sheet.depth[cell] == 0 && sheet.sunk(cell) == 0 {
             return None;
         }
         let velocity = sheet.flow.as_ref().map_or([0.0; 2], |flow| flow.velocity(cell));

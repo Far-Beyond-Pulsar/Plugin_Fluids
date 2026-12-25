@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use fluids_sim::{CellSize, Fluids, Sample, TILE_CELLS, TileKey, World as FluidWorld};
 use glam::DVec3;
-use pulsar_liquids::{Liquid, Liquids, LiveLiquid, Wet};
+use pulsar_liquids::{Liquid, Liquids, LiveLiquid, Solid, Wet};
 use pulsar_scene_model::attachments::ComponentOwner;
 use pulsar_scenedb::{Entity, World};
 
@@ -95,6 +95,10 @@ impl LiveLiquid for Live {
                 }
             }
         });
+    }
+
+    fn make_room(&self, solids: Vec<Solid>) {
+        self.shared.set_solids(solids);
     }
 }
 
