@@ -952,11 +952,15 @@ fn a_lake_takes_a_boats_waves_and_runs_out_through_a_dug_channel() {
 
     // A saved game has the lake again, though its shore is open now.
     let mut again = loaded(&mut level);
-    again.play(0.5);
-    let is = lake_level(&again).unwrap();
-    assert!((is - stands).abs() < 0.1, "{is} {stands}");
-    let there = again.surface([60.0, -5.9, 16.0]).expect("water in the valley");
-    assert!((there - valley).abs() < 0.2, "{there} {valley}");
+    for level in [&mut again, &mut level] {
+        level.play(1.0 / 60.0);
+    }
+    assert!(lake_level(&again).is_some());
+    for x in 0..72 {
+        let point = [f64::from(x), 1.0, 16.0];
+        let [now, then] = [&again, &level].map(|level| level.surface(point));
+        assert_eq!(now, then, "at {x} m");
+    }
 }
 
 #[test]
