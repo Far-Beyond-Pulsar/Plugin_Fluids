@@ -8,18 +8,21 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use editor_task_queue::TaskContext;
 use fluids_sim::{
-    Amount, BodyId, BodySpec, ContainerId, Contents, End, FluidId, Hull, Place, PortId, Sample, Saved, Settings, Style,
-    World,
+    Amount, Area, Ball, BallId, BodyId, BodySpec, ContainerId, Contents, End, FluidId, Hull, Place, PortId, Saved,
+    Settings, Spot, Style, World,
 };
+use glam::Vec3;
 use parking_lot::{Condvar, Mutex, MutexGuard, RwLock};
 use pulsar_liquids::Solid;
 use pulsar_scenedb::Entity;
 
+use crate::globes::Globes;
 use crate::ground::{Ground, Source};
 use crate::hulls::hull;
 use crate::kept::{self, Part, State};
@@ -41,8 +44,7 @@ const PATIENCE: Duration = Duration::from_micros(300);
 /// Failures after which the fluid stays still.
 const MOST_FAILURES: u32 = 3;
 
-/// What a component puts in the fluid world. Points are in its axes
-/// ([`crate::ground::to_sim`]).
+/// What a component puts in the fluid world.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Thing {
     Body(BodySpec),
@@ -61,8 +63,35 @@ pub enum Thing {
     },
     Sensor {
         owner: Entity,
-        at: [f64; 3],
+        at: Spot,
     },
+}
+
+impl Thing {
+    /// Whether it is the same as another, and in the same place as near as a
+    /// place on a planet that moves can be worked out again.
+    pub(crate) fn is_same(&self, other: &Self, globes: &Globes) -> bool {
+        let near = |a: Spot, b: Spot| a.land == b.land && (0..3).all(|axis| is_near(a.at[axis], b.at[axis]));
+        let at = |a: Place, b: Place| near(a.at, b.at) && a.radius == b.radius;
+        let same_end = |a: &Point, b: &Point| match (a, b) {
+            (Point::Ground(a), Point::Ground(b)) => at(*a, *b),
+            (Point::Object(a, place), Point::Object(b, other)) => a == b && at(*place, *other),
+            _ => a == b,
+        };
+        match (self, other) {
+            (Self::Body(a), Self::Body(b)) => is_same(a, b, |ball| globes.get(ball).map(|globe| &globe.ball)),
+            (
+                Self::Port { from, to, rate },
+                Self::Port {
+                    from: a,
+                    to: b,
+                    rate: other,
+                },
+            ) => same_end(from, a) && same_end(to, b) && rate == other,
+            (Self::Sensor { owner, at }, Self::Sensor { owner: other, at: b }) => owner == other && near(*at, *b),
+            _ => self == other,
+        }
+    }
 }
 
 /// An end of a port or a transfer.
@@ -94,7 +123,17 @@ pub enum Reading {
         contents: Contents,
     },
     /// What is in the column at the sensor.
-    Sensor(Option<Sample>),
+    Sensor(Option<Felt>),
+}
+
+/// The fluid at a point.
+#[derive(Clone, Copy, Debug)]
+pub struct Felt {
+    pub fluid: FluidId,
+    /// Metres under its surface; negative above.
+    pub under: f64,
+    /// Metres a second, in the world.
+    pub flow: Vec3,
 }
 
 /// A sensor went under, or surfaced.
@@ -149,22 +188,41 @@ fn new_world() -> World {
     World::new(Settings::default(), crate::fluids::all())
 }
 
-pub(crate) fn is_same(a: &BodySpec, b: &BodySpec) -> bool {
-    let metres = |spec: &BodySpec| {
-        [
-            spec.min[0],
-            spec.min[1],
-            spec.max[0],
-            spec.max[1],
-            spec.bottom,
-            spec.level,
-        ]
+fn is_near(a: f64, b: f64) -> bool {
+    a == b || (a - b).abs() <= SAME_PLACE
+}
+
+/// Whether two bodies are the same one.
+pub(crate) fn is_same<'a>(a: &BodySpec, b: &BodySpec, ball: impl FnOnce(BallId) -> Option<&'a Ball>) -> bool {
+    let all_near = |a: &[f64], b: &[f64]| a.iter().zip(b).all(|(a, b)| is_near(*a, *b));
+    let same_area = match (&a.area, &b.area) {
+        (Area::Flat { min, max }, Area::Flat { min: low, max: high }) => all_near(min, low) && all_near(max, high),
+        (
+            Area::Round {
+                ball: on,
+                middle,
+                along,
+                half,
+            },
+            Area::Round {
+                ball: other,
+                middle: there,
+                along: way,
+                half: wide,
+            },
+        ) => {
+            // The ways are of unit length: what they reach is metres.
+            let far = ball(*on).map_or(1.0, |ball| ball.radius);
+            let long = half[0].max(half[1]);
+            let reach = |way: &[f64; 3], metres: f64| way.map(|part| part * metres);
+            on == other
+                && all_near(&reach(middle, far), &reach(there, far))
+                && all_near(&reach(along, long), &reach(way, long))
+                && all_near(half, wide)
+        }
+        _ => false,
     };
-    (a.fluid, a.endless) == (b.fluid, b.endless)
-        && metres(a)
-            .iter()
-            .zip(metres(b))
-            .all(|(a, b)| (a - b).abs() <= SAME_PLACE)
+    (a.fluid, a.endless) == (b.fluid, b.endless) && same_area && all_near(&[a.bottom, a.level], &[b.bottom, b.level])
 }
 
 impl Simulation {
@@ -172,12 +230,20 @@ impl Simulation {
         &self.world
     }
 
-    fn take_in(&mut self, changes: Vec<(Entity, Option<Thing>)>, sources: Option<Vec<Source>>) {
-        if let Some(sources) = sources {
-            self.ground.set_sources(sources);
+    fn take_in(
+        &mut self,
+        changes: Vec<(Entity, Option<Thing>)>,
+        sources: Option<Vec<Source>>,
+        globes: Option<Arc<Globes>>,
+    ) {
+        if let Some(globes) = &globes {
+            self.set_balls(globes);
+        }
+        if sources.is_some() || globes.is_some() {
+            self.ground.set(sources, globes);
         }
         for area in self.ground.changes(self.world.settings().cell) {
-            self.world.terrain_changed(area, &self.ground);
+            self.world.terrain_changed(&area, &self.ground);
         }
         if changes.is_empty() {
             return;
@@ -186,6 +252,42 @@ impl Simulation {
             self.change(id, thing);
         }
         self.connect();
+    }
+
+    /// Gives the world the balls that the level's planets are now.
+    fn set_balls(&mut self, globes: &Globes) {
+        let before = self.ground.globes().clone();
+        let goes = |id: BallId, ball: &Ball| match globes.get(id) {
+            Some(globe) => globe.ball.radius != ball.radius,
+            // One that was saved, and is not here yet, stays.
+            None => before.get(id).is_some(),
+        };
+        let gone: Vec<BallId> = {
+            let balls = self.world.balls();
+            balls.filter(|(id, ball)| goes(*id, ball)).map(|(id, _)| id).collect()
+        };
+        for id in &gone {
+            self.world.remove_ball(*id);
+        }
+        let mut came = Vec::new();
+        for globe in globes.all() {
+            if self.world.ball(globe.id).is_none() || before.get(globe.id).is_none() {
+                came.push(globe.id);
+            }
+            self.world.set_ball(globe.id, globe.ball.radius, globe.ball.gravity);
+        }
+        if !gone.is_empty() {
+            // Their bodies went with them.
+            let on_it = |thing: &Thing| matches!(thing, Thing::Body(spec) if spec.area.ball().is_some_and(|ball| gone.contains(&ball)));
+            let bodies = self.things.extract_if(.., |_, (_, thing, _)| on_it(thing));
+            for (_, (id, thing, _)) in bodies.collect::<Vec<_>>() {
+                let Thing::Body(spec) = &thing else { continue };
+                if spec.area.ball().is_some_and(|ball| self.world.ball(ball).is_some()) {
+                    self.place(id, thing, None);
+                }
+            }
+        }
+        self.follower.balls_came(&mut self.world, &self.ground, &came);
     }
 
     fn change(&mut self, id: Entity, thing: Option<Thing>) {
@@ -219,7 +321,8 @@ impl Simulation {
     fn place(&mut self, id: Entity, thing: Thing, holds: Option<Contents>) {
         let placed = match &thing {
             Thing::Body(spec) => {
-                let is_its = |id: &BodyId| self.world.spec(*id).is_some_and(|saved| is_same(saved, spec));
+                let ball = |ball| self.world.ball(ball);
+                let is_its = |id: &BodyId| self.world.spec(*id).is_some_and(|saved| is_same(saved, spec, ball));
                 let body = match self.unclaimed.iter().position(is_its) {
                     Some(saved) => self.unclaimed.swap_remove(saved),
                     None => self.world.add_body(spec.clone(), &self.ground),
@@ -322,6 +425,9 @@ impl Simulation {
             // They claim theirs in the order they were made in.
             self.unclaimed.extend(ids);
         }
+        for globe in self.ground.globes().all() {
+            self.world.set_ball(globe.id, globe.ball.radius, globe.ball.gravity);
+        }
         self.painter = Painter::new(self.painter.style);
         for (id, thing, placed) in std::mem::take(&mut self.things).into_values() {
             let holds = match placed {
@@ -334,6 +440,18 @@ impl Simulation {
         self.follower.start_over(&mut self.world, &self.ground);
         self.broken = false;
         self.rebuilt += 1;
+    }
+
+    /// Lets go of what was saved and is of nothing in the level.
+    fn all_placed(&mut self) {
+        for body in std::mem::take(&mut self.unclaimed) {
+            self.world.remove_body(body);
+        }
+        let globes = self.ground.globes();
+        let balls = self.world.balls().map(|(id, _)| id);
+        for id in balls.filter(|id| globes.get(*id).is_none()).collect::<Vec<_>>() {
+            self.world.remove_ball(id);
+        }
     }
 
     /// The world's parts for a saved game, those of `before` where nothing
@@ -367,8 +485,13 @@ impl Simulation {
                     }
                 }
                 (Thing::Sensor { owner, at }, Placed::Sensor { under }) => {
-                    let sample = self.world.sample(*at);
-                    let depth = sample.as_ref().map_or(f64::NEG_INFINITY, |sample| sample.under);
+                    let globes = self.ground.globes();
+                    let felt = self.world.sample(*at).map(|sample| Felt {
+                        fluid: sample.fluid,
+                        under: sample.under,
+                        flow: globes.along(*at, sample.velocity).as_vec3(),
+                    });
+                    let depth = felt.map_or(f64::NEG_INFINITY, |felt| felt.under);
                     let now = depth > if *under { -SURFACED } else { 0.0 };
                     if now != *under {
                         *under = now;
@@ -378,7 +501,7 @@ impl Simulation {
                             submerged: now,
                         });
                     }
-                    Reading::Sensor(sample)
+                    Reading::Sensor(felt)
                 }
                 _ => continue,
             };
@@ -396,6 +519,7 @@ struct Inbox {
     all_placed: bool,
     changes: Vec<(Entity, Option<Thing>)>,
     sources: Option<Vec<Source>>,
+    globes: Option<Arc<Globes>>,
     solids: Option<Vec<Solid>>,
     /// What the server said.
     heard: Vec<Heard>,
@@ -421,6 +545,8 @@ pub struct Shared {
     crossings: Mutex<Vec<Crossing>>,
     /// The surface to draw from now on, if it changed.
     picture: Mutex<Option<Picture>>,
+    /// The level's planets where they are in this frame.
+    globes: RwLock<Arc<Globes>>,
     /// Where there is fluid at all, as of the last frame.
     squares: RwLock<Squares>,
     /// Frames the fluid thread is done with.
@@ -457,6 +583,16 @@ impl Shared {
 
     pub fn set_sources(&self, sources: Vec<Source>) {
         self.inbox.lock().sources = Some(sources);
+    }
+
+    /// The level's planets, and where they are now.
+    pub fn set_globes(&self, globes: Arc<Globes>) {
+        self.globes.write().clone_from(&globes);
+        self.inbox.lock().globes = Some(globes);
+    }
+
+    pub fn globes(&self) -> Arc<Globes> {
+        self.globes.read().clone()
     }
 
     /// What floats or stands in the fluid now.
@@ -497,13 +633,14 @@ impl Shared {
         if simulation.failures >= MOST_FAILURES {
             return None;
         }
-        let (saved, all_placed, changes, sources, solids, heard) = {
+        let (saved, all_placed, changes, sources, globes, solids, heard) = {
             let mut inbox = self.inbox.lock();
             (
                 inbox.saved.take(),
                 std::mem::take(&mut inbox.all_placed),
                 std::mem::take(&mut inbox.changes),
                 inbox.sources.take(),
+                inbox.globes.take(),
                 inbox.solids.take(),
                 std::mem::take(&mut inbox.heard),
             )
@@ -512,18 +649,17 @@ impl Shared {
             if simulation.broken || saved.is_some() {
                 simulation.rebuild(saved);
             }
-            simulation.take_in(changes, sources);
+            simulation.take_in(changes, sources, globes);
             if all_placed {
-                for body in std::mem::take(&mut simulation.unclaimed) {
-                    simulation.world.remove_body(body);
-                }
+                simulation.all_placed();
             }
             if !heard.is_empty() {
                 simulation.hear(heard);
             }
             if let Some(solids) = solids {
                 let cell = simulation.world.settings().cell.metres();
-                simulation.hulls = solids.iter().map(|solid| hull(solid, cell)).collect();
+                let globes = simulation.ground.globes();
+                simulation.hulls = solids.iter().map(|solid| hull(solid, cell, globes)).collect();
             }
             let result = work(&mut simulation);
             let mut crossings = self.crossings.lock();
@@ -667,6 +803,7 @@ impl Shared {
     pub fn level_ended(&self) {
         self.with(|simulation| {
             simulation.ground = Ground::default();
+            *self.globes.write() = Arc::default();
             simulation.hulls.clear();
             simulation.follower = Follower::default();
             simulation.rebuild(None);

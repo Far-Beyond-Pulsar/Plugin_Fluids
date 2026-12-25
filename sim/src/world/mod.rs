@@ -19,7 +19,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 
 pub use displace::{Hull, HullColumn};
 pub use moves::{ContainerId, End, Place, PortId, Sample};
-pub use surface::{Patch, Stamp, Style, Vertex};
+pub use surface::{Footprint, Patch, Stamp, Style, Vertex};
 
 use crate::area::Area;
 use crate::body::{Body, BodyId, BodySpec, Rest};

@@ -20,7 +20,8 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use fluids_sim::{
-    Amount, BodyId, Contents, FluidId, SavedSquare, Settings, Standing, Terrain, TileKey, World as Fluid,
+    Amount, BallId, BodyId, BodySpec, Contents, FluidId, SavedSquare, Settings, Standing, Terrain, TileKey,
+    World as Fluid,
 };
 use pulsar_scene_model::attachments;
 use pulsar_scene_model::world_ext::SceneWorldExt;
@@ -28,6 +29,7 @@ use pulsar_scenedb::{Entity, World};
 use pulsar_world_registry::WorldComponentClass;
 
 use crate::FluidContainerComponent;
+use crate::globes::hash;
 use crate::session::FluidLink;
 use crate::simulation::{Shared, is_same};
 
@@ -54,39 +56,39 @@ const GRACE: u64 = 60;
 enum Subject {
     /// The server tells of its fluid. It says so once.
     Fluid,
-    Square(TileKey),
+    /// By a hash of its [`TileKey`], which its messages begin with. Two of a
+    /// world have the same by a chance of one in 10^10, and then one of them
+    /// is told of.
+    Square(u64),
     Body(BodyId),
     /// The container of this place in the scene, by a hash of its name.
     Container(u64),
 }
 
-/// Bits of a square's index along an axis: more than there are in a world as
-/// wide as cells are counted.
-const AXIS: u32 = 28;
+const HASH: u64 = u64::MAX >> 2;
 
 impl Subject {
+    fn square(key: TileKey) -> Self {
+        let mut bytes = Vec::new();
+        key.write(&mut bytes);
+        Self::Square(hash(bytes) & HASH)
+    }
+
     fn key(self) -> u64 {
         match self {
             Self::Fluid => 0,
-            Self::Square(TileKey { x, y }) => {
-                let axis = |index: i32| u64::from(index.cast_unsigned()) & ((1 << AXIS) - 1);
-                1 << 62 | axis(x) << AXIS | axis(y)
-            }
+            Self::Square(square) => 1 << 62 | square,
             Self::Body(id) => 2 << 62 | u64::from(id.0),
-            Self::Container(name) => 3 << 62 | name & (u64::MAX >> 2),
+            Self::Container(name) => 3 << 62 | name,
         }
     }
 
     fn of(key: u64) -> Self {
-        let axis = |bits: u64| ((bits as u32) << (32 - AXIS)).cast_signed() >> (32 - AXIS);
         match key >> 62 {
             0 => Self::Fluid,
-            1 => Self::Square(TileKey {
-                x: axis(key >> AXIS),
-                y: axis(key),
-            }),
+            1 => Self::Square(key & HASH),
             2 => Self::Body(BodyId(key as u32)),
-            _ => Self::Container(key & (u64::MAX >> 2)),
+            _ => Self::Container(key & HASH),
         }
     }
 }
@@ -174,15 +176,16 @@ impl Teller {
         if let Some(told) = self.squares.get(&key) {
             self.again.remove(&(told + AGAIN, key));
         }
+        let mut piece = Vec::new();
+        key.write(&mut piece);
         let Some(square) = world.saved_square(key) else {
             // It is as the level has it, and they know that unless they were
             // told something else.
             if self.squares.remove(&key).is_some() {
-                say(Subject::Square(key).key(), Vec::new());
+                say(Subject::square(key).key(), piece);
             }
             return 0;
         };
-        let mut piece = Vec::new();
         // With its body, for that may be told of later, or not again.
         match square.body().and_then(|id| Some((id, world.stands(id)?))) {
             Some((id, standing)) => {
@@ -194,7 +197,7 @@ impl Teller {
         }
         square.write(&mut piece);
         let bytes = piece.len();
-        say(Subject::Square(key).key(), piece);
+        say(Subject::square(key).key(), piece);
         self.squares.insert(key, now);
         bytes
     }
@@ -289,13 +292,10 @@ impl Name {
         containers(scene, scene.entity_for(&self.object)?).nth(self.nth.into())
     }
 
-    /// FNV-1a: two containers of one game have the same by a chance of one in
+    /// Two containers of one game have the same by a chance of one in
     /// 10^12, and then the later one is told of.
     fn hash(&self) -> u64 {
-        let bytes = self.object.bytes().chain([self.nth]);
-        bytes.fold(0xcbf2_9ce4_8422_2325, |hash, byte| {
-            (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3)
-        })
+        hash(self.object.bytes().chain([self.nth])) & HASH
     }
 
     fn with(&self, holds: &Contents) -> Vec<u8> {
@@ -369,8 +369,12 @@ fn read(scene: &World, key: u64, piece: &[u8]) -> Result<Option<Heard>, String> 
     let unreadable = || "unreadable".to_string();
     Ok(Some(match Subject::of(key) {
         Subject::Fluid => Heard::Fluid,
-        Subject::Square(key) if piece.is_empty() => Heard::Square(key, None),
-        Subject::Square(key) => Heard::Square(key, Some(Box::new(Square::read(piece).ok_or_else(unreadable)?))),
+        Subject::Square(_) => {
+            let from = &mut &*piece;
+            let key = TileKey::read(from).ok_or_else(unreadable)?;
+            let square = (!from.is_empty()).then(|| Square::read(from).ok_or_else(unreadable));
+            Heard::Square(key, square.transpose()?.map(Box::new))
+        }
         Subject::Body(id) if piece.is_empty() => Heard::Body(id, None),
         Subject::Body(id) => Heard::Body(id, Some(Standing::read(&mut &*piece).ok_or_else(unreadable)?)),
         Subject::Container(_) if piece.is_empty() => return Ok(None),
@@ -421,9 +425,16 @@ pub(crate) struct Follower {
     names: HashMap<BodyId, BodyId>,
     /// How the bodies here should stand, by their own names.
     bodies: HashMap<BodyId, Standing>,
+    /// Bodies on planets that are not here yet, by the server's names.
+    waiting: BTreeMap<BodyId, Standing>,
     /// Since when squares and bodies here may not be as the server has them.
     astray: HashMap<TileKey, u64>,
     uneven: HashMap<BodyId, u64>,
+}
+
+/// Whether what a body stands on is in the world.
+fn is_here(world: &Fluid, body: &BodySpec) -> bool {
+    body.area.ball().is_none_or(|ball| world.ball(ball).is_some())
 }
 
 impl Follower {
@@ -434,7 +445,9 @@ impl Follower {
             match heard {
                 Heard::Fluid => self.follows = true,
                 Heard::Square(key, Some(square)) => {
-                    if let Some((id, standing)) = &square.body {
+                    if let Some((id, standing)) = &square.body
+                        && is_here(world, &standing.spec)
+                    {
                         let own = self.own(world, *id, standing);
                         self.bodies.insert(own, standing.clone());
                     }
@@ -445,12 +458,16 @@ impl Follower {
                     self.squares.remove(&key);
                     squares.push(key);
                 }
+                Heard::Body(id, Some(standing)) if !is_here(world, &standing.spec) => {
+                    self.waiting.insert(id, standing);
+                }
                 Heard::Body(id, Some(standing)) => {
                     let own = self.own(world, id, &standing);
                     world.stand(own, &standing);
                     self.bodies.insert(own, standing);
                 }
                 Heard::Body(id, None) => {
+                    self.waiting.remove(&id);
                     let own = self.names.remove(&id);
                     own.and_then(|own| self.bodies.remove(&own));
                 }
@@ -479,11 +496,32 @@ impl Follower {
         self.put(world, ground, squares);
     }
 
+    /// The world here has these balls now: what the server said of them is
+    /// taken in.
+    pub fn balls_came(&mut self, world: &mut Fluid, ground: &dyn Terrain, came: &[BallId]) {
+        let on_one = |ball: Option<BallId>| ball.is_some_and(|ball| came.contains(&ball));
+        if !self.follows || came.is_empty() {
+            return;
+        }
+        let bodies = self
+            .waiting
+            .extract_if(.., |_, standing| on_one(standing.spec.area.ball()));
+        let bodies = bodies.map(|(id, standing)| Heard::Body(id, Some(standing))).collect();
+        self.hear(world, ground, bodies);
+        let squares = self.squares.keys().copied();
+        let squares = squares.filter(|key| on_one(key.land.on_ball().map(|(ball, _)| ball)));
+        self.put(world, ground, squares.collect());
+    }
+
     /// Makes squares what the server said they are.
     fn put(&mut self, world: &mut Fluid, ground: &dyn Terrain, keys: Vec<TileKey>) {
         let mut squares = BTreeMap::new();
         let mut bodies = BTreeMap::new();
         for key in keys {
+            // On a planet that is not here yet: later.
+            if key.land.on_ball().is_some_and(|(ball, _)| world.ball(ball).is_none()) {
+                continue;
+            }
             let told = self.squares.get(&key).cloned();
             let square = told.map(|Square { mut square, body }| {
                 if let Some((id, standing)) = body {
@@ -507,7 +545,9 @@ impl Follower {
     fn own(&mut self, world: &mut Fluid, id: BodyId, standing: &Standing) -> BodyId {
         let is_it = |own: &BodyId| {
             let own = world.stands(*own);
-            own.is_some_and(|own| own.found == standing.found && is_same(&own.spec, &standing.spec))
+            own.is_some_and(|own| {
+                own.found == standing.found && is_same(&own.spec, &standing.spec, |ball| world.ball(ball))
+            })
         };
         let known = self.names.get(&id).copied().filter(is_it);
         let made = || world.bodies().find(|own| !standing.found && is_it(own));
@@ -563,7 +603,7 @@ impl Follower {
 mod tests {
     use std::cell::Cell;
 
-    use fluids_sim::{BodySpec, CellRect, CellSize, HeightField};
+    use fluids_sim::{Area, CellSize, HeightField, Land};
 
     use super::*;
 
@@ -574,9 +614,9 @@ mod tests {
         if inside && !wall { 0.0 } else { 9.0 }
     }
 
-    const WALL: CellRect = CellRect {
-        min: [64, 120],
-        size: [2, 80],
+    const WALL: Area = Area::Flat {
+        min: [32.0, 60.0],
+        max: [33.0, 100.0],
     };
 
     fn lake(ground: &dyn Terrain) -> Fluid {
@@ -584,8 +624,10 @@ mod tests {
         assert_eq!(world.settings().cell, CellSize::default());
         let spec = BodySpec {
             fluid: FluidId(0),
-            min: [0.0; 2],
-            max: [32.0, 160.0],
+            area: Area::Flat {
+                min: [0.0; 2],
+                max: [32.0, 160.0],
+            },
             bottom: -10.0,
             level: 4.0,
             endless: false,
@@ -617,14 +659,14 @@ mod tests {
 
         // The wall is gone here for a second, and never was there.
         broken.set(true);
-        player.terrain_changed(WALL, &ground);
+        player.terrain_changed(&WALL, &ground);
         for _ in 0..30 {
             player.step(&ground);
             follower.look(&mut player, &ground);
         }
         assert!(player.stats().awake > 0, "it runs out");
         broken.set(false);
-        player.terrain_changed(WALL, &ground);
+        player.terrain_changed(&WALL, &ground);
         for _ in 0..600 {
             player.step(&ground);
             follower.look(&mut player, &ground);
@@ -644,12 +686,12 @@ mod tests {
         let (mut teller, mut follower) = (Teller::default(), Follower::default());
         teller.start_over();
         broken.set(true);
-        server.terrain_changed(WALL, &ground);
+        server.terrain_changed(&WALL, &ground);
         let (mut first, mut bytes) = (BTreeSet::new(), [0usize; 2]);
         for step in 0..600 {
             // They hear of the wall and of the water a few steps late.
             if step == 4 {
-                player.terrain_changed(WALL, &ground);
+                player.terrain_changed(&WALL, &ground);
             }
             server.step(&ground);
             player.step(&ground);
@@ -690,12 +732,15 @@ mod tests {
 
     #[test]
     fn a_key_says_what_it_is_of() {
-        let keys = [(0, 0), (-1, 1), (134_217_727, -134_217_728), (-5, -7)];
-        let squares = keys.map(|(x, y)| Subject::Square(TileKey { x, y }));
+        let square = |x: i32, y: i32| {
+            let land = Land::face(BallId(77), 3);
+            Subject::square(TileKey { land, x, y })
+        };
         let others = [Subject::Fluid, Subject::Body(BodyId(u32::MAX)), Subject::Container(77)];
-        for subject in squares.into_iter().chain(others) {
+        for subject in [square(0, 0), square(-1, 1), square(1, -1)].into_iter().chain(others) {
             assert_eq!(Subject::of(subject.key()), subject);
         }
+        assert_ne!(square(-1, 1), square(1, -1));
     }
 
     #[test]

@@ -51,6 +51,12 @@ impl Land {
         Some((BallId(index / FACES), (index % FACES) as u8))
     }
 
+    /// The way out of its ball in the middle of a face, and the ways its two
+    /// axes run there, in the ball's own frame. None for the plane.
+    pub fn axes(self) -> Option<[[f64; 3]; 3]> {
+        self.on_ball().map(|(_, face)| AXES[usize::from(face)])
+    }
+
     /// A number for it, to write down.
     pub fn number(self) -> u32 {
         self.0
@@ -236,8 +242,9 @@ impl Ball {
         f64::from(self.squares) * N as f64
     }
 
-    /// The angle of a column in the middle of a face.
-    fn angle(&self) -> f64 {
+    /// The angle a column spans. The middle of a face is an eighth of a turn
+    /// from its sides, the first columns begin at one.
+    pub fn angle(&self) -> f64 {
         FRAC_PI_2 / self.cells()
     }
 
@@ -268,6 +275,24 @@ impl Ball {
         let face = spot.land.on_ball().map_or(0, |(_, face)| face);
         let way = self.way(face, [0, 1].map(|axis| spot.at[axis] / self.cell));
         way.map(|part| part * (self.radius + spot.at[2]))
+    }
+
+    /// Where a box is on its ground: its middle, and how far it reaches from
+    /// there along the ground's two axes and up. `sides` go from its middle
+    /// to its sides, all in the ball's frame.
+    pub fn box_at(&self, id: BallId, middle: [f64; 3], sides: [[f64; 3]; 3]) -> (Spot, [f64; 3]) {
+        let spot = self.spot(id, middle);
+        let [out, a, b] = spot.land.axes().expect("a face of a ball");
+        let far = dot(middle, middle).sqrt().max(f64::MIN_POSITIVE);
+        let up = middle.map(|part| part / far);
+        // An angle grows across the way to its axis.
+        let across = |axis: Vector| {
+            let [deep, side] = [dot(middle, out), dot(middle, axis)];
+            let places = self.cell / self.angle() / (deep * deep + side * side).max(f64::MIN_POSITIVE);
+            [0, 1, 2].map(|k| (axis[k] * deep - out[k] * side) * places)
+        };
+        let reach = [across(a), across(b), up].map(|way| sides.iter().map(|side| dot(*side, way).abs()).sum());
+        (spot, reach)
     }
 
     /// The way out at a place on a face, in columns from its corner.
@@ -366,6 +391,21 @@ impl Ball {
         (deep < cells).then_some(Cell { land, x, y })
     }
 
+    /// [`Self::column`], and past a corner the one beside it.
+    pub fn nearest_column(&self, cell: Cell) -> Cell {
+        let last = self.squares * N as i32 - 1;
+        let beside = Cell {
+            x: cell.x.clamp(0, last),
+            ..cell
+        };
+        let inside = Cell {
+            y: cell.y.clamp(0, last),
+            ..beside
+        };
+        let found = self.column(cell).or_else(|| self.column(beside));
+        found.unwrap_or(inside)
+    }
+
     fn beyond(&self, key: TileKey, from: Edge) -> (TileKey, Joint) {
         let next = moved(key, from);
         let inside = |index: i32| (0..self.squares).contains(&index);
@@ -457,33 +497,48 @@ impl Lie {
         *self.column(i, j)
     }
 
-    /// Something that runs along the square's axes, along the frame's.
+    /// The frame's two level axes laid down where `up` is up, as they lie after
+    /// going there straight over the ball ([`crate::Vertex`]).
+    fn level(&self, up: Vector) -> [Vector; 2] {
+        let [a, b, top] = self.frame.axes;
+        let near = 1.0 + dot(top, up);
+        // Right across the ball any way there will do.
+        if near < 1.0e-9 {
+            return [a, b.map(|part| -part)];
+        }
+        [a, b].map(|axis| {
+            let lean = dot(axis, up) / near;
+            [0, 1, 2].map(|k| axis[k] - (top[k] + up[k]) * lean)
+        })
+    }
+
+    /// Something that runs along the square's axes, along the frame's as they
+    /// lie there.
     pub fn direction(&self, place: [f64; 2], along: [f32; 2]) -> [f32; 2] {
-        let (_, sides) = self.sides(place);
+        let (up, sides) = self.sides(place);
         let ways = sides.map(|side| {
             let long = dot(side, side).sqrt();
             side.map(|part| part / long)
         });
-        [0, 1].map(|axis| {
-            let part = |k: usize| dot(self.frame.axes[axis], ways[k]) * f64::from(along[k]);
+        self.level(up).map(|axis| {
+            let part = |k: usize| dot(axis, ways[k]) * f64::from(along[k]);
             (part(0) + part(1)) as f32
         })
     }
 
     /// How a surface that climbs so many metres from one column to the next
-    /// along the square's axes climbs along the frame's, for each metre.
+    /// along the square's axes climbs along the frame's as they lie there, for
+    /// each metre.
     pub fn slope(&self, place: [f64; 2], climb: [f64; 2]) -> [f32; 2] {
         let (up, sides) = self.sides(place);
-        let [a, b] = [0, 1].map(|axis| {
-            let step = [0, 1, 2].map(|k| sides[axis][k] + up[k] * climb[axis]);
-            self.frame.axes.map(|axis| dot(axis, step))
-        });
-        let normal = [
-            a[1] * b[2] - a[2] * b[1],
-            a[2] * b[0] - a[0] * b[2],
-            a[0] * b[1] - a[1] * b[0],
-        ];
-        [0, 1].map(|axis| (-normal[axis] / normal[2]) as f32)
+        let axes = self.level(up);
+        // The slope that climbs so much along both sides.
+        let [a, b] = sides.map(|side| axes.map(|axis| dot(axis, side)));
+        let area = a[0] * b[1] - a[1] * b[0];
+        [
+            ((climb[0] * b[1] - climb[1] * a[1]) / area) as f32,
+            ((climb[1] * a[0] - climb[0] * b[0]) / area) as f32,
+        ]
     }
 }
 
@@ -612,6 +667,36 @@ mod tests {
         }
     }
 
+    /// Its corners are where it says it reaches, as far as a small box is flat.
+    #[test]
+    fn a_box_reaches_as_far_as_its_corners() {
+        let ball = ball();
+        for n in 0..200 {
+            let n = f64::from(n);
+            let way = [(n * 0.7).sin(), (n * 1.3).cos(), (n * 2.1).sin()];
+            let far = dot(way, way).sqrt();
+            let middle = way.map(|part| part / far * 121.0);
+            let sides = [[0.2, 0.0, 0.0], [0.0, 0.1, 0.05], [0.0, -0.1, 0.2]];
+            let (spot, reach) = ball.box_at(ID, middle, sides);
+            let mut most = [0.0f64; 3];
+            for corner in 0..8 {
+                let sign = |side: usize| if corner >> side & 1 == 1 { 1.0 } else { -1.0 };
+                let to_it = |k: usize| (0..3).map(|side| sides[side][k] * sign(side)).sum::<f64>();
+                let there = ball.spot(ID, [0, 1, 2].map(|k| middle[k] + to_it(k)));
+                for axis in 0..3 {
+                    most[axis] = most[axis].max((there.at[axis] - spot.at[axis]).abs());
+                }
+                if there.land != spot.land {
+                    most = reach;
+                    break;
+                }
+            }
+            for axis in 0..3 {
+                assert!((most[axis] - reach[axis]).abs() < 4.0e-3, "{n}: {most:?} {reach:?}");
+            }
+        }
+    }
+
     #[test]
     fn the_axes_turn_as_the_planes_do() {
         for [out, a, b] in AXES {
@@ -700,6 +785,41 @@ mod tests {
                     assert_eq!(joint.direction(theirs), own, "{face} {edge:?}");
                 }
             }
+        }
+    }
+
+    /// Seen from a frame far away: level is level, and a climb and a flow are
+    /// what they are along its axes as they lie there.
+    #[test]
+    fn a_slope_is_told_along_the_frames_axes_laid_down_there() {
+        let grid = Grid {
+            cell: CellSize::Quarter,
+            balls: BTreeMap::from([(ID, ball())]),
+        };
+        let square = |face: u8, x: i32| TileKey {
+            land: Land::face(ID, face),
+            x,
+            y: 3,
+        };
+        let frame = grid.ball(square(1, 9).land).unwrap().frame(square(1, 9));
+        for (face, x) in [(1, 9), (1, 0), (2, 5), (0, 12), (4, 7)] {
+            let lie = grid.lie(square(face, x), &frame).unwrap();
+            let place = [7.0, 20.0];
+            assert_eq!(lie.slope(place, [0.0; 2]), [0.0; 2]);
+            let (up, sides) = lie.sides(place);
+            let axes = lie.level(up);
+            for axis in axes {
+                assert!(dot(axis, up).abs() < 1.0e-12 && (dot(axis, axis) - 1.0).abs() < 1.0e-12);
+            }
+            assert!(dot(axes[0], axes[1]).abs() < 1.0e-12);
+            let rise = [0.3, -0.2, 0.7];
+            let slope = lie.slope(place, sides.map(|side| dot(rise, side)));
+            for (told, axis) in slope.iter().zip(axes) {
+                assert!((f64::from(*told) - dot(rise, axis)).abs() < 1.0e-6, "{face}, {x}");
+            }
+            let along = lie.direction(place, [2.0, 0.0]);
+            let speed = f64::from(along[0]).hypot(f64::from(along[1]));
+            assert!((speed - 2.0).abs() < 1.0e-6, "{face}, {x}: {along:?}");
         }
     }
 

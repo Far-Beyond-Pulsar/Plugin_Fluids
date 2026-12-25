@@ -3,18 +3,66 @@
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
-use fluids_sim::{FluidId, Patch, Stamp, Style, TileKey, Vertex, World};
+use fluids_sim::{Ball, BallId, FluidId, Frame, Patch, Stamp, Style, TileKey, Vertex, World};
+use glam::{DMat3, DMat4, DQuat, DVec3};
 use helio_water_api::{LiveSurface, SurfaceVertex};
+use pulsar_scene_model::Transform;
+use pulsar_scene_model::hierarchy_transform::from_matrix;
+use pulsar_solids::Placement;
 
 use crate::fluids;
+use crate::globes::Globes;
 use crate::ground::to_world;
 
-/// Every fluid's surface, around one point.
+/// Metres between the squares of one mesh at most: farther out, places in it
+/// are not told finely enough. A world has few meshes, for one takes a place
+/// in the renderer's list.
+const WIDEST: f64 = 8000.0;
+
+/// A part of the surface: of which region, and of which fluid.
+pub type Part = (u32, u16);
+
+/// Where a part of the surface is.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Site {
+    pub ball: Option<BallId>,
+    /// In the world, or on the ball in its frame. Upright there.
+    pub place: Placement,
+}
+
+impl Site {
+    fn of(ball: Option<BallId>, frame: &Frame) -> Self {
+        let place = match ball {
+            None => Placement {
+                position: DVec3::from_array(to_world(frame.origin)),
+                ..Placement::IDENTITY
+            },
+            Some(_) => {
+                let [x, z, y] = frame.axes.map(DVec3::from_array);
+                Placement {
+                    position: DVec3::from_array(frame.origin),
+                    rotation: DQuat::from_mat3(&DMat3::from_cols(x, y, z)).normalize(),
+                }
+            }
+        };
+        Self { ball, place }
+    }
+
+    /// Where it is in the world now.
+    pub fn transform(&self, globes: &Globes) -> Transform {
+        let globe = self.ball.and_then(|ball| globes.get(ball));
+        let place = globe.map_or(self.place, |globe| globe.place.then(&self.place));
+        Transform::new(from_matrix(DMat4::from_rotation_translation(
+            place.rotation,
+            place.position,
+        )))
+    }
+}
+
+/// Every fluid's surface.
 #[derive(Clone, Debug, Default)]
 pub struct Picture {
-    /// In the engine's axes.
-    pub origin: [f64; 3],
-    pub surfaces: BTreeMap<u16, LiveSurface>,
+    pub surfaces: BTreeMap<Part, (Site, LiveSurface)>,
     /// The game time at which the next step is due. Until then the surface
     /// glides to where it is pictured.
     pub until: f64,
@@ -28,15 +76,29 @@ fn vertex(vertex: &Vertex) -> SurfaceVertex {
     drawn
 }
 
-/// Keeps the triangles of the squares that did not change.
+/// Squares near each other, in one frame.
+struct Region {
+    id: Option<BallId>,
+    ball: Option<Ball>,
+    /// It stays, or every square would change.
+    frame: Frame,
+    surfaces: BTreeMap<u16, LiveSurface>,
+}
+
+struct Square {
+    region: u32,
+    stamp: Stamp,
+    patches: Vec<Patch>,
+}
+
+/// Keeps what of the surface did not change.
 #[derive(Default)]
 pub(crate) struct Painter {
     pub style: Style,
-    /// In the fluid world's axes. It stays, or every square would change.
-    origin: Option<[f64; 3]>,
     /// The world's revision when it was last looked at.
     seen: Option<u64>,
-    squares: HashMap<TileKey, (Stamp, Vec<Patch>)>,
+    regions: BTreeMap<u32, Region>,
+    squares: HashMap<TileKey, Square>,
 }
 
 impl Painter {
@@ -45,6 +107,27 @@ impl Painter {
             style,
             ..Self::default()
         }
+    }
+
+    /// The region a square goes in: one it is near, or a new one.
+    fn region_for(&mut self, world: &World, key: TileKey) -> u32 {
+        let id = key.land.on_ball().map(|(ball, _)| ball);
+        let frame = world.frame(key);
+        let origin = DVec3::from_array(frame.origin);
+        let near =
+            |region: &Region| region.id == id && origin.distance(DVec3::from_array(region.frame.origin)) < WIDEST;
+        if let Some((number, _)) = self.regions.iter().find(|(_, region)| near(region)) {
+            return *number;
+        }
+        let number = self.regions.last_key_value().map_or(0, |(last, _)| last + 1);
+        let region = Region {
+            id,
+            ball: id.and_then(|id| world.ball(id)).copied(),
+            frame,
+            surfaces: BTreeMap::new(),
+        };
+        self.regions.insert(number, region);
+        number
     }
 
     /// The world as it is `now`, in game time, if that is not as it was.
@@ -56,53 +139,77 @@ impl Painter {
         self.seen = Some(world.revision());
         let mut keys: Vec<TileKey> = world.squares_in_use().collect();
         keys.sort_unstable();
-        let Some(first) = keys.first() else {
-            self.squares.clear();
-            return Some(Picture::default());
-        };
-        let origin = *self.origin.get_or_insert_with(|| {
-            let [x, y] = first
-                .origin()
-                .map(|cell| f64::from(cell) * world.settings().cell.metres());
-            [x, y, 0.0]
-        });
+        // A ball of another size is another.
+        self.regions
+            .retain(|_, region| region.id.and_then(|id| world.ball(id)) == region.ball.as_ref());
         let mut old = std::mem::take(&mut self.squares);
-        for key in &keys {
-            let stamp = world.stamp(*key);
-            let square = old
-                .remove(key)
-                .filter(|(before, _)| *before == stamp)
-                .unwrap_or_else(|| (stamp, world.patches(*key, origin, self.style)));
-            self.squares.insert(*key, square);
-        }
-
-        let mut meshes: BTreeMap<u16, (Vec<SurfaceVertex>, Vec<u32>)> = BTreeMap::new();
-        for patch in keys.iter().flat_map(|key| &self.squares[key].1) {
-            let (vertices, indices) = meshes.entry(patch.fluid.0).or_default();
-            let first = vertices.len() as u32;
-            vertices.extend(patch.vertices.iter().map(vertex));
-            // The engine's axes are the other way round.
-            indices.extend(
-                patch
-                    .triangles
-                    .iter()
-                    .flat_map(|&[a, b, c]| [a, c, b])
-                    .map(|index| first + index),
-            );
-        }
-        let surfaces = meshes.into_iter().map(|(fluid, (vertices, indices))| {
-            let surface = LiveSurface {
-                vertices: Arc::from(vertices),
-                indices: Arc::from(indices),
-                look: fluids::look(FluidId(fluid)),
-                behind: 0.0,
+        old.retain(|_, square| self.regions.contains_key(&square.region));
+        // The squares of each region, and whether it has another surface now.
+        let mut regions: BTreeMap<u32, (Vec<TileKey>, bool)> = BTreeMap::new();
+        for key in keys {
+            let stamp = world.stamp(key);
+            let known = old.remove(&key);
+            let is_new = known.as_ref().is_none_or(|square| square.stamp != stamp);
+            let square = match known {
+                Some(square) if !is_new => square,
+                known => {
+                    let region = known.map_or_else(|| self.region_for(world, key), |square| square.region);
+                    Square {
+                        region,
+                        stamp,
+                        patches: world.patches(key, &self.regions[&region].frame, self.style),
+                    }
+                }
             };
-            (fluid, surface)
-        });
-        Some(Picture {
-            origin: to_world(origin),
-            surfaces: surfaces.collect(),
+            let (squares, changed) = regions.entry(square.region).or_default();
+            squares.push(key);
+            *changed |= is_new;
+            self.squares.insert(key, square);
+        }
+        for gone in old.into_values() {
+            if let Some((_, changed)) = regions.get_mut(&gone.region) {
+                *changed = true;
+            }
+        }
+        self.regions.retain(|number, _| regions.contains_key(number));
+        let mut picture = Picture {
             until: now + world.until_next_step(),
-        })
+            ..Picture::default()
+        };
+        for (number, region) in &mut self.regions {
+            let (squares, changed) = &regions[number];
+            if *changed {
+                region.surfaces = surfaces(squares.iter().flat_map(|key| &self.squares[key].patches));
+            }
+            let site = Site::of(region.id, &region.frame);
+            let parts = region.surfaces.iter();
+            picture
+                .surfaces
+                .extend(parts.map(|(fluid, surface)| ((*number, *fluid), (site, surface.clone()))));
+        }
+        Some(picture)
     }
+}
+
+/// One mesh a fluid.
+fn surfaces<'a>(patches: impl Iterator<Item = &'a Patch>) -> BTreeMap<u16, LiveSurface> {
+    let mut meshes: BTreeMap<u16, (Vec<SurfaceVertex>, Vec<u32>)> = BTreeMap::new();
+    for patch in patches {
+        let (vertices, indices) = meshes.entry(patch.fluid.0).or_default();
+        let first = vertices.len() as u32;
+        vertices.extend(patch.vertices.iter().map(vertex));
+        // The engine's axes are the other way round.
+        let corners = patch.triangles.iter().flat_map(|&[a, b, c]| [a, c, b]);
+        indices.extend(corners.map(|index| first + index));
+    }
+    let surfaces = meshes.into_iter().map(|(fluid, (vertices, indices))| {
+        let surface = LiveSurface {
+            vertices: Arc::from(vertices),
+            indices: Arc::from(indices),
+            look: fluids::look(FluidId(fluid)),
+            behind: 0.0,
+        };
+        (fluid, surface)
+    });
+    surfaces.collect()
 }

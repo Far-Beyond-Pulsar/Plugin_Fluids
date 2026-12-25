@@ -32,6 +32,6 @@ pub use terrain::{CellRect, Columns, HeightField, Span, Terrain, for_each_centre
 pub use tile::TileKey;
 pub use units::{Amount, CellSize, SOLID, depth, metres};
 pub use world::{
-    ContainerId, End, Hull, HullColumn, Ledger, Patch, Place, PortId, Sample, Settings, Stamp, Stats, Style, TileView,
-    Vertex, WetColumn, World,
+    ContainerId, End, Footprint, Hull, HullColumn, Ledger, Patch, Place, PortId, Sample, Settings, Stamp, Stats, Style,
+    TileView, Vertex, WetColumn, World,
 };

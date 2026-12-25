@@ -14,12 +14,13 @@
 //! and beyond. Those to the left and nearer are its own only where no square
 //! there draws them.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 
 use super::World;
+use crate::area::Area;
 use crate::body::Rest;
 use crate::fluid::FluidId;
-use crate::grid::{Frame, Joint, Lie};
+use crate::grid::{Frame, Grid, Joint, Lie};
 use crate::kernel::{CELLS, FALL, Floats, GRAVITY, Ints, N, STRIDE, at};
 use crate::tile::{Around, Edge, LinkEnd, NONE, Tile, TileKey};
 use crate::units::{SOLID, depth, metres};
@@ -58,9 +59,12 @@ pub struct Vertex {
     pub at: [f32; 3],
     /// In metres; of a falling sheet, that of the water at its lip.
     pub depth: f32,
-    /// Metres a second along the frame's level axes.
+    /// Metres a second along the frame's level axes. On a ball the ground is
+    /// not level with the frame far from its origin: there the axes are what
+    /// they become going straight over the ball to this place, which keeps
+    /// level.
     pub flow: [f32; 2],
-    /// Metres the surface climbs for each metre along them, taken over
+    /// Metres the surface climbs for each metre along those, taken over
     /// the columns around this one: smoother than the triangles are.
     pub slope: [f32; 2],
     /// Metres a second the surface rose in the last step: that long before
@@ -90,6 +94,30 @@ pub enum Style {
     Blocks,
 }
 
+/// The squares of a world that had fluid in them.
+#[derive(Clone, Debug)]
+pub struct Footprint {
+    grid: Grid,
+    wet: HashSet<TileKey>,
+}
+
+impl Footprint {
+    /// Whether there may be fluid in an area: a square of it that touches the
+    /// area has some.
+    pub fn is_in(&self, area: &Area) -> bool {
+        if self.wet.is_empty() {
+            return false;
+        }
+        match self.grid.squares(area, 0, self.wet.len()) {
+            Some(squares) => squares.iter().any(|key| self.wet.contains(key)),
+            None => {
+                let meets = self.grid.may_meet(area, 0);
+                self.wet.iter().any(|key| meets(*key))
+            }
+        }
+    }
+}
+
 /// What a square's patches were made from: the same while they are.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Stamp([u64; 9]);
@@ -98,6 +126,14 @@ impl World {
     /// The squares with fluid in them.
     pub fn squares_in_use(&self) -> impl Iterator<Item = TileKey> + '_ {
         self.by_key.keys().chain(self.rests.keys()).copied()
+    }
+
+    /// Those squares, for whoever asks after the world went on.
+    pub fn footprint(&self) -> Footprint {
+        Footprint {
+            wet: self.squares_in_use().collect(),
+            grid: self.grid.clone(),
+        }
     }
 
     pub fn stamp(&self, key: TileKey) -> Stamp {

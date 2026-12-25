@@ -15,7 +15,9 @@ use std::sync::Arc;
 use base64::Engine as _;
 use base64::prelude::BASE64_STANDARD;
 use engine_class_derive::{engine_class, world_component};
-use fluids_sim::{BodyId, FluidId, Saved, SavedBody, SavedSquare, TileKey, World as FluidWorld};
+use fluids_sim::{
+    Ball, BallId, BodyId, FluidId, Saved, SavedBody, SavedSquare, Settings, TileKey, World as FluidWorld,
+};
 use pulsar_scene_model::attachments::{self, NewInstance};
 use pulsar_scene_model::world_ext::{SceneWorldExt, SpawnObject};
 use pulsar_scenedb::{Entity, World};
@@ -40,8 +42,9 @@ pub struct FluidStateComponent {
 #[world_component]
 impl FluidStateComponent {}
 
-/// Which part of the world a [`State`] is: a region, or the bodies.
-pub(crate) type Part = Option<[i32; 2]>;
+/// Which part of the world a [`State`] is: a region, by the number of its
+/// ground and where it is on that, or the bodies.
+pub(crate) type Part = Option<(u32, [i32; 2])>;
 
 /// A part of the fluid world, to be shared and not changed.
 #[derive(Clone, Default, Serialize, Deserialize)]
@@ -53,6 +56,8 @@ struct Kept {
     part: Part,
     /// A column's width in metres.
     cell: f64,
+    /// The planets it is on.
+    balls: BTreeMap<BallId, Ball>,
     /// Which world its squares' numbers are of ([`crate::simulation`]). None
     /// when they were read.
     made: Option<u32>,
@@ -77,6 +82,8 @@ impl fmt::Debug for State {
 struct Packed {
     part: Part,
     cell: f64,
+    /// Planets: the number of each, its radius, and how it pulls.
+    balls: Vec<(u32, f64, f64)>,
     /// The fluids' names, by the numbers they have in `data`.
     fluids: Vec<String>,
     /// Bodies and squares as `fluids_sim` writes them, in base64.
@@ -93,13 +100,14 @@ impl From<State> for Packed {
         }
         data.extend((kept.squares.len() as u32).to_le_bytes());
         for (key, (_, square)) in &kept.squares {
-            data.extend(key.x.to_le_bytes());
-            data.extend(key.y.to_le_bytes());
+            key.write(&mut data);
             square.write(&mut data);
         }
+        let balls = kept.balls.iter();
         Self {
             part: kept.part,
             cell: kept.cell,
+            balls: balls.map(|(id, ball)| (id.0, ball.radius, ball.gravity)).collect(),
             fluids: fluids::names(),
             data: BASE64_STANDARD.encode(data),
         }
@@ -118,9 +126,15 @@ impl From<Packed> for State {
 
 impl Packed {
     fn open(&self) -> Option<Kept> {
+        let size = Settings::default().cell;
+        let ball = |&(id, radius, gravity): &(u32, f64, f64)| {
+            let is_one = id < BallId::END && radius >= 1.0 && radius.is_finite() && gravity.is_finite();
+            is_one.then(|| (BallId(id), Ball::new(radius, gravity, size)))
+        };
         let mut kept = Kept {
             part: self.part,
             cell: self.cell,
+            balls: self.balls.iter().map(ball).collect::<Option<_>>()?,
             ..Kept::default()
         };
         if self.data.is_empty() {
@@ -137,10 +151,10 @@ impl Packed {
             kept.bodies.insert(id, body);
         }
         for _ in 0..word(from)? {
-            let [x, y] = [word(from)?, word(from)?].map(u32::cast_signed);
+            let key = TileKey::read(from)?;
             let mut square = SavedSquare::read(from)?;
             square.rename(now);
-            kept.squares.insert(TileKey { x, y }, (0, Arc::new(square)));
+            kept.squares.insert(key, (0, Arc::new(square)));
         }
         Some(kept)
     }
@@ -163,11 +177,19 @@ pub(crate) fn parts(world: &FluidWorld, made: u32, before: &BTreeMap<Part, State
     };
     let mut parts = BTreeMap::new();
     let bodies: BTreeMap<_, _> = world.changed_bodies().collect();
+    let ball = |id: BallId| Some((id, *world.ball(id)?));
     if !bodies.is_empty() {
-        parts.insert(None, Kept { bodies, ..of(None) });
+        let on = bodies.values().filter_map(|body| ball(body.spec.area.ball()?));
+        let balls = on.collect();
+        let kept = Kept {
+            bodies,
+            balls,
+            ..of(None)
+        };
+        parts.insert(None, kept);
     }
     for (key, number) in world.changed_squares() {
-        let region = Some([key.x >> REGION, key.y >> REGION]);
+        let region = Some((key.land.number(), [key.x >> REGION, key.y >> REGION]));
         let old = before.get(&region).filter(|old| old.0.made == Some(made));
         let square = match old.and_then(|old| old.0.squares.get(&key)) {
             Some((was, square)) if *was == number => square.clone(),
@@ -176,7 +198,10 @@ pub(crate) fn parts(world: &FluidWorld, made: u32, before: &BTreeMap<Part, State
                 None => continue,
             },
         };
-        let kept = parts.entry(region).or_insert_with(|| of(region));
+        let kept = parts.entry(region).or_insert_with(|| Kept {
+            balls: key.land.on_ball().and_then(|(id, _)| ball(id)).into_iter().collect(),
+            ..of(region)
+        });
         kept.squares.insert(key, (number, square));
     }
     let same = |a: &Kept, b: &Kept| {
@@ -187,7 +212,7 @@ pub(crate) fn parts(world: &FluidWorld, made: u32, before: &BTreeMap<Part, State
                 .map(|(key, kept)| (*key, kept.0))
                 .collect::<Vec<_>>()
         };
-        a.made == b.made && a.bodies == b.bodies && numbers(a) == numbers(b)
+        a.made == b.made && a.balls == b.balls && a.bodies == b.bodies && numbers(a) == numbers(b)
     };
     parts
         .into_iter()
@@ -214,7 +239,8 @@ pub(crate) fn is_here(world: &World) -> bool {
 /// What the scene's objects say, for a world with columns `cell` metres wide.
 pub(crate) fn found(world: &World, cell: f64) -> Option<Saved> {
     let mut saved = Saved {
-        cell: fluids_sim::Settings::default().cell,
+        cell: Settings::default().cell,
+        balls: BTreeMap::new(),
         bodies: BTreeMap::new(),
         squares: BTreeMap::new(),
     };
@@ -229,6 +255,7 @@ pub(crate) fn found(world: &World, cell: f64) -> Option<Saved> {
             );
             return None;
         }
+        saved.balls.extend(&kept.balls);
         saved
             .bodies
             .extend(kept.bodies.iter().map(|(id, body)| (*id, body.clone())));
@@ -264,7 +291,10 @@ pub(crate) fn keep(world: &mut World, now: impl FnOnce(&BTreeMap<Part, State>) -
 fn add(world: &mut World, part: Part, state: State) {
     let (id, name) = match part {
         None => ("fluid-state".to_string(), "Fluid state".to_string()),
-        Some([x, y]) => (format!("fluid-state.{x}.{y}"), format!("Fluid state {x}, {y}")),
+        Some((land, [x, y])) => (
+            format!("fluid-state.{land}.{x}.{y}"),
+            format!("Fluid state {land}: {x}, {y}"),
+        ),
     };
     let object = SpawnObject {
         stable_id: Some(id),
