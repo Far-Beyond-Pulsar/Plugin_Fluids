@@ -1,6 +1,7 @@
 # Plugin_Fluids
 
-Fluids (water, fog, clouds, smoke) behind one interface: the fluid world, the gameplay components and what shows them.
+Water, lava and other liquids that flow over whatever ground a level has: the fluid world and the gameplay components.
+The goal is every fluid behind one interface; air, fog, clouds and smoke are not built here.
 
 `pulsar.fluids` ("Fluids") is a plugin of
 [Pulsar-Native](https://github.com/Far-Beyond-Pulsar/Pulsar-Native), the engine and editor that renders with
@@ -119,7 +120,7 @@ its whole box, and the ground hides what lies under it (`fluids_component::at_re
 
 Phase F1 (pond and bucket) is built and was tried in the editor on an RTX 3060, in a
 mesh and in a voxel level. Phase F2 (looks right) is built. Phase F3 (whole world) is in progress: fluids are
-saved with a game, and players see the server's. Not yet: seas and planets.
+saved with a game, and players see the server's. Not yet: seas, planets, and anything that is not a liquid.
 
 | Crate | Path | What |
 |---|---|---|
