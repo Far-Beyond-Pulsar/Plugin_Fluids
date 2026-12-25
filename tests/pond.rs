@@ -10,7 +10,7 @@ use fluids_component::*;
 // Links the plugin's descriptor and `build`.
 use fluids_plugin as _;
 use glam::{DVec3, Vec3};
-use helio_water_api::LiveSurface;
+use helio_water_api::{LiveSurface, SurfaceChange};
 use pulsar_component_lifecycle::SessionKind;
 use pulsar_events::gamma::{Channel, SubscribeOptions};
 use pulsar_events::{EventHub, FlushPoint};
@@ -850,8 +850,24 @@ fn a_boat_makes_waves_in_the_sea_and_a_sea_that_goes_leaves_nothing() {
     assert!((1..40).contains(&stats.awake), "{stats:?}");
     level.assert_exact();
 
+    // Whoever placed the sea draws it, so it is told how high it stands.
+    let changes: Vec<_> = level.world.query::<&SurfaceChange>().collect();
+    let &[(object, change)] = &changes[..] else {
+        panic!("one sea has one change, not {}", changes.len());
+    };
+    assert_eq!(change.of, sea);
+    let placed = world_matrix_of(&level.world, object).unwrap();
+    let points = change.squares.iter().flat_map(|square| square.points.iter());
+    let places = points.map(|point| placed.transform_point3(Vec3::from_array(point.place).as_dvec3()));
+    let far_off_level = |place: &DVec3| place.y.abs() > 0.05 && place.distance(DVec3::ZERO) < 60.0;
+    let waves = places.clone().filter(far_off_level).count();
+    assert!(waves > 20, "{waves} places off its level");
+    assert!(places.clone().all(|place| place.y.abs() < 2.0));
+    assert_eq!(level.world.query::<&LiveSurface>().count(), 0, "nothing draws it twice");
+
     level.world.despawn(sea);
     level.play(0.1);
+    assert_eq!(level.world.query::<&SurfaceChange>().count(), 0);
     assert!(level.session().is_none(), "nothing is left to simulate");
     assert!(Liquids::of(&level.world).is_empty());
 }

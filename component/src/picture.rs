@@ -3,11 +3,14 @@
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
-use fluids_sim::{Ball, BallId, FluidId, Frame, Patch, Stamp, Style, TileKey, Vertex, World};
+use fluids_sim::{
+    Ball, BallId, BodyId, FluidId, Frame, Patch, SeaChange, SeaPoint, Stamp, Style, TileKey, Vertex, World,
+};
 use glam::{DMat3, DMat4, DQuat, DVec3};
-use helio_water_api::{LiveSurface, SurfaceVertex};
+use helio_water_api::{ChangePoint, ChangedSquare, LiveSurface, SurfaceChange, SurfaceVertex};
 use pulsar_scene_model::Transform;
 use pulsar_scene_model::hierarchy_transform::from_matrix;
+use pulsar_scenedb::Entity;
 use pulsar_solids::Placement;
 
 use crate::fluids;
@@ -19,8 +22,23 @@ use crate::ground::to_world;
 /// in the renderer's list.
 const WIDEST: f64 = 8000.0;
 
-/// A part of the surface: of which region, and of which fluid.
-pub type Part = (u32, u16);
+/// A part of the picture: of which region, and what of it.
+pub type Part = (u32, Of);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Of {
+    Fluid(u16),
+    /// The bits of the sea's object.
+    Sea(u64),
+}
+
+/// What is to be seen of a part.
+#[derive(Clone, Debug)]
+pub enum Shown {
+    Surface(LiveSurface),
+    /// Whoever placed a sea draws it: this is what was done to it.
+    Change(SurfaceChange),
+}
 
 /// Where a part of the surface is.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -59,10 +77,10 @@ impl Site {
     }
 }
 
-/// Every fluid's surface.
+/// Every fluid's surface, and what was done to the seas.
 #[derive(Clone, Debug, Default)]
 pub struct Picture {
-    pub surfaces: BTreeMap<Part, (Site, LiveSurface)>,
+    pub parts: BTreeMap<Part, (Site, Shown)>,
     /// The game time at which the next step is due. Until then the surface
     /// glides to where it is pictured.
     pub until: f64,
@@ -82,13 +100,14 @@ struct Region {
     ball: Option<Ball>,
     /// It stays, or every square would change.
     frame: Frame,
-    surfaces: BTreeMap<u16, LiveSurface>,
+    shown: BTreeMap<Of, Shown>,
 }
 
 struct Square {
     region: u32,
     stamp: Stamp,
     patches: Vec<Patch>,
+    change: Option<(BodyId, ChangedSquare)>,
 }
 
 /// Keeps what of the surface did not change.
@@ -124,14 +143,15 @@ impl Painter {
             id,
             ball: id.and_then(|id| world.ball(id)).copied(),
             frame,
-            surfaces: BTreeMap::new(),
+            shown: BTreeMap::new(),
         };
         self.regions.insert(number, region);
         number
     }
 
-    /// The world as it is `now`, in game time, if that is not as it was.
-    pub fn paint(&mut self, world: &World, now: f64) -> Option<Picture> {
+    /// The world as it is `now`, in game time, if that is not as it was. `seas`
+    /// are the objects of its seas.
+    pub fn paint(&mut self, world: &World, seas: &HashMap<BodyId, Entity>, now: f64) -> Option<Picture> {
         if self.seen == Some(world.revision()) {
             return None;
         }
@@ -154,10 +174,13 @@ impl Painter {
                 Some(square) if !is_new => square,
                 known => {
                     let region = known.map_or_else(|| self.region_for(world, key), |square| square.region);
+                    let frame = &self.regions[&region].frame;
+                    let change = world.changes(key, frame);
                     Square {
                         region,
                         stamp,
-                        patches: world.patches(key, &self.regions[&region].frame, self.style),
+                        patches: world.patches(key, frame, self.style),
+                        change: change.map(|change| (change.sea, square_of(&change))),
                     }
                 }
             };
@@ -179,20 +202,23 @@ impl Painter {
         for (number, region) in &mut self.regions {
             let (squares, changed) = &regions[number];
             if *changed {
-                region.surfaces = surfaces(squares.iter().flat_map(|key| &self.squares[key].patches));
+                let squares = || squares.iter().map(|key| &self.squares[key]);
+                region.shown = surfaces(squares().flat_map(|square| &square.patches)).collect();
+                let changes = squares().filter_map(|square| square.change.as_ref());
+                region.shown.extend(changes_of(changes, seas));
             }
             let site = Site::of(region.id, &region.frame);
-            let parts = region.surfaces.iter();
+            let parts = region.shown.iter();
             picture
-                .surfaces
-                .extend(parts.map(|(fluid, surface)| ((*number, *fluid), (site, surface.clone()))));
+                .parts
+                .extend(parts.map(|(of, shown)| ((*number, *of), (site, shown.clone()))));
         }
         Some(picture)
     }
 }
 
 /// One mesh a fluid.
-fn surfaces<'a>(patches: impl Iterator<Item = &'a Patch>) -> BTreeMap<u16, LiveSurface> {
+fn surfaces<'a>(patches: impl Iterator<Item = &'a Patch>) -> impl Iterator<Item = (Of, Shown)> {
     let mut meshes: BTreeMap<u16, (Vec<SurfaceVertex>, Vec<u32>)> = BTreeMap::new();
     for patch in patches {
         let (vertices, indices) = meshes.entry(patch.fluid.0).or_default();
@@ -202,14 +228,55 @@ fn surfaces<'a>(patches: impl Iterator<Item = &'a Patch>) -> BTreeMap<u16, LiveS
         let corners = patch.triangles.iter().flat_map(|&[a, b, c]| [a, c, b]);
         indices.extend(corners.map(|index| first + index));
     }
-    let surfaces = meshes.into_iter().map(|(fluid, (vertices, indices))| {
+    meshes.into_iter().map(|(fluid, (vertices, indices))| {
         let surface = LiveSurface {
             vertices: Arc::from(vertices),
             indices: Arc::from(indices),
             look: fluids::look(FluidId(fluid)),
             behind: 0.0,
         };
-        (fluid, surface)
-    });
-    surfaces.collect()
+        (Of::Fluid(fluid), Shown::Surface(surface))
+    })
+}
+
+const _: () = assert!(SeaChange::SIDE == ChangedSquare::SIDE);
+
+/// In the engine's axes.
+fn square_of(change: &SeaChange) -> ChangedSquare {
+    let point = |point: &SeaPoint| {
+        let [x, y, height] = point.at;
+        ChangePoint {
+            place: [x, height, y],
+            rise: point.rise,
+            foam: point.foam,
+            hole: f32::from(u8::from(point.hole)),
+            dry_under: point.dry_under.unwrap_or(ChangePoint::NOT_DRY),
+            unused: 0.0,
+        }
+    };
+    ChangedSquare {
+        points: change.points.iter().map(point).collect(),
+    }
+}
+
+/// What was done to each sea.
+fn changes_of<'a>(
+    squares: impl Iterator<Item = &'a (BodyId, ChangedSquare)>,
+    seas: &HashMap<BodyId, Entity>,
+) -> impl Iterator<Item = (Of, Shown)> {
+    let mut changes: BTreeMap<u64, (Entity, Vec<ChangedSquare>)> = BTreeMap::new();
+    for (sea, square) in squares {
+        if let Some(&object) = seas.get(sea) {
+            let of = changes.entry(object.bits()).or_insert((object, Vec::new()));
+            of.1.push(square.clone());
+        }
+    }
+    changes.into_iter().map(|(bits, (of, squares))| {
+        let change = SurfaceChange {
+            of,
+            squares: squares.into(),
+            behind: 0.0,
+        };
+        (Of::Sea(bits), Shown::Change(change))
+    })
 }

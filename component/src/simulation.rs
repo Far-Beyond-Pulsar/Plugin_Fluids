@@ -476,6 +476,18 @@ impl Simulation {
         })
     }
 
+    /// The object of each sea.
+    fn sea_objects(&self) -> HashMap<BodyId, Entity> {
+        let bodies = self
+            .things
+            .values()
+            .filter_map(|(object, thing, placed)| match (thing, placed) {
+                (Thing::Body(spec), Placed::Body(body)) if spec.supply == Supply::Sea => Some((*body, *object)),
+                _ => None,
+            });
+        bodies.collect()
+    }
+
     /// Tells what containers hold and sensors see.
     fn read(
         &mut self,
@@ -807,7 +819,10 @@ impl Shared {
     /// Makes the surface as it is `now`, in game time.
     fn paint(&self, now: f64) {
         if let Some(picture) = self
-            .with(|simulation| simulation.painter.paint(&simulation.world, now))
+            .with(|simulation| {
+                let seas = simulation.sea_objects();
+                simulation.painter.paint(&simulation.world, &seas, now)
+            })
             .flatten()
         {
             *self.picture.lock() = Some(picture);

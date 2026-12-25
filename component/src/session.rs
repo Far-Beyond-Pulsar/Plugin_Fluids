@@ -12,7 +12,7 @@ use std::sync::Arc;
 use editor_task_queue::{ServiceDescription, ServiceHandle, ThreadRole};
 use fluids_sim::{BodySpec, Place, Spot, Style};
 use glam::{DMat4, DVec3};
-use helio_water_api::LiveSurface;
+use helio_water_api::{LiveSurface, SurfaceChange};
 use pulsar_class::replication::has_authority;
 use pulsar_component_lifecycle::{ActorCx, SessionKind, SessionScope, WorldActor};
 use pulsar_scene_model::hierarchy_transform::world_matrix_of;
@@ -25,7 +25,7 @@ use crate::events::Ids;
 use crate::globes::Globes;
 use crate::ground::{self, Source};
 use crate::kept;
-use crate::picture::{Part, Picture, Site};
+use crate::picture::{Part, Picture, Shown, Site};
 use crate::seas;
 use crate::simulation::{Point, Shared, Thing};
 use crate::{FluidBodyComponent, FluidContainerComponent, FluidPortComponent, FluidSensorComponent};
@@ -183,7 +183,7 @@ pub struct FluidSession {
     /// to claim what is its own.
     came_back: bool,
     events: Option<Ids>,
-    /// The objects that hold the surfaces, and where each is.
+    /// The objects that hold the picture's parts, and where each is.
     drawn: BTreeMap<Part, (Entity, Site)>,
     /// The game time until which it glides, and how far behind it is drawn.
     glides_until: f64,
@@ -261,20 +261,22 @@ impl FluidSession {
         for &(object, _) in self.drawn.values() {
             if let Some(mut surface) = world.get_mut::<LiveSurface>(object) {
                 surface.behind = behind;
+            } else if let Some(mut change) = world.get_mut::<SurfaceChange>(object) {
+                change.behind = behind;
             }
         }
     }
 
-    /// Puts the surface in the scene, an object a part.
+    /// Puts the picture in the scene, an object a part.
     fn draw(&mut self, world: &mut World, picture: Picture) {
         self.drawn.retain(|part, (object, _)| {
-            let stays = picture.surfaces.contains_key(part) && world.is_alive(*object);
+            let stays = picture.parts.contains_key(part) && world.is_alive(*object);
             if !stays && world.is_alive(*object) {
                 world.despawn_tree(*object);
             }
             stays
         });
-        for (part, (site, surface)) in picture.surfaces {
+        for (part, (site, shown)) in picture.parts {
             let (object, at) = self.drawn.entry(part).or_insert_with(|| {
                 // No id or name, so nothing lists or saves it.
                 let object = world.spawn_bundle((site.transform(&self.globes), Visibility::default(), Transient));
@@ -284,13 +286,11 @@ impl FluidSession {
                 *at = site;
                 world.insert(*object, site.transform(&self.globes));
             }
-            world.insert(
-                *object,
-                LiveSurface {
-                    behind: self.behind,
-                    ..surface
-                },
-            );
+            let behind = self.behind;
+            match shown {
+                Shown::Surface(surface) => world.insert(*object, LiveSurface { behind, ..surface }),
+                Shown::Change(change) => world.insert(*object, SurfaceChange { behind, ..change }),
+            };
         }
         self.glides_until = picture.until;
     }
