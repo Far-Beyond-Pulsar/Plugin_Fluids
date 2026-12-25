@@ -5,7 +5,7 @@ use fluids_sim::{Area, BodySpec, Supply};
 use glam::{DMat4, DVec3};
 
 use crate::fluids;
-use crate::globes::Globes;
+use crate::globes::{Globe, Globes};
 use crate::ground::to_sim;
 use crate::session::{InFluid, Not, Scene};
 use crate::simulation::Thing;
@@ -57,35 +57,8 @@ impl FluidBodyComponent {
     pub(crate) fn spec(&self, globes: &Globes, object: DMat4) -> Result<BodySpec, String> {
         let half = self.size.map(|size| f64::from(size.max(0.0)) * 0.5);
         let at = object.w_axis.truncate();
-        let (area, level) = match globes.over(at) {
-            Some(globe) => {
-                let there = globe.place.to_local(at);
-                let up = there.try_normalize().ok_or("it is in the middle of a planet")?;
-                let level = |axis: DVec3| {
-                    let along = globe.place.rotation.inverse() * axis.normalize_or_zero();
-                    let along = along - up * up.dot(along);
-                    // One that stands upright shows no way.
-                    (along.length() > 1.0e-3).then(|| along.normalize())
-                };
-                let axes = [object.x_axis, object.z_axis].map(|axis| level(axis.truncate()));
-                let along = axes[0].or(axes[1]).unwrap_or(up.any_orthonormal_vector());
-                let area = Area::Round {
-                    ball: globe.id,
-                    middle: up.to_array(),
-                    along: along.to_array(),
-                    half,
-                };
-                (area, there.length() - globe.ball.radius)
-            }
-            None => {
-                let [x, y, level] = to_sim(at.to_array());
-                let area = Area::Flat {
-                    min: [x - half[0], y - half[1]],
-                    max: [x + half[0], y + half[1]],
-                };
-                (area, level)
-            }
-        };
+        let axes = [object.x_axis, object.z_axis].map(|axis| axis.truncate());
+        let (area, level) = around(globes.over(at), at, axes, half)?;
         Ok(BodySpec {
             fluid: fluids::named(&self.fluid)?,
             area,
@@ -94,6 +67,41 @@ impl FluidBodyComponent {
             supply: if self.endless { Supply::Endless } else { Supply::Own },
         })
     }
+}
+
+/// The ground as far as `half` each way from a point, and how high that is: on
+/// the planet, if it is on one, along these axes of an object, elsewhere along
+/// the world's.
+pub(crate) fn around(
+    globe: Option<&Globe>,
+    at: DVec3,
+    axes: [DVec3; 2],
+    half: [f64; 2],
+) -> Result<(Area, f64), &'static str> {
+    let Some(globe) = globe else {
+        let [x, y, level] = to_sim(at.to_array());
+        let area = Area::Flat {
+            min: [x - half[0], y - half[1]],
+            max: [x + half[0], y + half[1]],
+        };
+        return Ok((area, level));
+    };
+    let there = globe.place.to_local(at);
+    let up = there.try_normalize().ok_or("it is in the middle of a planet")?;
+    let level = |axis: DVec3| {
+        let along = globe.place.rotation.inverse() * axis.normalize_or_zero();
+        let along = along - up * up.dot(along);
+        // One that stands upright shows no way.
+        (along.length() > 1.0e-3).then(|| along.normalize())
+    };
+    let along = level(axes[0]).or(level(axes[1])).unwrap_or(up.any_orthonormal_vector());
+    let area = Area::Round {
+        ball: globe.id,
+        middle: up.to_array(),
+        along: along.to_array(),
+        half,
+    };
+    Ok((area, there.length() - globe.ball.radius))
 }
 
 impl InFluid for FluidBodyComponent {

@@ -3,7 +3,7 @@
 
 use std::sync::Arc;
 
-use fluids_sim::{BallId, Footprint, Sample, Spot, World as FluidWorld};
+use fluids_sim::{Area, Footprint, Sample, Spot, World as FluidWorld};
 use glam::DVec3;
 use pulsar_liquids::{Liquid, Liquids, LiveLiquid, Pool, Solid, Wet};
 use pulsar_scene_model::attachments::ComponentOwner;
@@ -23,11 +23,11 @@ pub(crate) struct Squares {
     seen: Option<(u32, u64)>,
 }
 
-/// A sea of the fluid world: it is under its level wherever that is.
+/// A sea of the fluid world: it is under its level all over its area.
 pub(crate) struct Sea {
     /// Whose it is.
     pub object: Entity,
-    pub ball: Option<BallId>,
+    pub area: Area,
     pub level: f64,
 }
 
@@ -45,11 +45,11 @@ impl Squares {
 
     /// Whether any may be within `reach` of a point.
     fn is_near(&self, p: DVec3, reach: f64, globes: &Globes) -> bool {
-        let is_in = |wet: &Footprint| wet.is_in(&globes.around(p, reach));
+        let Some(wet) = &self.wet else { return false };
         let spot = globes.spot(p);
-        let ball = spot.land.on_ball().map(|(ball, _)| ball);
         let mut seas = self.seas.iter();
-        seas.any(|sea| sea.ball == ball && spot.at[2] - reach < sea.level) || self.wet.as_ref().is_some_and(is_in)
+        seas.any(|sea| spot.at[2] - reach < sea.level && wet.is_by(&sea.area, spot, reach))
+            || wet.is_in(&globes.around(p, reach))
     }
 }
 
@@ -100,7 +100,7 @@ impl LiveLiquid for Live {
     }
 
     fn has(&self, pool: &Pool) -> bool {
-        let is_it = |sea: &Sea| pool.basin.is_none() && sea.object == pool.object;
+        let is_it = |sea: &Sea| sea.object == pool.object;
         self.shared.squares(|squares| squares.seas.iter().any(is_it))
     }
 

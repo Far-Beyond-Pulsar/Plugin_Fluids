@@ -1,4 +1,5 @@
-//! Seas: endless bodies too large to look at ([`Supply::Sea`]).
+//! Seas: endless bodies too large to look at ([`Supply::Sea`]). A lake that
+//! keeps its level is one whose area ends.
 //!
 //! A sea is a level and an area. Its water is in every column there that has
 //! ground below the level, and nobody walks over them: a square is looked at
@@ -10,6 +11,9 @@
 //! holds what the ground says. An edit of the ground is something that
 //! happens, and the only one that does not leave fluid behind to tell of it:
 //! [`World::dug`] finds out what it opened.
+//!
+//! Where a sea's area ends over ground below its level it would run out for
+//! ever. [`World::rim`] and [`World::side_at`] tell before it is made.
 //!
 //! [`Supply::Sea`]: crate::Supply::Sea
 
@@ -69,8 +73,76 @@ impl Seas {
     }
 }
 
+/// What is where the area of a body ends.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Side {
+    /// Ground, as high as the body or higher: it stays in.
+    Shore,
+    /// Ground below its level: it runs out.
+    Open,
+    /// No ground at all.
+    Nothing,
+}
+
 impl World {
+    /// The squares that a side of an area goes through, or None when the area
+    /// is in more than `most`.
+    pub fn rim(&self, area: &Area, most: usize) -> Option<Vec<TileKey>> {
+        let holds = self.grid.holds(area);
+        let mut squares = self.grid.squares(area, 0, most)?;
+        // An area has no dents: it has all of a square whose corners it has.
+        squares.retain(|key| {
+            let ringed = key.ringed();
+            let last = (N + 2) * (N + 2) - 1;
+            let corners = [0, N + 1, last - N - 1, last];
+            !corners
+                .into_iter()
+                .all(|corner| ringed.cells().nth(corner).is_some_and(&holds))
+        });
+        Some(squares)
+    }
+
+    /// What is at the side of a body's area in one square, None while the
+    /// ground there is not known.
+    pub fn side_at(&self, spec: &BodySpec, key: TileKey, terrain: &dyn Terrain) -> Option<Side> {
+        let mut columns = Columns::default();
+        if !terrain.columns(key.ringed(), self.settings.cell, &mut columns) {
+            return None;
+        }
+        let (level, bottom) = (depth(spec.level), depth(spec.bottom));
+        let within: Vec<bool> = key.ringed().cells().map(self.grid.holds(&spec.area)).collect();
+        let mut side = Side::Shore;
+        for index in (0..within.len()).filter(|&index| within[index]) {
+            let (i, j) = (index % (N + 2), index / (N + 2));
+            if !(1..=N).contains(&i) || !(1..=N).contains(&j) {
+                continue;
+            }
+            let mut beside = [index - 1, index + 1, index - N - 2, index + N + 2]
+                .into_iter()
+                .filter(|&beside| !within[beside])
+                .peekable();
+            if beside.peek().is_none() {
+                continue;
+            }
+            if columns.column(index).is_empty() {
+                return Some(Side::Nothing);
+            }
+            let filled = |span: &&Span| span.floor < level && span.ceiling > bottom;
+            let runs_to = |beside: usize| {
+                columns.column(index).iter().filter(filled).any(|span| {
+                    let mut beyond = columns.column(beside).iter().filter(|beyond| beyond.meets(*span));
+                    beyond.any(|beyond| beyond.floor.max(span.floor).saturating_add(self.limits.spill) < level)
+                })
+            };
+            if beside.any(runs_to) {
+                side = Side::Open;
+            }
+        }
+        Some(side)
+    }
+
     pub(super) fn add_sea(&mut self, id: BodyId, area: &Area) {
+        self.touch();
         self.seas.ids.push(id);
         self.seas.dry.clear();
         let within = self.grid.may_meet(area, 1);

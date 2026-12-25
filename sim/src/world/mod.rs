@@ -21,6 +21,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 
 pub use displace::{Hull, HullColumn};
 pub use moves::{ContainerId, End, Place, PortId, Sample};
+pub use sea::Side;
 pub use shown::{SeaChange, SeaPoint};
 pub use surface::{Footprint, Patch, Stamp, Style, Vertex};
 

@@ -20,7 +20,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use fluids_sim::{
-    Amount, BallId, BodyId, BodySpec, Contents, FluidId, SavedSquare, Settings, Standing, Supply, Terrain, TileKey,
+    Amount, BallId, BodyId, BodySpec, Contents, FluidId, SavedSquare, Settings, Standing, Terrain, TileKey,
     World as Fluid,
 };
 use pulsar_scene_model::attachments;
@@ -362,6 +362,17 @@ pub(crate) enum Heard {
     /// `None`: it is as the level has it, or gone.
     Body(BodyId, Option<Standing>),
     Container(Entity, Contents),
+}
+
+impl Heard {
+    /// The body it is of, or that a square is part of.
+    pub fn spec(&self) -> Option<&BodySpec> {
+        match self {
+            Self::Body(_, standing) => Some(&standing.as_ref()?.spec),
+            Self::Square(_, square) => Some(&square.as_ref()?.body.as_ref()?.1.spec),
+            _ => None,
+        }
+    }
 }
 
 /// Reads a message. `Ok(None)`: what it is of is not here yet.

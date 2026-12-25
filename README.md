@@ -37,10 +37,10 @@ there flows and what it weighs, caves included. It is
 told in turn what stands in the fluid and makes room for it (`World::displace`):
 the level rises by what a crate pushes aside, and a boat makes waves.
 
-## Seas
+## Seas and lakes
 
-A level's sea is whatever `pulsar_liquids` says is there without end: a water
-volume that is not bounded, on the plane or round a planet. The session takes it
+A level's sea is whatever `pulsar_liquids` says lies still there: a water volume,
+on the plane or round a planet, without end or bounded to a box. The session takes it
 over by itself, with no component of this plugin in the level
 (`fluids_component::seas`). It costs nothing until something comes to it, however
 large it is (`sim/KERNEL.md`). From then on:
@@ -54,6 +54,14 @@ large it is (`sim/KERNEL.md`). From then on:
 Ground that is hollow below its level when the level begins is full of it: nothing
 says whether a cave of the terrain is open to the sea. A level with a sea and no
 ground at all has no waves in it, and things float in it as before.
+
+A lake or a pool (a bounded water volume) is a sea that ends at the sides of its box,
+so the box has to reach into the shore or the walls all around. Where it ends over
+ground below the water, or over none, the water would run out into the level for ever:
+such a lake stays as it was placed, without waves, and things float in it. So does one
+of more than 4 km each way. A lake keeps its level as long as part of it lies still; a
+small one that is all in motion runs out through a channel dug to it. A pond that is to
+hold just what is in it is a Fluid Body.
 
 ## On planets
 

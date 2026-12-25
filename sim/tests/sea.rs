@@ -289,6 +289,58 @@ fn a_sea_waits_for_ground_that_is_not_known() {
     assert_exact(&world);
 }
 
+/// What is at the side of a lake 48 m across, or `half` each way.
+fn side(ground: &dyn Terrain, half: f64) -> Vec<Side> {
+    let world = world(Settings::default());
+    let lake = BodySpec {
+        supply: Supply::Sea,
+        ..pool(WATER, [-half; 2], [half; 2], 0.0)
+    };
+    let rim = world.rim(&lake.area, usize::MAX).expect("no most");
+    rim.into_iter()
+        .map(|key| world.side_at(&lake, key, ground).expect("known ground"))
+        .collect()
+}
+
+#[test]
+fn a_lakes_side_tells_whether_the_ground_holds_it() {
+    let bowl = |x: f64, y: f64| if x.hypot(y) < 20.0 { -3.0 } else { 1.0 };
+    let all = |half: f64, side_is: Side| {
+        let sides = side(&HeightField(bowl), half);
+        assert!(
+            !sides.is_empty() && sides.iter().all(|side| *side == side_is),
+            "{half}: {sides:?}"
+        );
+    };
+    all(100.0, Side::Shore);
+    all(24.0, Side::Shore);
+    // It ends in the water.
+    all(10.0, Side::Open);
+    // On one side the shore is cut.
+    let cut = |x: f64, y: f64| if x > 0.0 && y.abs() < 1.0 { -1.0 } else { bowl(x, y) };
+    let sides = side(&HeightField(cut), 24.0);
+    let open = sides.iter().filter(|side| **side == Side::Open).count();
+    assert!((1..=2).contains(&open) && !sides.contains(&Side::Nothing), "{sides:?}");
+    // A wall of the box's own size, as a pool has it.
+    let tank = |x: f64, y: f64| if x.abs().max(y.abs()) < 24.0 { -3.0 } else { 0.5 };
+    assert!(side(&HeightField(tank), 24.0).iter().all(|side| *side == Side::Shore));
+    // Nothing under it.
+    assert!(side(&Ground(|_, _| Vec::new()), 24.0).contains(&Side::Nothing));
+}
+
+#[test]
+fn a_large_lake_has_few_squares_at_its_side() {
+    let world = world(Settings::default());
+    let area = |half: f64| Area::Flat {
+        min: [-half; 2],
+        max: [half; 2],
+    };
+    // 1024 m are 64 squares of 16 m.
+    let rim = world.rim(&area(512.0), usize::MAX).unwrap();
+    assert_eq!(rim.len(), 4 * 63);
+    assert_eq!(world.rim(&area(512.0), 100), None);
+}
+
 /// The sea's picture at a place, from the square that has its middle.
 fn shown(world: &World, x: f64, y: f64) -> Option<SeaPoint> {
     let cell = world.settings().cell.metres();
@@ -372,6 +424,37 @@ fn a_pit_beside_the_sea_is_a_hole_in_it_until_it_is_full() {
     let full = shown(&world, 52.0, 4.0);
     assert!(full.is_none_or(|point| !point.hole && point.at[2].abs() < 0.05 && point.dry_under.is_none()));
     assert_eq!(triangles(&world), 0);
+}
+
+/// Squares of it have no water and none beside them, so nothing in them moves.
+#[test]
+fn a_large_pit_stays_a_hole_in_the_sea() {
+    let before = HeightField(coast);
+    let (mut world, _) = at_sea(&before);
+    let in_pit = |x: f64, y: f64| (48.0..96.0).contains(&x) && (0.0..48.0).contains(&y);
+    let pit = Ground(dug(in_pit, (-5.0, 9.0)));
+    let area = Area::Flat {
+        min: [47.0, -1.0],
+        max: [97.0, 49.0],
+    };
+    world.dug(&area, [-6.0, 3.0], &pit);
+    for _ in 0..300 {
+        world.step(&pit);
+    }
+    assert_eq!(world.stats().awake, 0);
+    for world in [&world, &again(&world, &pit)] {
+        for (x, y) in [(50.0, 2.0), (72.0, 24.0), (94.0, 46.0)] {
+            let point = shown(world, x, y).expect("the sea's picture has it");
+            assert!(point.hole && point.dry_under.unwrap() > 0.0, "{x}, {y}: {point:?}");
+        }
+    }
+    // Filled in again nothing is left of it.
+    world.dug(&area, [-6.0, 3.0], &before);
+    for _ in 0..300 {
+        world.step(&before);
+    }
+    assert!(shown(&world, 72.0, 24.0).is_none());
+    assert_eq!(world.stats().tiles, 0);
 }
 
 #[test]

@@ -33,5 +33,5 @@ pub use tile::TileKey;
 pub use units::{Amount, CellSize, SOLID, depth, metres};
 pub use world::{
     ContainerId, End, Footprint, Hull, HullColumn, Ledger, Patch, Place, PortId, Sample, SeaChange, SeaPoint, Settings,
-    Stamp, Stats, Style, TileView, Vertex, WetColumn, World,
+    Side, Stamp, Stats, Style, TileView, Vertex, WetColumn, World,
 };

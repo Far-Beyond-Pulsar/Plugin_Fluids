@@ -20,7 +20,7 @@ use super::World;
 use crate::area::Area;
 use crate::body::Rest;
 use crate::fluid::FluidId;
-use crate::grid::{Frame, Grid, Joint, Lie};
+use crate::grid::{Cell, Frame, Grid, Joint, Lie, Spot};
 use crate::kernel::{CELLS, FALL, Floats, GRAVITY, Ints, N, STRIDE, at};
 use crate::tile::{Around, Edge, LinkEnd, NONE, Tile, TileKey};
 use crate::units::{SOLID, depth, metres};
@@ -102,6 +102,14 @@ pub struct Footprint {
 }
 
 impl Footprint {
+    /// Whether an area may be within `reach` metres of a place on its ground.
+    pub fn is_by(&self, area: &Area, spot: Spot, reach: f64) -> bool {
+        let cell = self.grid.cell.metres();
+        let [x, y] = [0, 1].map(|axis| (spot.at[axis] / cell).floor() as i32);
+        let key = TileKey::of(Cell { land: spot.land, x, y });
+        self.grid.may_meet(area, (reach / cell).ceil() as i32)(key)
+    }
+
     /// Whether there may be fluid in an area: a square of it that touches the
     /// area has some.
     pub fn is_in(&self, area: &Area) -> bool {

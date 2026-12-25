@@ -29,6 +29,7 @@ use crate::kept::{self, Part, State};
 use crate::liquids::{Sea, Squares};
 use crate::online::{Follower, Heard, Teller};
 use crate::picture::{Painter, Picture};
+use crate::seas::Shores;
 
 /// Events kept for a game that does not collect them.
 const MOST_EVENTS: usize = 10_000;
@@ -110,9 +111,13 @@ pub enum Point {
 
 enum Placed {
     Body(BodyId),
+    /// A lake that is not the world's yet.
+    Lake(Shores),
     Port(PortId),
     Container(ContainerId),
-    Sensor { under: bool },
+    Sensor {
+        under: bool,
+    },
 }
 
 /// What a component can be asked without waiting for the fluid world.
@@ -243,7 +248,11 @@ impl Simulation {
         if sources.is_some() || globes.is_some() {
             self.ground.set(sources, globes);
         }
-        for Change { area, heights } in self.ground.changes(self.world.settings().cell) {
+        let dug = self.ground.changes(self.world.settings().cell);
+        if !dug.is_empty() {
+            self.look_at_shores_again();
+        }
+        for Change { area, heights } in dug {
             match heights {
                 Some(heights) => self.world.dug(&area, heights, &self.ground),
                 None => self.world.terrain_changed(&area, &self.ground),
@@ -313,7 +322,7 @@ impl Simulation {
             Some((_, _, Placed::Body(body))) => drop(self.world.remove_body(body)),
             Some((_, _, Placed::Port(port))) => self.world.remove_port(port),
             Some((_, _, Placed::Container(container))) => drop(self.world.remove_container(container)),
-            Some((_, _, Placed::Sensor { .. })) | None => {}
+            Some((_, _, Placed::Sensor { .. } | Placed::Lake(_))) | None => {}
         }
         if let Some(thing) = thing {
             self.place(id, thing, None);
@@ -327,11 +336,13 @@ impl Simulation {
             Thing::Body(spec) => {
                 let ball = |ball| self.world.ball(ball);
                 let is_its = |id: &BodyId| self.world.spec(*id).is_some_and(|saved| is_same(saved, spec, ball));
-                let body = match self.unclaimed.iter().position(is_its) {
-                    Some(saved) => self.unclaimed.swap_remove(saved),
-                    None => self.world.add_body(spec.clone(), &self.ground),
-                };
-                Placed::Body(body)
+                match self.unclaimed.iter().position(is_its) {
+                    Some(saved) => Placed::Body(self.unclaimed.swap_remove(saved)),
+                    None => match Shores::of(spec, &self.world) {
+                        Some(shores) => Placed::Lake(shores),
+                        None => Placed::Body(self.world.add_body(spec.clone(), &self.ground)),
+                    },
+                }
             }
             // `connect` opens it.
             Thing::Port { .. } => {
@@ -353,6 +364,42 @@ impl Simulation {
             Thing::Sensor { .. } => Placed::Sensor { under: false },
         };
         self.things.insert(id.bits(), (id, thing, placed));
+    }
+
+    /// Takes over the lakes that turn out to stay where they are.
+    fn take_lakes(&mut self) {
+        for (_, thing, placed) in self.things.values_mut() {
+            if let (Thing::Body(spec), Placed::Lake(shores)) = (thing, &mut *placed)
+                && shores.look(spec, &self.world, &self.ground)
+            {
+                *placed = Placed::Body(self.world.add_body(spec.clone(), &self.ground));
+            }
+        }
+    }
+
+    /// The ground is another: it may hold those that it did not.
+    fn look_at_shores_again(&mut self) {
+        for (_, thing, placed) in self.things.values_mut() {
+            if let (Thing::Body(spec), Placed::Lake(shores @ Shores::Open)) = (thing, &mut *placed)
+                && let Some(anew) = Shores::of(spec, &self.world)
+            {
+                *shores = anew;
+            }
+        }
+    }
+
+    /// Takes over the lakes that the server says it has.
+    fn take_lakes_of(&mut self, heard: &[Heard]) {
+        let bodies: Vec<&BodySpec> = heard.iter().filter_map(Heard::spec).collect();
+        for (_, thing, placed) in self.things.values_mut() {
+            if let (Thing::Body(spec), Placed::Lake(_)) = (thing, &*placed)
+                && bodies
+                    .iter()
+                    .any(|body| is_same(body, spec, |ball| self.world.ball(ball)))
+            {
+                *placed = Placed::Body(self.world.add_body(spec.clone(), &self.ground));
+            }
+        }
     }
 
     /// Points every port at the containers there are now.
@@ -402,6 +449,7 @@ impl Simulation {
     /// A step of `seconds`, with room for what stands in the fluid. How deep
     /// that is follows the fluid, so it is measured again for each.
     fn step(&mut self, seconds: f64) {
+        self.take_lakes();
         self.world.displace(&self.hulls, &self.ground);
         self.world.advance(seconds, &self.ground);
         self.follower.look(&mut self.world, &self.ground);
@@ -416,6 +464,7 @@ impl Simulation {
                 self.world.fill_container(*container, holds.clone());
             }
         }
+        self.take_lakes_of(&heard);
         self.follower.hear(&mut self.world, &self.ground, heard);
     }
 
@@ -466,14 +515,16 @@ impl Simulation {
 
     /// The seas in the world.
     fn seas(&self) -> impl Iterator<Item = Sea> {
-        self.things.values().filter_map(|(object, thing, _)| match thing {
-            Thing::Body(spec) if spec.supply == Supply::Sea => Some(Sea {
-                object: *object,
-                ball: spec.area.ball(),
-                level: spec.level,
-            }),
-            _ => None,
-        })
+        self.things
+            .values()
+            .filter_map(|(object, thing, placed)| match (thing, placed) {
+                (Thing::Body(spec), Placed::Body(_)) if spec.supply == Supply::Sea => Some(Sea {
+                    object: *object,
+                    area: spec.area,
+                    level: spec.level,
+                }),
+                _ => None,
+            })
     }
 
     /// The object of each sea.

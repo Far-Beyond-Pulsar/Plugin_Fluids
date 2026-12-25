@@ -9,12 +9,12 @@ use fluids_component::session::{self, FluidSession};
 use fluids_component::*;
 // Links the plugin's descriptor and `build`.
 use fluids_plugin as _;
-use glam::{DVec3, Vec3};
+use glam::{DQuat, DVec3, Vec3};
 use helio_water_api::{LiveSurface, SurfaceChange};
 use pulsar_component_lifecycle::SessionKind;
 use pulsar_events::gamma::{Channel, SubscribeOptions};
 use pulsar_events::{EventHub, FlushPoint};
-use pulsar_liquids::{Liquid, Liquids, LiquidsRegistration, Pool, SolidPart, Surface};
+use pulsar_liquids::{Basin, Liquid, Liquids, LiquidsRegistration, Pool, SolidPart, Surface};
 use pulsar_scene_model::attachments::{self, NewInstance};
 use pulsar_scene_model::hierarchy_transform::world_matrix_of;
 use pulsar_scene_model::world_ext::SceneWorldExt;
@@ -93,18 +93,36 @@ fn plateau(x: f64, z: f64, dug: f64) -> f64 {
 /// it.
 struct SeaHere(f64);
 
+/// Water that keeps its level in a box with this middle, as far as `half` each
+/// way from it.
+#[derive(Clone)]
+struct LakeHere {
+    middle: DVec3,
+    half: DVec3,
+    level: f64,
+}
+
 inventory::submit! {
     LiquidsRegistration {
         origin: env!("CARGO_PKG_NAME"),
         name: "test.sea",
         liquids: |world, out| {
-            out.still.extend(world.query::<&SeaHere>().map(|(object, sea)| Pool {
+            let pool = |object, level, basin| Pool {
                 object,
                 liquid: Liquid::named("water"),
-                surface: Surface::Flat(sea.0),
-                basin: None,
+                surface: Surface::Flat(level),
+                basin,
                 flow: DVec3::ZERO,
                 density: 1000.0,
+            };
+            out.still.extend(world.query::<&SeaHere>().map(|(object, sea)| pool(object, sea.0, None)));
+            out.still.extend(world.query::<&LakeHere>().map(|(object, lake)| {
+                let basin = Basin {
+                    middle: lake.middle,
+                    rotation: DQuat::IDENTITY,
+                    half: lake.half,
+                };
+                pool(object, lake.level, Some(basin))
             }));
         },
     }
@@ -185,6 +203,19 @@ impl Level {
                 ..Default::default()
             },
         )
+    }
+
+    /// The same water, as another plugin has it: it keeps its level. Its box is
+    /// as far as `half` each way from the pond's middle.
+    fn lake(&mut self, half: f64) -> Entity {
+        let lake = LakeHere {
+            middle: DVec3::new(16.0, -5.0, 16.0),
+            half: DVec3::new(half, 5.0, half),
+            level: -0.5,
+        };
+        let object = self.object("Lake", [16.0, -0.5, 16.0]);
+        self.world.insert(object, lake);
+        object
     }
 
     fn bucket(&mut self, capacity_litres: f32) -> Entity {
@@ -484,6 +515,10 @@ fn loaded(saved: &mut Level) -> Level {
     copy::<FluidBodyComponent>(&saved.world, &mut level);
     copy::<FluidContainerComponent>(&saved.world, &mut level);
     copy::<FluidStateComponent>(&saved.world, &mut level);
+    for (_, lake) in saved.world.query::<&LakeHere>() {
+        let object = level.object("Lake", [16.0, lake.level, 16.0]);
+        level.world.insert(object, lake.clone());
+    }
     level
 }
 
@@ -870,4 +905,76 @@ fn a_boat_makes_waves_in_the_sea_and_a_sea_that_goes_leaves_nothing() {
     assert_eq!(level.world.query::<&SurfaceChange>().count(), 0);
     assert!(level.session().is_none(), "nothing is left to simulate");
     assert!(Liquids::of(&level.world).is_empty());
+}
+
+/// The lake's own surface over the middle of the pond, if the fluid world has
+/// it: then nothing else answers for it.
+fn lake_level(level: &Level) -> Option<f64> {
+    let waters = Liquids::of(&level.world);
+    let middle = DVec3::new(16.0, -1.0, 16.0);
+    let wet = waters.at(middle).expect("it is there whoever has it");
+    waters.still.is_empty().then_some(middle.y + wet.depth)
+}
+
+#[test]
+fn a_lake_takes_a_boats_waves_and_runs_out_through_a_dug_channel() {
+    let mut level = Level::new();
+    let lake = level.lake(14.0);
+    level.play(0.5);
+    assert_eq!(lake_level(&level), Some(-0.5));
+    let waters = Liquids::of(&level.world);
+    let near = |x: f64| waters.is_near(DVec3::new(x, -3.0, 16.0), 1.0);
+    assert!(near(10.0) && !near(60.0), "it is only in its box");
+    let stats = level.fluid(|world| world.stats());
+    assert_eq!((stats.tiles, stats.squares_at_rest), (0, 0), "nothing came to it");
+
+    let part = SolidPart {
+        centre: DVec3::new(16.0, -0.5, 16.0),
+        half: DVec3::new(3.0, 0.8, 1.2),
+        volume: 6.0 * 1.6 * 2.4,
+    };
+    waters.live[0].make_room(vec![vec![part]]);
+    level.play(0.3);
+    let changes: Vec<_> = level.world.query::<&SurfaceChange>().collect();
+    assert!(matches!(changes[..], [(_, change)] if change.of == lake));
+    level.assert_exact();
+
+    // It runs down into the valley. All of so small a lake moves, and no part
+    // of it that lies still makes up for that.
+    Liquids::of(&level.world).live[0].make_room(Vec::new());
+    level.dig_the_channel();
+    level.play(20.0);
+    let valley = level.surface([60.0, -5.9, 16.0]).expect("water in the valley");
+    assert!(valley > -5.95, "{valley}");
+    let stands = lake_level(&level).unwrap();
+    assert!(stands < -0.7, "{stands}");
+    level.assert_exact();
+
+    // A saved game has the lake again, though its shore is open now.
+    let mut again = loaded(&mut level);
+    again.play(0.5);
+    let is = lake_level(&again).unwrap();
+    assert!((is - stands).abs() < 0.1, "{is} {stands}");
+    let there = again.surface([60.0, -5.9, 16.0]).expect("water in the valley");
+    assert!((there - valley).abs() < 0.2, "{there} {valley}");
+}
+
+#[test]
+fn a_lake_that_no_ground_holds_stays_as_it_was_placed() {
+    // Its box ends in the middle of the pond.
+    let mut level = Level::new();
+    level.lake(6.0);
+    level.play(2.0);
+    assert_eq!(lake_level(&level), None);
+    assert_eq!(level.fluid(|world| world.stats()), Default::default());
+
+    // One whose shore has a gap is held once that is filled in.
+    let mut level = Level::new();
+    level.ground.dig(40.0);
+    level.lake(14.0);
+    level.play(2.0);
+    assert_eq!(lake_level(&level), None);
+    level.ground.dig(20.0);
+    level.play(1.0);
+    assert_eq!(lake_level(&level), Some(-0.5));
 }

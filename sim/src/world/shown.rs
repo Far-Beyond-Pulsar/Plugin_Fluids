@@ -87,6 +87,17 @@ impl World {
         }
     }
 
+    /// Whether a tile has room under the level of a sea there: where that is dry
+    /// only the tile says so.
+    pub(super) fn is_under_a_sea(&self, tile: &Tile) -> bool {
+        let Some((_, sea)) = self.sea_over(tile.key) else {
+            return false;
+        };
+        let is_in_sea = self.is_in_sea(sea, tile.key);
+        let mut own = cells().filter(|cell| (1..=N).contains(&(cell % STRIDE)) && (1..=N).contains(&(cell / STRIDE)));
+        own.any(|cell| tile.sheets.iter().any(|sheet| sheet.floor[cell] < sea.level) && is_in_sea(cell))
+    }
+
     /// The columns whose water in this layer is the surface of a sea, which its
     /// own picture shows.
     pub(super) fn of_sea(&self, key: TileKey, layer: Layer<'_>, view: &View) -> Rows {

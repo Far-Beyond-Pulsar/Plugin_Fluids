@@ -163,6 +163,11 @@ something comes to it (`src/world/sea.rs`).
   nothing tells whether it was wet. It is taken to be as the nearest that is
   sure. Ground that was only not known before goes through
   `World::terrain_changed`, and the sea is there as if it always had been.
+- **Where its area ends** over ground below its level it would run out for ever.
+  `World::rim` names the squares its side goes through, and `World::side_at` what
+  is there: whoever makes a lake asks first. One that ground holds runs out only
+  where that is dug away. What lies still of it makes up for what ran out: a
+  small lake that is all in motion goes down as any water does.
 - **What a save has of it** is the sea itself and what is not as it was made.
 - **What is drawn of it.** Whoever draws a sea draws all of it, so its water is
   not in the triangles of `World::patches`. `World::changes` tells column by

@@ -455,7 +455,7 @@ impl World {
     }
 
     /// Rests the tiles that stopped moving: one that stands level becomes part
-    /// of a body, one that ran dry goes, and any other sleeps.
+    /// of a body, one that ran dry goes unless a sea is over it, and any other sleeps.
     pub(super) fn rest_quiet_tiles(&mut self, terrain: &dyn Terrain) {
         let after = self.limits.sleep_after.max(1);
         for slot in self.awake.clone() {
@@ -472,7 +472,7 @@ impl World {
             if self.fold(slot, None, terrain) {
                 continue;
             }
-            if self.tile(slot).is_dry() {
+            if self.tile(slot).is_dry() && !self.is_under_a_sea(self.tile(slot)) {
                 self.remove(slot);
                 continue;
             }
