@@ -12,12 +12,14 @@ use std::time::Instant;
 
 use editor_task_queue::TaskContext;
 use fluids_sim::{
-    Amount, BodyId, BodySpec, ContainerId, Contents, End, FluidId, Place, PortId, Sample, Settings, Style, World,
+    Amount, BodyId, BodySpec, ContainerId, Contents, End, FluidId, Hull, Place, PortId, Sample, Settings, Style, World,
 };
 use parking_lot::{Condvar, Mutex, MutexGuard, RwLock};
+use pulsar_liquids::Solid;
 use pulsar_scenedb::Entity;
 
 use crate::ground::{Ground, Source};
+use crate::hulls::hull;
 use crate::liquids::Squares;
 use crate::picture::{Painter, Picture};
 
@@ -100,6 +102,8 @@ pub struct Simulation {
     things: BTreeMap<u64, (Entity, Thing, Placed)>,
     /// The container on an object.
     containers: HashMap<Entity, ContainerId>,
+    /// What floats or stands in the fluid.
+    hulls: Vec<Hull>,
     painter: Painter,
     /// A step failed halfway: the world is made again before the next.
     broken: bool,
@@ -115,6 +119,7 @@ impl Default for Simulation {
             ground: Ground::default(),
             things: BTreeMap::new(),
             containers: HashMap::new(),
+            hulls: Vec::new(),
             painter: Painter::default(),
             broken: false,
             rebuilt: 0,
@@ -241,6 +246,13 @@ impl Simulation {
         })
     }
 
+    /// A step of `seconds`, with room for what stands in the fluid. How deep
+    /// that is follows the fluid, so it is measured again for each.
+    fn step(&mut self, seconds: f64) {
+        self.world.displace(&self.hulls, &self.ground);
+        self.world.advance(seconds, &self.ground);
+    }
+
     /// Makes the fluid world again: bodies full and nothing flowing, and
     /// containers with what they held.
     fn rebuild(&mut self) {
@@ -292,6 +304,7 @@ impl Simulation {
 struct Inbox {
     changes: Vec<(Entity, Option<Thing>)>,
     sources: Option<Vec<Source>>,
+    solids: Option<Vec<Solid>>,
     /// Game time not simulated yet, in seconds.
     seconds: f64,
     /// All the game time there was.
@@ -336,6 +349,11 @@ impl Shared {
         self.inbox.lock().sources = Some(sources);
     }
 
+    /// What floats or stands in the fluid now.
+    pub fn set_solids(&self, solids: Vec<Solid>) {
+        self.inbox.lock().solids = Some(solids);
+    }
+
     /// `seconds` of game time went by. Returns what it is now.
     pub fn frame(&self, seconds: f64) -> f64 {
         let mut inbox = self.inbox.lock();
@@ -369,15 +387,23 @@ impl Shared {
         if simulation.failures >= MOST_FAILURES {
             return None;
         }
-        let (changes, sources) = {
+        let (changes, sources, solids) = {
             let mut inbox = self.inbox.lock();
-            (std::mem::take(&mut inbox.changes), inbox.sources.take())
+            (
+                std::mem::take(&mut inbox.changes),
+                inbox.sources.take(),
+                inbox.solids.take(),
+            )
         };
         let result = catch_unwind(AssertUnwindSafe(|| {
             if simulation.broken {
                 simulation.rebuild();
             }
             simulation.take_in(changes, sources);
+            if let Some(solids) = solids {
+                let cell = simulation.world.settings().cell.metres();
+                simulation.hulls = solids.iter().map(|solid| hull(solid, cell)).collect();
+            }
             let result = work(&mut simulation);
             let mut crossings = self.crossings.lock();
             simulation.read(&mut self.readings.lock(), |crossing| crossings.push(crossing));
@@ -469,6 +495,7 @@ impl Shared {
     pub fn level_ended(&self) {
         self.with(|simulation| {
             simulation.ground = Ground::default();
+            simulation.hulls.clear();
             simulation.rebuild();
         });
     }
@@ -499,7 +526,7 @@ pub fn run(shared: &Shared, draws: bool, ctx: &TaskContext) {
         seconds = seconds.min(step * f64::from(settings.most_steps));
         loop {
             profiling::profile_scope!("Fluids::Step");
-            shared.with(|simulation| simulation.world.advance(seconds.min(step), &simulation.ground));
+            shared.with(|simulation| simulation.step(seconds.min(step)));
             seconds -= step;
             if seconds <= 0.0 {
                 break;

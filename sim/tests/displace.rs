@@ -138,7 +138,12 @@ fn a_solid_that_fills_a_shaft_or_stands_in_a_drained_pond_holds_no_level_up() {
         world.step(&ground);
     }
     settle_with(&mut world, &ground, &[hull]);
-    assert!(world.sample([6.0, 6.0, 0.5]).is_none_or(|sample| sample.surface < 0.02));
+    // It stands in what is left as deep as that is beside it, and no higher.
+    let (under, beside) = (surface(&world, 6.0, 6.0, 0.5), surface(&world, 12.0, 6.0, 0.5));
+    assert!(
+        beside < 0.2 && (under - beside).abs() < 0.006,
+        "{under} at it, {beside} beside it"
+    );
     assert_exact(&world);
 
     let whole = crate_at(&world, [0.0, 0.0], [16.0, 16.0], 0.0, 4.0);
@@ -150,4 +155,63 @@ fn a_solid_that_fills_a_shaft_or_stands_in_a_drained_pond_holds_no_level_up() {
     );
     settle_with(&mut world, &ground, &[whole]);
     assert_exact(&world);
+}
+
+/// The energy of the motion in the tank of [`tank`] over a level, in kJ.
+fn stirred(world: &World, level: f64) -> f64 {
+    let cell = world.settings().cell.metres();
+    let columns = (16.0 / cell) as i32;
+    let middle = |i: i32| (f64::from(i) + 0.5) * cell;
+    let one = |x: i32, y: i32| {
+        let Some(sample) = world.sample([middle(x), middle(y), 1.0]) else {
+            return 0.0;
+        };
+        let speed = sample.velocity.iter().map(|v| f64::from(*v).powi(2)).sum::<f64>();
+        0.5 * (9.81 * (sample.surface - level).powi(2) + sample.depth * speed) * cell * cell
+    };
+    (0..columns)
+        .flat_map(|y| (0..columns).map(move |x| (x, y)))
+        .map(|(x, y)| one(x, y))
+        .sum()
+}
+
+/// A crate that weighs half its volume in water, let go too high, bobs on the
+/// waves it makes. Nothing slows the crate itself, so only the water can take
+/// its energy. The game's bodies hear of the water a step or two late.
+#[test]
+fn a_bobbing_crate_and_its_waves_come_to_rest() {
+    let ground = Ground(tank);
+    for late in [0, 2] {
+        let mut world = world(Settings::default());
+        world.add_body(pool(WATER, [0.0, 0.0], [16.0, 16.0], 1.5), &ground);
+        let level = 1.5 + 0.5 / 256.0;
+        let (mut bottom, mut speed) = (1.4, 0.0);
+        let mut was = vec![bottom; late + 1];
+        // By second.
+        let mut energy = Vec::new();
+        for _ in 0..24 {
+            let mut sum = 0.0;
+            for _ in 0..30 {
+                was.push(bottom);
+                let seen = was[was.len() - 1 - late];
+                world.displace(&[crate_at(&world, [7.5, 7.5], [1.0, 1.0], seen, seen + 1.0)], &ground);
+                world.step(&ground);
+                for _ in 0..2 {
+                    let deep = (surface(&world, 7.75, 7.75, 1.0) - bottom).clamp(0.0, 1.0);
+                    speed += 9.81 * (deep / 0.5 - 1.0) / 60.0;
+                    bottom += speed / 60.0;
+                }
+                sum += stirred(&world, level) / 30.0;
+            }
+            energy.push(sum);
+        }
+        let most = energy.iter().copied().fold(0.0, f64::max);
+        println!("{late} late: {energy:.2?}, bottom at {bottom:.3}");
+        // It fell 0.4 m with half a tonne: 2 kJ, and no wave has more.
+        assert!(most < 2.0, "{most} kJ of waves, {late} steps late");
+        let left = energy[energy.len() - 4..].iter().sum::<f64>() / 4.0;
+        assert!(left < 0.02 * most, "{left} of {most} kJ left, {late} steps late");
+        assert!((bottom - (level - 0.5)).abs() < 0.03, "{bottom}, {late} steps late");
+        assert_exact(&world);
+    }
 }
