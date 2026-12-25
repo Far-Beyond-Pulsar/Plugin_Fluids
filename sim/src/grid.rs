@@ -683,8 +683,8 @@ mod tests {
                 let sign = |side: usize| if corner >> side & 1 == 1 { 1.0 } else { -1.0 };
                 let to_it = |k: usize| (0..3).map(|side| sides[side][k] * sign(side)).sum::<f64>();
                 let there = ball.spot(ID, [0, 1, 2].map(|k| middle[k] + to_it(k)));
-                for axis in 0..3 {
-                    most[axis] = most[axis].max((there.at[axis] - spot.at[axis]).abs());
+                for (most, (at, middle)) in most.iter_mut().zip(there.at.iter().zip(&spot.at)) {
+                    *most = most.max((at - middle).abs());
                 }
                 if there.land != spot.land {
                     most = reach;
