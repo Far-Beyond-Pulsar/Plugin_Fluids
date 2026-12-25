@@ -2,3 +2,9 @@
 
 Fluids.World.AsBlocks: "Show Fluids As Blocks"
 Fluids.World.Section: "Fluids"
+
+# Property categories (keyed by the English text)
+"Container": "Container"
+"Fluid": "Fluid"
+"Port": "Port"
+"Sensor": "Sensor"

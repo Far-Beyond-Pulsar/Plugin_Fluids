@@ -1,0 +1,10 @@
+# fluids plugin translations - es
+
+# Property categories (keyed by the English text)
+"Container": "Contenedor"
+"Fluid": "Fluido"
+"Port": "Puerto"
+"Sensor": "Sensor"
+
+Fluids.World.AsBlocks: "Mostrar fluidos como bloques"
+Fluids.World.Section: "Fluidos"
