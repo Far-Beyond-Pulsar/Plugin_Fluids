@@ -7,6 +7,7 @@ The goal is every fluid behind one interface; air, fog, clouds and smoke are not
 [Pulsar-Native](https://github.com/Far-Beyond-Pulsar/Pulsar-Native), the engine and editor that renders with
 [Helio](https://github.com/Far-Beyond-Pulsar/Helio). Pulsar-Native vendors this repository as a git submodule
 at `plugins/vendor/fluids`.
+[How Pulsar fits together](https://github.com/Far-Beyond-Pulsar/Pulsar-Native/blob/main/ARCHITECTURE.md) explains the engine, the renderer and the plugins on one page.
 
 ## Design
 
@@ -142,3 +143,7 @@ cargo test -p installed_plugins --test fluids_saved    saved games, levels left,
 cargo test -p installed_plugins --test fluids_online   a server and its players, one who joins late
 cargo test -p installed_plugins --test fluids_render   the picture, on any GPU
 ```
+
+## License
+
+MPL-2.0, as the rest of Pulsar (`LICENSE`).
