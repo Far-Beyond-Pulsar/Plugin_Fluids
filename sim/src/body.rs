@@ -5,6 +5,7 @@
 //! something disturbs it the world makes tiles, which take their part of the
 //! amount with them; when they settle back at the level they return it.
 
+use crate::area::Area;
 use crate::contents::Contents;
 use crate::fluid::FluidId;
 use crate::kernel::{CELLS, Ints, N, at};
@@ -16,19 +17,39 @@ use crate::units::{Amount, HEIGHT_LIMIT};
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct BodyId(pub u32);
 
-/// What a body is made from: fluid standing at `level` in every column of a
-/// box, over whatever ground is there.
+/// What a body is made from: fluid standing at `level` in every column of an
+/// area, over whatever ground is there.
 #[derive(Clone, Debug, PartialEq)]
 pub struct BodySpec {
     pub fluid: FluidId,
-    /// The box's corners on the ground, in metres.
-    pub min: [f64; 2],
-    pub max: [f64; 2],
+    pub area: Area,
     /// Below this height nothing is filled, so a cave under a lake stays dry.
     pub bottom: f64,
     pub level: f64,
-    /// An endless body keeps its level whatever is taken or added.
-    pub endless: bool,
+    pub supply: Supply,
+}
+
+/// How much fluid stands behind a body.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Supply {
+    /// What is in it: its level goes with that.
+    #[default]
+    Own,
+    /// It keeps its level whatever is taken or added.
+    Endless,
+    /// Endless, and too large to look at: a square of it is part of the world
+    /// from when something comes to it until all is as it was.
+    Sea,
+}
+
+impl BodySpec {
+    pub fn is_endless(&self) -> bool {
+        self.supply != Supply::Own
+    }
+
+    pub(crate) fn is_sea(&self) -> bool {
+        self.supply == Supply::Sea
+    }
 }
 
 /// The columns of a resting body in one tile's square.
@@ -430,10 +451,7 @@ impl Body {
 
     /// Adds a square's columns. Their fluid is added to `contents` apart.
     pub fn cover(&mut self, key: TileKey, rest: &Rest) {
-        for floor in rest.floors() {
-            self.stage.add(floor);
-        }
-        self.settled = None;
+        self.measure_square(rest, Stage::add);
         self.squares.push(key);
         if !rest.as_made {
             self.as_made = None;
@@ -441,12 +459,17 @@ impl Body {
     }
 
     pub fn uncover(&mut self, key: TileKey, rest: &Rest) {
-        for floor in rest.floors() {
-            self.stage.remove(floor);
-        }
-        self.settled = None;
+        self.measure_square(rest, Stage::remove);
         self.squares.retain(|square| *square != key);
         self.as_made = None;
+    }
+
+    /// A sea looks for no level, so it has no measure.
+    fn measure_square(&mut self, rest: &Rest, act: impl Fn(&mut Stage, i32)) {
+        if !self.spec.is_sea() {
+            rest.floors().for_each(|floor| act(&mut self.stage, floor));
+            self.settled = None;
+        }
     }
 
     /// The columns at rest.
@@ -457,7 +480,7 @@ impl Body {
     /// Finds the level again after the amount or the columns changed.
     pub fn settle(&mut self, amount_per_depth: i64) {
         let total = self.contents.total();
-        if !self.spec.endless && !self.is_bare() && self.settled != Some(total) {
+        if !self.spec.is_endless() && !self.is_bare() && self.settled != Some(total) {
             self.level = self.stage.level(total.0 / amount_per_depth);
             self.settled = Some(total);
         }
@@ -490,10 +513,16 @@ impl Body {
         }
     }
 
-    /// Whether a change of `amount` moves the level by less than `limit`.
+    /// Whether a change of `amount` moves the level by less than `limit`: of an
+    /// endless body, that of a square.
     pub fn hardly_moved_by(&self, amount: Amount, amount_per_depth: i64, limit: i32) -> bool {
-        let units = self.columns() as i64 * amount_per_depth * i64::from(limit);
-        self.spec.endless || amount.0.abs() <= units
+        let columns = if self.spec.is_endless() {
+            (N * N) as i64
+        } else {
+            self.columns() as i64
+        };
+        let units = columns * amount_per_depth * i64::from(limit);
+        amount.0.abs() <= units
     }
 }
 

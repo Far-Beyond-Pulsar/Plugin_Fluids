@@ -8,6 +8,7 @@ use super::{SOAK_EVERY, World};
 use crate::body::BodyId;
 use crate::contents::Contents;
 use crate::fluid::FluidId;
+use crate::grid::Joint;
 use crate::kernel::{self, CELLS, FOAM_EVERY, Flow, Gap, Ints, N, STRIDE, Step, at};
 use crate::mix::{self, Way};
 use crate::terrain::Terrain;
@@ -32,6 +33,7 @@ impl World {
     /// Advances the world by one step.
     pub fn step(&mut self, terrain: &dyn Terrain) {
         self.run_ports(terrain);
+        self.look_around(terrain);
         let foams = self.taken.is_multiple_of(u64::from(FOAM_EVERY));
         let mut scratch = std::mem::take(&mut self.scratch);
         let awake = std::mem::take(&mut self.awake);
@@ -105,6 +107,7 @@ impl World {
         self.scratch = scratch;
         self.level_bodies(terrain);
         self.rest_quiet_tiles(terrain);
+        self.leave_sea();
     }
 
     /// Lends one tile out of the world, so that it can read the others.
@@ -114,36 +117,40 @@ impl World {
         self.tiles[slot as usize] = Some(tile);
     }
 
-    fn consts(&self, fluid: FluidId) -> Step {
-        self.steps[usize::from(fluid.0)]
+    /// The constants for a fluid through a tile's two kinds of face.
+    pub(super) fn consts(&self, tile: &Tile, fluid: FluidId) -> [Step; 2] {
+        self.steps.on(tile.key.land)[usize::from(fluid.0)].stretched(tile.stretch)
     }
 
     pub(super) fn surfaces(&mut self, slot: u32) {
         let tile = self.tiles[slot as usize].as_mut().expect("a slot in use");
+        let steps = self.steps.on(tile.key.land);
         for sheet in &mut tile.sheets {
-            let step = &self.steps[usize::from(sheet.fluid.0)];
+            let [step, _] = steps[usize::from(sheet.fluid.0)].stretched(tile.stretch);
             let flow = sheet.flow.as_mut().expect("awake");
-            kernel::surfaces(step, &sheet.floor, &sheet.ceiling, &sheet.depth, sheet.roofed, flow);
+            kernel::surfaces(&step, &sheet.floor, &sheet.ceiling, &sheet.depth, sheet.roofed, flow);
             if let Some(sunk) = &sheet.sunk {
-                kernel::raise(sunk, flow);
+                kernel::raise(&step, sunk, flow);
             }
         }
     }
 
     fn velocities(&mut self, slot: u32) {
         let tile = self.tiles[slot as usize].as_mut().expect("a slot in use");
+        let steps = self.steps.on(tile.key.land);
         for sheet in &mut tile.sheets {
-            let step = &self.steps[usize::from(sheet.fluid.0)];
-            kernel::velocities(step, &sheet.floor, &sheet.ceiling, sheet.flow.as_mut().expect("awake"));
+            let step = steps[usize::from(sheet.fluid.0)].stretched(tile.stretch);
+            kernel::velocities(&step, &sheet.floor, &sheet.ceiling, sheet.flow.as_mut().expect("awake"));
         }
     }
 
     pub(super) fn fluxes(&mut self, slot: u32) {
         let tile = self.tiles[slot as usize].as_mut().expect("a slot in use");
+        let steps = self.steps.on(tile.key.land);
         for sheet in &mut tile.sheets {
-            let step = &self.steps[usize::from(sheet.fluid.0)];
+            let step = steps[usize::from(sheet.fluid.0)].stretched(tile.stretch);
             let flow = sheet.flow.as_mut().expect("awake");
-            kernel::fluxes(step, &sheet.floor, &sheet.ceiling, flow);
+            kernel::fluxes(&step, &sheet.floor, &sheet.ceiling, flow);
             kernel::asked(flow);
         }
     }
@@ -159,6 +166,7 @@ impl World {
     /// Fills a tile's halo: surfaces, depths and the last step's motion.
     fn fill_halo(&self, tile: &mut Tile, foams: bool) {
         for edge in Edge::ALL {
+            let (next, joint) = tile.beside[edge as usize];
             match tile.around[edge as usize] {
                 Around::Tile(slot) => {
                     let across = self.tile(slot);
@@ -167,9 +175,9 @@ impl World {
                             for_each_run(&sheet.meets[edge as usize], |first, len, met| {
                                 let other = across.sheets[usize::from(met)].flow();
                                 let flow = sheet.flow.as_mut().expect("awake");
-                                copy_halo(flow, other, edge, first, len);
+                                copy_halo(flow, other, (edge, joint), first, len);
                                 if foams {
-                                    copy_line(&mut flow.foam, &other.foam, edge, first, len);
+                                    copy_line(&mut flow.foam, &other.foam, (edge, joint), first, len);
                                 }
                             });
                         }
@@ -180,8 +188,8 @@ impl World {
                                 let met = sheet.meets[edge as usize][row - 1];
                                 if met != NONE {
                                     let other = &across.sheets[usize::from(met)];
-                                    let cell = edge.opposite().inside(row);
-                                    let surface = self.head(other, cell);
+                                    let cell = joint.inside(row);
+                                    let surface = self.head(across, other, cell);
                                     quiet_halo(sheet, edge, row, surface, other.depth[cell]);
                                 }
                             }
@@ -189,16 +197,18 @@ impl World {
                     }
                 }
                 Around::Ground => {
-                    let rest = self.rests.get(&tile.key.neighbour(edge));
+                    let rest = self.rests.get(&next);
                     let level = rest.and_then(|rest| self.body(rest.body)).map(|body| body.level);
-                    let reach = self.consts(tile.sheets[0].fluid).reach;
+                    let reach = self.consts(tile, tile.sheets[0].fluid)[0].reach;
                     for sheet in &mut tile.sheets {
                         still_halo(sheet.flow_mut(), edge);
                         for row in 1..=N {
                             let halo = edge.beyond(row);
                             let floor = sheet.floor[halo];
                             let surface = match (rest, level) {
-                                (Some(rest), Some(level)) if rests_at(rest, sheet, edge, row) => level.max(floor),
+                                (Some(rest), Some(level)) if rests_at(rest, sheet, (edge, joint), row) => {
+                                    level.max(floor)
+                                }
                                 _ => floor,
                             };
                             let depth = if floor == SOLID {
@@ -217,18 +227,17 @@ impl World {
     }
 
     /// The surface or head of a column of a tile asleep.
-    fn head(&self, sheet: &Sheet, cell: usize) -> i32 {
-        let step = self.consts(sheet.fluid);
+    fn head(&self, tile: &Tile, sheet: &Sheet, cell: usize) -> i32 {
+        let [step, _] = self.consts(tile, sheet.fluid);
         step.head(sheet.floor[cell], sheet.ceiling[cell], sheet.depth[cell])
             .saturating_add(sheet.sunk(cell))
     }
 
     /// Which way fluid would run through a shut face, if enough would to be
     /// worth stepping: a drop alone is not, for a film on a slope always has one.
-    fn pushes(&self, (gap, inside, beyond): Face, fluid: FluidId) -> Option<Push> {
+    fn pushes(&self, (gap, inside, beyond): Face, step: &Step) -> Option<Push> {
         let drop = gap.drop(inside, beyond);
-        let flows = drop.abs() > self.limits.wake
-            && self.consts(fluid).steady_flux(gap, inside, beyond) > self.limits.still as f32;
+        let flows = drop.abs() > self.limits.wake && step.steady_flux(gap, inside, beyond) > self.limits.still as f32;
         flows.then_some(if drop > 0 { Push::Out } else { Push::In })
     }
 
@@ -237,6 +246,10 @@ impl World {
     /// stays shut, and says so if fluid pushes on it.
     fn edges(&self, tile: &mut Tile, scratch: &mut Scratch) {
         for edge in Edge::ALL {
+            let (key, joint) = tile.beside[edge as usize];
+            let axis = usize::from(!edge.is_x());
+            let (land, stretch) = (tile.key.land, tile.stretch);
+            let step = |sheet: &Sheet| self.steps.on(land)[usize::from(sheet.fluid.0)].stretched(stretch)[axis];
             match tile.around[edge as usize] {
                 Around::Tile(slot) => {
                     let across = self.tile(slot);
@@ -246,13 +259,18 @@ impl World {
                                 for_each_run(&sheet.meets[edge as usize], |first, len, met| {
                                     let other = across.sheets[usize::from(met)].flow();
                                     let flow = sheet.flow.as_mut().expect("awake");
+                                    let theirs = if joint.side.is_x() {
+                                        &other.next_vx
+                                    } else {
+                                        &other.next_vy
+                                    };
+                                    let own = if edge.is_x() {
+                                        &mut flow.next_vx
+                                    } else {
+                                        &mut flow.next_vy
+                                    };
                                     for row in first..first + len {
-                                        let (own, theirs) = (edge.face(row), edge.opposite().face(row));
-                                        if edge.is_x() {
-                                            flow.next_vx[own] = other.next_vx[theirs];
-                                        } else {
-                                            flow.next_vy[own] = other.next_vy[theirs];
-                                        }
+                                        own[edge.face(row)] = theirs[joint.face(row)];
                                     }
                                 });
                             }
@@ -261,8 +279,9 @@ impl World {
                     }
                     let mut pushed = false;
                     for sheet in &mut tile.sheets {
+                        let step = step(sheet);
                         for row in 1..=N {
-                            pushed |= self.pushes(shut(sheet, edge, row), sheet.fluid).is_some();
+                            pushed |= self.pushes(shut(sheet, edge, row), &step).is_some();
                         }
                     }
                     if pushed {
@@ -270,16 +289,33 @@ impl World {
                     }
                 }
                 Around::Ground => {
-                    let key = tile.key.neighbour(edge);
                     let rest = self.rests.get(&key);
+                    let spec = rest.and_then(|rest| self.body(rest.body)).map(|body| &body.spec);
+                    let has_end = spec.is_none_or(|spec| !spec.is_endless());
+                    let disturb = if has_end {
+                        self.limits.disturb
+                    } else {
+                        self.limits.swell
+                    };
                     for sheet in &mut tile.sheets {
+                        let step = step(sheet);
                         let mut enter = false;
                         for row in 1..=N {
-                            if rest.is_some_and(|rest| rests_at(rest, sheet, edge, row)) {
+                            if rest.is_some_and(|rest| rests_at(rest, sheet, (edge, joint), row)) {
                                 let (gap, inside, beyond) = face(sheet, edge, row);
-                                enter |= gap.drop(inside, beyond).abs() > self.limits.disturb;
+                                enter |= gap.drop(inside, beyond).abs() > disturb;
+                                if !has_end {
+                                    let speed = step.away(gap, inside, beyond) * edge.outward() as f32;
+                                    let flow = sheet.flow_mut();
+                                    let own = if edge.is_x() {
+                                        &mut flow.next_vx
+                                    } else {
+                                        &mut flow.next_vy
+                                    };
+                                    own[edge.face(row)] = speed;
+                                }
                             } else {
-                                enter |= self.pushes(shut(sheet, edge, row), sheet.fluid) == Some(Push::Out);
+                                enter |= self.pushes(shut(sheet, edge, row), &step) == Some(Push::Out);
                             }
                         }
                         if enter && !scratch.enter.iter().any(|(entered, _)| *entered == key) {
@@ -293,12 +329,13 @@ impl World {
 
     /// New velocities and fluxes of the links of a tile.
     fn links(&self, tile: &mut Tile, scratch: &mut Scratch) {
-        let step = self.consts(tile.sheets[0].fluid);
+        let steps = self.consts(tile, tile.sheets[0].fluid);
         let Tile {
             sheets,
             links,
             edge_links,
             around,
+            beside,
             ..
         } = tile;
         let surface =
@@ -306,14 +343,16 @@ impl World {
         // A tile asleep has no surfaces at hand.
         let asleep = |tile: &Tile, end: LinkEnd| {
             let sheet = &tile.sheets[usize::from(end.sheet)];
-            (self.head(sheet, usize::from(end.cell)), sheet.fluid)
+            (self.head(tile, sheet, usize::from(end.cell)), sheet.fluid)
         };
-        let run = |link: &mut Link, a: i32, b: i32| {
+        let run = |link: &mut Link, axis: usize, a: i32, b: i32| {
+            let step = &steps[axis];
             link.speed = step.face(link.gap, a, b, link.speed);
             link.flux = step.flux(link.gap, a, b, link.speed);
         };
         for link in links.iter_mut() {
-            run(link, surface(sheets, link.a), surface(sheets, link.b));
+            let axis = usize::from(link.a.cell.abs_diff(link.b.cell) != 1);
+            run(link, axis, surface(sheets, link.a), surface(sheets, link.b));
         }
         for (links, edge) in edge_links.iter_mut().zip([Edge::Left, Edge::Near]) {
             let Around::Tile(slot) = around[edge as usize] else {
@@ -323,11 +362,12 @@ impl World {
             for link in links.iter_mut() {
                 let b = surface(sheets, link.b);
                 if across.awake {
-                    run(link, surface(&across.sheets, link.a), b);
+                    run(link, usize::from(!edge.is_x()), surface(&across.sheets, link.a), b);
                 } else {
                     (link.speed, link.flux) = (0.0, 0);
                     let (a, fluid) = asleep(across, link.a);
-                    if self.pushes((link.gap, a, b), fluid).is_some() {
+                    let step = &self.consts(across, fluid)[usize::from(!edge.is_x())];
+                    if self.pushes((link.gap, a, b), step).is_some() {
                         scratch.wake.push(slot);
                     }
                 }
@@ -343,10 +383,12 @@ impl World {
             if across.awake {
                 continue;
             }
-            let side = edge.opposite().link_side().expect("left or near");
+            let its = beside[edge as usize].1.side;
+            let side = its.link_side().expect("left or near");
             let pushed = across.edge_links[side].iter().any(|link| {
                 let (b, fluid) = asleep(across, link.b);
-                self.pushes((link.gap, surface(sheets, link.a), b), fluid).is_some()
+                let step = &self.consts(across, fluid)[usize::from(!its.is_x())];
+                self.pushes((link.gap, surface(sheets, link.a), b), step).is_some()
             });
             if pushed {
                 scratch.wake.push(slot);
@@ -357,7 +399,7 @@ impl World {
     /// The fluxes of the links across `edge` that belong to the next tile, as
     /// this tile's columns see them: sheet, column, and what each gives.
     fn far_links<'a>(&'a self, tile: &Tile, edge: Edge) -> impl Iterator<Item = &'a Link> + use<'a> {
-        let side = edge.opposite().link_side().expect("right or far");
+        let side = tile.joint(edge).side.link_side().expect("right or far");
         match tile.around[edge as usize] {
             Around::Tile(slot) => Some(self.tile(slot)).filter(|across| across.awake),
             Around::Ground => None,
@@ -390,6 +432,7 @@ impl World {
     /// Cuts fluxes to what their givers hold.
     fn limit(&self, tile: &mut Tile) {
         for edge in Edge::ALL {
+            let joint = tile.joint(edge);
             let across = match tile.around[edge as usize] {
                 Around::Tile(slot) => Some(self.tile(slot)).filter(|across| across.awake),
                 Around::Ground => None,
@@ -405,7 +448,7 @@ impl World {
                     copy_line(
                         &mut flow.share,
                         &across.sheets[usize::from(met)].flow().share,
-                        edge,
+                        (edge, joint),
                         first,
                         len,
                     );
@@ -450,17 +493,15 @@ impl World {
             if !across.awake {
                 continue;
             }
+            let joint = tile.joint(edge);
             for sheet in &mut tile.sheets {
                 for_each_run(&sheet.meets[edge as usize], |first, len, met| {
                     let other = across.sheets[usize::from(met)].flow();
                     let flow = sheet.flow.as_mut().expect("awake");
+                    let theirs = if joint.side.is_x() { &other.qx } else { &other.qy };
+                    let own = if edge.is_x() { &mut flow.qx } else { &mut flow.qy };
                     for row in first..first + len {
-                        let (own, theirs) = (edge.face(row), edge.opposite().face(row));
-                        if edge.is_x() {
-                            flow.qx[own] = other.qx[theirs];
-                        } else {
-                            flow.qy[own] = other.qy[theirs];
-                        }
+                        own[edge.face(row)] = theirs[joint.face(row)];
                     }
                 });
             }
@@ -496,7 +537,7 @@ impl World {
             }
             let own_fluids: Vec<FluidId> = tile.sheets.iter().map(|sheet| sheet.fluid).collect();
             let meets = tile.sheets[index].meets;
-            let around = tile.around;
+            let (around, beside) = (tile.around, tile.beside);
             let fluid_of = |at: u32, sheet: u8| {
                 if at == slot {
                     own_fluids[usize::from(sheet)]
@@ -521,9 +562,10 @@ impl World {
                     }
                     Way::Edge(edge, row) => {
                         let met = meets[edge as usize][row - 1];
+                        let (next, joint) = beside[edge as usize];
                         if let (Around::Tile(to), true) = (around[edge as usize], met != NONE) {
-                            send(to, met, edge.opposite().inside(row), fluid, depth);
-                        } else if let Some(rest) = self.rests.get(&tile.key.neighbour(edge)) {
+                            send(to, met, joint.inside(row), fluid, depth);
+                        } else if let Some(rest) = self.rests.get(&next) {
                             scratch.crossed.push((rest.body, fluid, i64::from(depth)));
                         }
                     }
@@ -538,7 +580,7 @@ impl World {
             if tile.around[edge as usize] != Around::Ground {
                 continue;
             }
-            let Some(rest) = self.rests.get(&tile.key.neighbour(edge)) else {
+            let Some(rest) = self.rests.get(&tile.beside[edge as usize].0) else {
                 continue;
             };
             let Some(body) = self.body(rest.body) else { continue };
@@ -568,7 +610,7 @@ impl World {
                             }
                         }
                     };
-                    if self.mixing && !body.spec.endless {
+                    if self.mixing && !body.spec.is_endless() {
                         for (fluid, held) in body.contents.parts().filter(|part| part.0 != own) {
                             let units = mix::split(come, held.0, left);
                             arrive(fluid, units);
@@ -580,7 +622,7 @@ impl World {
                 }
             }
         }
-        let step = self.consts(tile.sheets[0].fluid);
+        let [step, _] = self.consts(tile, tile.sheets[0].fluid);
         let moved = |sheets: &mut [Sheet], end: LinkEnd, by: i32| {
             sheets[usize::from(end.sheet)].depth[usize::from(end.cell)] += by;
         };
@@ -624,12 +666,13 @@ impl World {
                 }
             }
         }
+        let steps = self.steps.on(tile.key.land);
         for sheet in &mut tile.sheets {
-            let step = &self.steps[usize::from(sheet.fluid.0)];
+            let [step, _] = steps[usize::from(sheet.fluid.0)].stretched(tile.stretch);
             let flow = sheet.flow.as_mut().expect("awake");
             largest = largest.max(kernel::apply(&mut sheet.depth, flow));
             if foams {
-                kernel::foam(step, &sheet.floor, &sheet.depth, flow);
+                kernel::foam(&step, &sheet.floor, &sheet.depth, flow);
             }
             debug_assert!(
                 sheet.depth.iter().all(|&h| h >= 0),
@@ -643,6 +686,13 @@ impl World {
         } else {
             0
         };
+        let home = tile.home.and_then(|home| self.body(home));
+        let is_calm = home.filter(|home| home.spec.is_endless()).is_some_and(|home| {
+            let [step, _] = self.consts(tile, tile.sheets[0].fluid);
+            let sheet = &tile.sheets[0];
+            step.is_calm(&sheet.floor, &sheet.depth, sheet.flow(), home.level, self.limits.calm)
+        });
+        tile.calm = if is_calm { tile.calm + 1 } else { 0 };
         tile.revision += 1;
     }
 
@@ -694,7 +744,7 @@ impl World {
 
     pub(super) fn wake(&mut self, slot: u32) {
         let tile = self.tile_mut(slot);
-        tile.quiet = 0;
+        (tile.quiet, tile.calm) = (0, 0);
         if !tile.awake {
             tile.awake = true;
             for sheet in &mut tile.sheets {
@@ -712,16 +762,11 @@ enum Push {
     In,
 }
 
-/// Whether the halo column at `row` beyond `edge` is a body's.
-fn rests_at(rest: &crate::body::Rest, sheet: &Sheet, edge: Edge, row: usize) -> bool {
-    let (i, j) = match edge {
-        Edge::Left => (N, row),
-        Edge::Right => (1, row),
-        Edge::Near => (row, N),
-        Edge::Far => (row, 1),
-    };
+/// Whether the halo column at `row` beyond a side is a body's.
+fn rests_at(rest: &crate::body::Rest, sheet: &Sheet, (edge, joint): (Edge, Joint), row: usize) -> bool {
     let halo = edge.beyond(row);
-    sheet.floor[halo] != SOLID && sheet.ceiling[halo] == SOLID && rest.floor(i, j).is_some()
+    let cell = joint.inside(row);
+    sheet.floor[halo] != SOLID && sheet.ceiling[halo] == SOLID && rest.floor(cell % STRIDE, cell / STRIDE).is_some()
 }
 
 /// An edge face: its gap, and the surfaces inside the tile and beyond it.
@@ -784,16 +829,19 @@ fn for_each_run(meets: &[u8; N], mut act: impl FnMut(usize, usize, u8)) {
     }
 }
 
-/// Copies a run of the halo from the tile across `edge`. Velocities and
+/// Copies a run of the halo from the tile across a side. Velocities and
 /// fluxes include the face after the last row and, on the far sides, the
 /// second face in.
-fn copy_halo(flow: &mut Flow, other: &Flow, edge: Edge, first: usize, len: usize) {
-    copy_line(&mut flow.surface, &other.surface, edge, first, len);
-    copy_line(&mut flow.reach, &other.reach, edge, first, len);
+fn copy_halo(flow: &mut Flow, other: &Flow, (edge, joint): (Edge, Joint), first: usize, len: usize) {
+    copy_line(&mut flow.surface, &other.surface, (edge, joint), first, len);
+    copy_line(&mut flow.reach, &other.reach, (edge, joint), first, len);
+    if joint.turned {
+        return copy_turned(flow, other, (edge, joint), first, len);
+    }
     let in_x = usize::from(edge == Edge::Right);
     let in_y = usize::from(edge == Edge::Far) * STRIDE;
     let (more_x, more_y) = if edge.is_x() { (0, 1) } else { (1, 0) };
-    let (to, from) = (edge.beyond(first), edge.opposite().inside(first));
+    let (to, from) = (edge.beyond(first), joint.inside(first));
     let along = if edge.is_x() { STRIDE } else { 1 };
     copy_from(&mut flow.vx, to + in_x, &other.vx, from + in_x, along, len + more_x);
     copy_from(&mut flow.qx, to + in_x, &other.qx, from + in_x, along, len + more_x);
@@ -801,10 +849,51 @@ fn copy_halo(flow: &mut Flow, other: &Flow, edge: Edge, first: usize, len: usize
     copy_from(&mut flow.qy, to + in_y, &other.qy, from + in_y, along, len + more_y);
 }
 
+/// The motion of [`copy_halo`] from a tile whose axes are the other way
+/// round: what runs along this tile's side runs back along the next one's.
+fn copy_turned(flow: &mut Flow, other: &Flow, (edge, joint): (Edge, Joint), first: usize, len: usize) {
+    let is_x = edge.is_x();
+    let (own_v, own_q, side_v, side_q) = if is_x {
+        (&mut flow.vx, &mut flow.qx, &mut flow.vy, &mut flow.qy)
+    } else {
+        (&mut flow.vy, &mut flow.qy, &mut flow.vx, &mut flow.qx)
+    };
+    let (their_v, their_q, their_side_v, their_side_q) = if is_x {
+        (&other.vy, &other.qy, &other.vx, &other.qx)
+    } else {
+        (&other.vx, &other.qx, &other.vy, &other.qy)
+    };
+    // From one face to the next: across the side and along it, here and there.
+    let (across, along) = if is_x { (1, STRIDE) } else { (STRIDE, 1) };
+    let (their_across, their_along) = (along, across);
+    let second = usize::from(matches!(edge, Edge::Right | Edge::Far));
+    for row in first..first + len {
+        let (to, from) = (
+            edge.beyond(row) + second * across,
+            joint.inside(row) + second * their_across,
+        );
+        (own_v[to], own_q[to]) = (their_v[from], their_q[from]);
+    }
+    for row in first..=first + len {
+        // The face before our row is the one after theirs.
+        let (to, from) = (
+            edge.beyond(1) + (row - 1) * along,
+            joint.inside(N) + (N + 1 - row) * their_along,
+        );
+        (side_v[to], side_q[to]) = (-their_side_v[from], -their_side_q[from]);
+    }
+}
+
 /// Copies the inner edge column of the next tile into the halo, for a run.
-fn copy_line<T: Copy>(to: &mut [T; CELLS], from: &[T; CELLS], edge: Edge, first: usize, len: usize) {
+fn copy_line<T: Copy>(to: &mut [T; CELLS], from: &[T; CELLS], (edge, joint): (Edge, Joint), first: usize, len: usize) {
+    if joint.turned {
+        for row in first..first + len {
+            to[edge.beyond(row)] = from[joint.inside(row)];
+        }
+        return;
+    }
     let along = if edge.is_x() { STRIDE } else { 1 };
-    copy_from(to, edge.beyond(first), from, edge.opposite().inside(first), along, len);
+    copy_from(to, edge.beyond(first), from, joint.inside(first), along, len);
 }
 
 #[inline]

@@ -77,7 +77,7 @@ impl World {
     /// Gives a body what its squares hold below its level, of this mixture.
     fn fill_to_level(&mut self, id: BodyId, mixture: &Contents) {
         let per_depth = self.limits.amount_per_depth;
-        let Some(body) = self.body_mut(id).filter(|body| !body.spec.endless) else {
+        let Some(body) = self.body_mut(id).filter(|body| !body.spec.is_endless()) else {
             return;
         };
         let old = std::mem::take(&mut body.contents);
@@ -100,6 +100,9 @@ impl World {
     ) {
         let mut moves = Vec::new();
         for (key, square) in squares {
+            if !self.grid.has(key) {
+                continue;
+            }
             self.clear_square(key);
             self.stirred.insert(key);
             let Some(square) = square else {
@@ -124,7 +127,7 @@ impl World {
     }
 
     /// Takes everything out of a square.
-    fn clear_square(&mut self, key: TileKey) {
+    pub(super) fn clear_square(&mut self, key: TileKey) {
         let per_depth = self.limits.amount_per_depth;
         if let Some(&slot) = self.by_key.get(&key) {
             let tile = self.remove(slot);
@@ -142,6 +145,7 @@ impl World {
             let mixture = body.contents.clone();
             self.fill_to_level(rest.body, &mixture);
         }
+        self.forget_look(key);
         for body in self.bodies.iter_mut().flatten() {
             body.waiting.retain(|waiting| *waiting != key);
         }
@@ -164,7 +168,7 @@ impl World {
             self.ledger.given.add(fluid, Amount(units * per_depth));
             self.meet(fluid);
         });
-        match Tile::on(terrain, self.settings.cell, key, base) {
+        match Tile::on(terrain, &self.grid, key, base) {
             Some(over) => self.put_tile(over, tile),
             None => {
                 self.coming.insert(key, tile);
@@ -181,10 +185,8 @@ impl World {
                 continue;
             };
             let spec = body.spec.clone();
-            let within = self.square_range(&spec).is_some_and(|(first, last)| {
-                (first.x..=last.x).contains(&key.x) && (first.y..=last.y).contains(&key.y)
-            });
-            if !within {
+            // A sea is looked at when something is beside it.
+            if spec.is_sea() || !self.grid.may_meet(&spec.area, 0)(key) {
                 continue;
             }
             match self.fill(id, &spec, key, terrain) {

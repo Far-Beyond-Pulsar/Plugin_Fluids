@@ -1,29 +1,32 @@
 //! The game thread's side of a session's fluid world.
 //!
 //! The first fluid component that begins play starts the session's fluid
-//! thread and the last one to end stops it. Each frame [`step`] looks at
-//! every fluid component once, hands over the ones that are not what they
-//! were, the scene's solid things when those changed, and the time.
+//! thread, or a sea the level has ([`crate::seas`]), and the last of them to go
+//! stops it. Each frame [`step`] looks at every fluid component and sea once,
+//! hands over the ones that are not what they were, the scene's solid things
+//! when those changed, and the time.
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
 use editor_task_queue::{ServiceDescription, ServiceHandle, ThreadRole};
-use fluids_sim::{Place, Style};
-use glam::DVec3;
-use helio_water_api::LiveSurface;
+use fluids_sim::{BodySpec, Place, Spot, Style};
+use glam::{DMat4, DVec3};
+use helio_water_api::{LiveSurface, SurfaceChange};
 use pulsar_class::replication::has_authority;
 use pulsar_component_lifecycle::{ActorCx, SessionKind, SessionScope, WorldActor};
 use pulsar_scene_model::hierarchy_transform::world_matrix_of;
 use pulsar_scene_model::world_ext::SceneWorldExt;
-use pulsar_scene_model::{Name, Transform, TransformValue, Transient, Visibility};
+use pulsar_scene_model::{Name, Transient, Visibility};
 use pulsar_scenedb::{Component, Entity, World};
 use pulsar_world_registry::SystemContext;
 
 use crate::events::Ids;
-use crate::ground::{self, Source, to_sim};
+use crate::globes::Globes;
+use crate::ground::{self, Source};
 use crate::kept;
-use crate::picture::Picture;
+use crate::picture::{Part, Picture, Shown, Site};
+use crate::seas;
 use crate::simulation::{Point, Shared, Thing};
 use crate::{FluidBodyComponent, FluidContainerComponent, FluidPortComponent, FluidSensorComponent};
 
@@ -36,36 +39,57 @@ const LOOK_AGAIN: u64 = 30;
 /// A component that puts something in the fluid world.
 pub(crate) trait InFluid: Component {
     /// What it puts there now, or why it can not.
-    fn thing(&self, scene: &mut Scene<'_>) -> Result<Thing, String>;
+    fn thing(&self, scene: &mut Scene<'_>) -> Result<Thing, Not>;
+}
+
+/// Why a component puts nothing in the fluid world.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum Not {
+    /// It may be on a planet that is still being made.
+    Yet,
+    Ever(String),
+}
+
+impl<T: Into<String>> From<T> for Not {
+    fn from(problem: T) -> Self {
+        Self::Ever(problem.into())
+    }
 }
 
 /// Where a component is, and what is around it.
 pub(crate) struct Scene<'a> {
     world: &'a World,
     names: &'a mut Names,
+    pub globes: &'a Globes,
     /// The object the component is on.
     pub owner: Entity,
 }
 
 impl Scene<'_> {
-    /// A point of the component's object, in the fluid world's axes.
-    pub fn point(&self, offset: [f32; 3]) -> [f64; 3] {
-        self.point_of(self.owner, offset)
+    /// What takes an object to its place in the world, once it is known what
+    /// that is a place of.
+    pub fn object_at(&self, object: Entity) -> Result<DMat4, Not> {
+        let at = world_matrix_of(self.world, object).unwrap_or(DMat4::IDENTITY);
+        if self.globes.is_coming(at.w_axis.truncate()) {
+            return Err(Not::Yet);
+        }
+        Ok(at)
     }
 
-    fn point_of(&self, object: Entity, offset: [f32; 3]) -> [f64; 3] {
+    /// A point of the component's object, as the fluid world has it.
+    pub fn spot(&self, offset: [f32; 3]) -> Result<Spot, Not> {
         let offset = DVec3::from_array(offset.map(f64::from));
-        let point = world_matrix_of(self.world, object).map_or(offset, |matrix| matrix.transform_point3(offset));
-        to_sim(point.to_array())
+        let at = self.object_at(self.owner)?;
+        Ok(self.globes.spot(at.transform_point3(offset)))
     }
 
     /// An object as the end of a port.
-    pub fn end_at(&self, object: Entity, radius: f32) -> Point {
+    pub fn end_at(&self, object: Entity, radius: f32) -> Result<Point, Not> {
         let place = Place {
-            at: self.point_of(object, [0.0; 3]),
+            at: self.globes.spot(self.object_at(object)?.w_axis.truncate()),
             radius: f64::from(radius),
         };
-        Point::Object(object, place)
+        Ok(Point::Object(object, place))
     }
 
     pub fn object(&mut self, name: &str) -> Option<Entity> {
@@ -97,9 +121,9 @@ impl Names {
     }
 }
 
-type Describe = fn(&World, Entity, &mut Scene<'_>) -> Option<Result<Thing, String>>;
+type Describe = fn(&World, Entity, &mut Scene<'_>) -> Option<Result<Thing, Not>>;
 
-fn describe<T: InFluid>(world: &World, instance: Entity, scene: &mut Scene<'_>) -> Option<Result<Thing, String>> {
+fn describe<T: InFluid>(world: &World, instance: Entity, scene: &mut Scene<'_>) -> Option<Result<Thing, Not>> {
     world.get::<T>(instance).map(|component| component.thing(scene))
 }
 
@@ -108,21 +132,35 @@ struct Member {
     owner: Entity,
     describe: Describe,
     /// What the fluid world was last told.
-    told: Option<Result<Thing, String>>,
+    told: Option<Result<Thing, Not>>,
 }
 
 impl Member {
-    fn tell(&mut self, world: &World, names: &mut Names, shared: &Shared) {
+    /// Tells the fluid world what the component puts there now. False while
+    /// that is not known.
+    fn tell(&mut self, world: &World, names: &mut Names, globes: &Globes, shared: &Shared) -> bool {
         let owner = self.owner;
-        let now = (self.describe)(world, self.instance, &mut Scene { world, names, owner });
-        if now == self.told {
-            return;
+        let mut scene = Scene {
+            world,
+            names,
+            globes,
+            owner,
+        };
+        let now = (self.describe)(world, self.instance, &mut scene);
+        let same = match (&now, &self.told) {
+            (Some(Err(Not::Yet)), _) => return false,
+            (Some(Ok(now)), Some(Ok(told))) => now.is_same(told, globes),
+            (now, told) => now == told,
+        };
+        if same {
+            return true;
         }
-        if let Some(Err(problem)) = &now {
+        if let Some(Err(Not::Ever(problem))) = &now {
             tracing::warn!(object = ?owner, "a fluid component does nothing: {problem}");
         }
         shared.change(self.instance, now.clone().and_then(Result::ok));
         self.told = now;
+        true
     }
 }
 
@@ -133,17 +171,20 @@ pub struct FluidSession {
     thread: Option<ServiceHandle<()>>,
     /// The components in play, by the instance's bits.
     members: BTreeMap<u64, Member>,
+    /// The level's seas as the fluid world was told of them, by the bits of
+    /// their objects.
+    seas: BTreeMap<u64, (Entity, Thing)>,
     names: Names,
     sources: Vec<Source>,
+    globes: Arc<Globes>,
     /// The scene's [`kept`] objects are of this session's world.
     keeps: bool,
     /// It began with a saved world, and not every component has had its turn
     /// to claim what is its own.
     came_back: bool,
     events: Option<Ids>,
-    /// The objects that hold each fluid's surface, by the fluid.
-    drawn: BTreeMap<u16, Entity>,
-    drawn_at: Option<[f64; 3]>,
+    /// The objects that hold the picture's parts, and where each is.
+    drawn: BTreeMap<Part, (Entity, Site)>,
     /// The game time until which it glides, and how far behind it is drawn.
     glides_until: f64,
     behind: f32,
@@ -164,13 +205,14 @@ impl FluidSession {
             shared,
             thread,
             members: BTreeMap::new(),
+            seas: BTreeMap::new(),
             names: Names::default(),
             sources: Vec::new(),
+            globes: Arc::default(),
             keeps: false,
             came_back: false,
             events: None,
             drawn: BTreeMap::new(),
-            drawn_at: None,
             glides_until: 0.0,
             behind: 0.0,
         }
@@ -216,44 +258,101 @@ impl FluidSession {
             return;
         }
         self.behind = behind;
-        for &object in self.drawn.values() {
+        for &(object, _) in self.drawn.values() {
             if let Some(mut surface) = world.get_mut::<LiveSurface>(object) {
                 surface.behind = behind;
+            } else if let Some(mut change) = world.get_mut::<SurfaceChange>(object) {
+                change.behind = behind;
             }
         }
     }
 
-    /// Puts the surface in the scene, an object a fluid.
+    /// Puts the picture in the scene, an object a part.
     fn draw(&mut self, world: &mut World, picture: Picture) {
-        self.drawn.retain(|fluid, object| {
-            let stays = picture.surfaces.contains_key(fluid) && world.is_alive(*object);
+        self.drawn.retain(|part, (object, _)| {
+            let stays = picture.parts.contains_key(part) && world.is_alive(*object);
             if !stays && world.is_alive(*object) {
                 world.despawn_tree(*object);
             }
             stays
         });
-        let transform = TransformValue {
-            position: picture.origin,
-            ..TransformValue::default()
-        };
-        for (fluid, surface) in picture.surfaces {
-            let object = *self.drawn.entry(fluid).or_insert_with(|| {
+        for (part, (site, shown)) in picture.parts {
+            let (object, at) = self.drawn.entry(part).or_insert_with(|| {
                 // No id or name, so nothing lists or saves it.
-                world.spawn_bundle((Transform::new(transform), Visibility::default(), Transient))
+                let object = world.spawn_bundle((site.transform(&self.globes), Visibility::default(), Transient));
+                (object, site)
             });
-            if self.drawn_at != Some(picture.origin) {
-                world.insert(object, Transform::new(transform));
+            if *at != site {
+                *at = site;
+                world.insert(*object, site.transform(&self.globes));
             }
-            world.insert(
-                object,
-                LiveSurface {
-                    behind: self.behind,
-                    ..surface
-                },
-            );
+            let behind = self.behind;
+            match shown {
+                Shown::Surface(surface) => world.insert(*object, LiveSurface { behind, ..surface }),
+                Shown::Change(change) => world.insert(*object, SurfaceChange { behind, ..change }),
+            };
         }
-        self.drawn_at = Some(picture.origin);
         self.glides_until = picture.until;
+    }
+
+    /// Takes the surfaces on planets along with them.
+    fn carry(&self, world: &mut World) {
+        for (object, site) in self.drawn.values() {
+            if site.ball.is_some() && world.is_alive(*object) {
+                world.insert(*object, site.transform(&self.globes));
+            }
+        }
+    }
+
+    /// Looks at the scene's solid things and planets.
+    fn look(&mut self, world: &World, level: DVec3) -> bool {
+        let sources = pulsar_solids::sources(world);
+        let globes = Globes::of(world, level, || sources.clone());
+        if !ground::same(&sources, &self.sources) {
+            self.sources.clone_from(&sources);
+            self.shared.set_sources(sources);
+        }
+        let moved = globes != *self.globes;
+        if moved {
+            self.globes = Arc::new(globes);
+            self.shared.set_globes(self.globes.clone());
+        }
+        moved
+    }
+
+    /// Tells the fluid world of the level's seas, and whoever asks for one of
+    /// the fluid world. False while it is not known what one goes round.
+    fn tell_of(&mut self, world: &mut World, seas: Vec<(Entity, Result<BodySpec, Not>)>) -> bool {
+        let mut gone = std::mem::take(&mut self.seas);
+        let mut all_told = true;
+        for (object, spec) in seas {
+            let told = gone.remove(&object.bits());
+            let Ok(spec) = spec else {
+                all_told = false;
+                continue;
+            };
+            let sea = Thing::Body(spec);
+            let sea = match told {
+                Some((_, told)) if sea.is_same(&told, &self.globes) => told,
+                _ => {
+                    self.shared.change(object, Some(sea.clone()));
+                    world.insert(object, FluidLink(self.shared.clone()));
+                    sea
+                }
+            };
+            self.seas.insert(object.bits(), (object, sea));
+        }
+        for (object, _) in gone.into_values() {
+            self.shared.change(object, None);
+            if world.is_alive(object) {
+                world.remove::<FluidLink>(object);
+            }
+        }
+        all_told
+    }
+
+    fn is_idle(&self) -> bool {
+        self.members.is_empty() && self.seas.is_empty()
     }
 
     /// Waits until the fluid thread is done with every frame so far.
@@ -274,8 +373,9 @@ impl Drop for FluidSession {
     }
 }
 
-/// The session's fluid world, on every fluid component in play: how a
-/// component's methods reach it. Never saved.
+/// The session's fluid world, on every fluid component in play and on the
+/// objects of seas: how a component's methods reach it, and whatever floats.
+/// Never saved.
 pub(crate) struct FluidLink(Arc<Shared>);
 
 impl FluidLink {
@@ -291,18 +391,22 @@ impl FluidLink {
     }
 }
 
-fn begin<T: InFluid>(world: &mut World, cx: &mut ActorCx<'_>, instance: Entity) {
-    let (owner, kind) = (cx.entity, cx.kind());
-    let blocks = cx
-        .session()
-        .setting(BLOCKS_SETTING)
-        .and_then(serde_json::Value::as_bool);
+/// The session's fluid world, and the thread that it runs on.
+fn running(scope: &mut SessionScope) -> &mut FluidSession {
+    let kind = scope.kind();
+    let blocks = scope.setting(BLOCKS_SETTING).and_then(serde_json::Value::as_bool);
     let style = if blocks == Some(true) {
         Style::Blocks
     } else {
         Style::Smooth
     };
-    let session = cx.session().get_or_insert_with(|| FluidSession::start(kind, style));
+    scope.get_or_insert_with(|| FluidSession::start(kind, style))
+}
+
+fn begin<T: InFluid>(world: &mut World, cx: &mut ActorCx<'_>, instance: Entity) {
+    let owner = cx.entity;
+    let level = pulsar_gravity::level(cx.session());
+    let session = running(cx.session());
     session.shared.follow(!has_authority(world));
     world.insert(instance, FluidLink(session.shared.clone()));
     let mut member = Member {
@@ -313,7 +417,10 @@ fn begin<T: InFluid>(world: &mut World, cx: &mut ActorCx<'_>, instance: Entity) 
     };
     session.come_back(world);
     // A script may use it in this same frame.
-    member.tell(world, &mut session.names, &session.shared);
+    if !pulsar_gravity::wells(world).is_empty() {
+        session.look(world, level);
+    }
+    member.tell(world, &mut session.names, &session.globes, &session.shared);
     session.members.insert(instance.bits(), member);
 }
 
@@ -328,13 +435,22 @@ fn end(world: &mut World, cx: &mut ActorCx<'_>) {
     };
     session.members.remove(&instance.bits());
     session.shared.change(instance, None);
-    if session.members.is_empty() {
-        for (_, object) in std::mem::take(&mut session.drawn) {
+    if session.is_idle() {
+        stop(world, scope);
+    }
+}
+
+/// Nothing of the level is in the fluid world any more.
+fn stop(world: &mut World, scope: &mut SessionScope) {
+    let Some(mut session) = scope.remove_resource::<FluidSession>() else {
+        return;
+    };
+    for (object, _) in std::mem::take(&mut session.drawn).into_values() {
+        if world.is_alive(object) {
             world.despawn_tree(object);
         }
-        kept::forget(world);
-        scope.remove_resource::<FluidSession>();
     }
+    kept::forget(world);
 }
 
 macro_rules! in_play {
@@ -365,22 +481,35 @@ in_play!(
 /// One frame, on the game thread.
 pub fn step(ctx: &mut SystemContext<'_>) {
     profiling::profile_scope!("Fluids::Frame");
-    let Some(session) = ctx.runtime.scope_mut().resource_mut::<FluidSession>() else {
-        return;
-    };
-    session.settle(ctx.world);
-    let world: &World = ctx.world;
-    session.shared.follow(!has_authority(world));
-    let sources = pulsar_solids::sources(world);
-    if !ground::same(&sources, &session.sources) {
-        session.sources.clone_from(&sources);
-        session.shared.set_sources(sources);
+    let scope = ctx.runtime.scope_mut();
+    let level = pulsar_gravity::level(scope);
+    if scope.resource::<FluidSession>().is_none() {
+        if !scope.kind().is_playing() || !seas::are_in(ctx.world) {
+            return;
+        }
+        running(scope);
     }
+    let session = running(scope);
+    session.come_back(ctx.world);
+    session.settle(ctx.world);
+    session.shared.follow(!has_authority(ctx.world));
+    if session.look(ctx.world, level) {
+        session.carry(ctx.world);
+    }
+    let seas = seas::seas(ctx.world, &session.globes);
+    let mut all_told = session.tell_of(ctx.world, seas);
+    let world: &World = ctx.world;
     session.names.frame += 1;
     for member in session.members.values_mut() {
-        member.tell(world, &mut session.names, &session.shared);
+        all_told &= member.tell(world, &mut session.names, &session.globes, &session.shared);
     }
-    if std::mem::take(&mut session.came_back) {
+    if all_told && session.is_idle() {
+        stop(ctx.world, scope);
+        return;
+    }
+    // What was saved waits for the planet it is on.
+    if session.came_back && all_told {
+        session.came_back = false;
         session.shared.all_placed();
     }
     let now = session.shared.frame(f64::from(ctx.delta_seconds));
@@ -421,6 +550,7 @@ pub fn before_save(world: &mut World, scope: &mut SessionScope) {
 pub fn level_ended(_world: &mut World, scope: &mut SessionScope) {
     if let Some(session) = scope.resource_mut::<FluidSession>() {
         session.sources.clear();
+        session.globes = Arc::default();
         session.keeps = false;
         session.names = Names::default();
         session.shared.level_ended();

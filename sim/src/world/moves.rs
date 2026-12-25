@@ -7,6 +7,7 @@
 use super::World;
 use crate::contents::Contents;
 use crate::fluid::FluidId;
+use crate::grid::{Cell, Spot};
 use crate::kernel::{N, STRIDE, at};
 use crate::terrain::Terrain;
 use crate::tile::TileKey;
@@ -39,8 +40,7 @@ pub(super) struct Port {
 /// the one under it.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Place {
-    /// Metres, with the height last.
-    pub at: [f64; 3],
+    pub at: Spot,
     pub radius: f64,
 }
 
@@ -63,7 +63,7 @@ pub struct Sample {
     pub floor: f64,
     pub surface: f64,
     pub depth: f64,
-    /// Metres a second.
+    /// Metres a second along the axes of the ground there.
     pub velocity: [f32; 2],
     /// How far the point is under the surface, in metres. Negative above it.
     pub under: f64,
@@ -78,14 +78,9 @@ struct Column {
 }
 
 impl Column {
-    fn of([x, y]: [i32; 2]) -> Self {
-        let key = TileKey::of_cell(x, y);
-        let [ox, oy] = key.origin();
-        Self {
-            key,
-            i: (x - ox) as usize + 1,
-            j: (y - oy) as usize + 1,
-        }
+    fn of(cell: Cell) -> Self {
+        let (key, [i, j]) = TileKey::holding(cell);
+        Self { key, i, j }
     }
 }
 
@@ -264,7 +259,7 @@ impl World {
 
     fn columns(&self, place: Place) -> Vec<Column> {
         let cell = self.settings.cell.metres();
-        let [x, y, _] = place.at;
+        let Spot { land, at: [x, y, _] } = place.at;
         let reach = (place.radius / cell).max(0.0);
         let (cx, cy) = (x / cell, y / cell);
         let own = (cx.floor() as i32, cy.floor() as i32);
@@ -273,7 +268,8 @@ impl World {
             for gx in (cx - reach).floor() as i32..=(cx + reach).floor() as i32 {
                 let (dx, dy) = (f64::from(gx) + 0.5 - cx, f64::from(gy) + 0.5 - cy);
                 if (gx, gy) == own || dx * dx + dy * dy <= reach * reach {
-                    columns.push(Column::of([gx, gy]));
+                    let cell = Cell { land, x: gx, y: gy };
+                    columns.extend(self.grid.column(cell).map(Column::of));
                 }
             }
         }
@@ -326,16 +322,17 @@ impl World {
 
     fn take_at(&mut self, place: Place, amount: Amount, terrain: &dyn Terrain) -> Contents {
         let columns = self.columns(place);
+        self.look_at(columns.iter().map(|column| column.key), terrain);
         let per_depth = self.limits.amount_per_depth;
         if let Some(id) = self.still_body(&columns, amount) {
             let body = self.body_mut(id).expect("found above");
-            if body.spec.endless {
+            if body.spec.is_endless() {
                 body.contents.add(body.spec.fluid, -amount);
                 return Contents::of(body.spec.fluid, amount);
             }
             return body.contents.take(amount);
         }
-        let z = depth(place.at[2]);
+        let z = depth(place.at.at[2]);
         let mut cells = Vec::new();
         for column in columns {
             if self
@@ -378,6 +375,7 @@ impl World {
 
     fn give_at(&mut self, place: Place, mut contents: Contents, terrain: &dyn Terrain) -> Contents {
         let columns = self.columns(place);
+        self.look_at(columns.iter().map(|column| column.key), terrain);
         let per_depth = self.limits.amount_per_depth;
         if let Some(id) = self.still_body(&columns, contents.total()) {
             contents.parts().for_each(|part| self.meet(part.0));
@@ -385,7 +383,7 @@ impl World {
             return Contents::default();
         }
         let main = contents.main().expect("a give of something");
-        let z = depth(place.at[2]);
+        let z = depth(place.at.at[2]);
         let mut cells = Vec::new();
         for column in columns {
             let rests = self.rests.contains_key(&column.key);
@@ -452,9 +450,10 @@ impl World {
 
     /// What is in the column at a point: in the span of open space the point
     /// is in, or the nearest under it. `None` where that is dry.
-    pub fn sample(&self, point: [f64; 3]) -> Option<Sample> {
-        let cell = self.settings.cell.metres();
-        let column = Column::of([0, 1].map(|axis| (point[axis] / cell).floor() as i32));
+    pub fn sample(&self, spot: impl Into<Spot>) -> Option<Sample> {
+        let Spot { land, at: point } = spot.into();
+        let [x, y] = [0, 1].map(|axis| (point[axis] / self.settings.cell.metres()).floor() as i32);
+        let column = Column::of(self.grid.column(Cell { land, x, y })?);
         let z = depth(point[2]);
         let made = |fluid, floor: i32, surface: i32, velocity| Sample {
             fluid,
@@ -470,11 +469,18 @@ impl World {
             let fluid = body
                 .contents
                 .main()
-                .filter(|_| !body.spec.endless)
+                .filter(|_| !body.spec.is_endless())
                 .unwrap_or(body.spec.fluid);
             return (body.level > floor).then(|| made(fluid, floor, body.level, [0.0; 2]));
         }
-        let slot = *self.by_key.get(&column.key)?;
+        let Some(&slot) = self.by_key.get(&column.key) else {
+            let sea = self.unseen_sea(column.key, [column.i, column.j])?;
+            return Some(Sample {
+                floor: f64::NEG_INFINITY,
+                depth: f64::INFINITY,
+                ..made(sea.spec.fluid, 0, sea.level, [0.0; 2])
+            });
+        };
         let cell = at(column.i, column.j);
         let sheet = &self.tile(slot).sheets[self.sheet_at(slot, cell, z)?];
         // Under a solid that sits on the ground there is no fluid, but it stands in it.

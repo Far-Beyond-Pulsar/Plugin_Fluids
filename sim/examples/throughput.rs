@@ -66,11 +66,13 @@ fn measure(name: &str, high: f64, caves: bool, mixed: bool) {
     let mut world = World::new(settings, Fluids::new(vec![water, oil]));
     let body = |fluid: u16, max: f64, level: f64| BodySpec {
         fluid: FluidId(fluid),
-        min: [0.0; 2],
-        max: [max, SIDE],
+        area: Area::Flat {
+            min: [0.0; 2],
+            max: [max, SIDE],
+        },
         bottom: -1.0,
         level,
-        endless: false,
+        supply: Supply::Own,
     };
     world.add_body(body(0, SIDE, 0.3), &ground);
     world.add_body(body(u16::from(mixed), SIDE, 0.4), &ground);

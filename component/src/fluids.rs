@@ -4,6 +4,7 @@ use std::sync::LazyLock;
 
 use fluids_sim::{Fluid, FluidId, Fluids};
 use helio_water_api::SurfaceLook;
+use pulsar_liquids::Liquid;
 
 /// The fluid a component starts with.
 pub const DEFAULT: &str = "water";
@@ -32,6 +33,15 @@ pub fn all() -> Fluids {
 pub fn named(name: &str) -> Result<FluidId, String> {
     ALL.find(&name.trim().to_lowercase())
         .ok_or_else(|| format!("no fluid is called \"{name}\""))
+}
+
+/// The fluid that is a liquid of the engine's, if it is one of these.
+pub fn of(liquid: Liquid) -> Option<FluidId> {
+    let ids = (0..=u16::MAX).map(FluidId);
+    let mut known = ids.map_while(|id| Some((id, ALL.get(id)?)));
+    known
+        .find(|(_, fluid)| Liquid::named(&fluid.name) == liquid)
+        .map(|(id, _)| id)
 }
 
 /// A fluid's name.

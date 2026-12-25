@@ -57,6 +57,38 @@ does not pull on it.
   the rate or the cell size to raise it.
 - Speeds are held to half a cell a step: 7.5 m/s at the defaults.
 
+## Ground that goes round
+
+A world has the plane and any number of balls (`src/grid.rs`). The columns of
+a ball run out from its middle and are laid out on the six faces of a cube
+around it, each cut by equal angles. The rows are the same as on the plane, so
+the row loops are too. What differs is told in three places:
+
+- **Which square is beside which** (`Grid::beyond`). The faces are turned so
+  that a right or far side always meets a left or near one, as on the plane, so
+  every face between two squares has one owner. Where two sides of one kind
+  meet, the rows run the other way (a `Joint`). A cube's corner has three
+  squares instead of four, and its quad of the surface is a triangle.
+- **How wide a column is** (`Grid::stretch`). Columns near a face's side are up
+  to 1.4 times narrower one way. The step has its constants for each axis and
+  square, so waves keep their speed.
+- **How strongly it pulls**, a ball each.
+
+What is left out, and what that costs:
+
+- The same depth over any column is the same amount, though columns at a face's
+  side cover less ground. A lake that runs from a side to a middle would stand
+  up to 1.4 times lower there than its volume says. No fluid is made or lost.
+- Columns do not get wider with height. That is 1% for each hundredth of the
+  radius.
+- Every angle between two rows is taken for a right one. It is one in the
+  middle of a face and along its middle lines, and 120 degrees at a cube's
+  corner. A flood that starts on a corner is 14 to 20 m out where it is 16 m
+  everywhere else (`tests/ball.rs`). Still water is level everywhere.
+
+An area of a ball is given by its middle and the way its first side runs
+(`Area::Round`), so whoever makes a body needs to know nothing of faces.
+
 ## Ceilings
 
 A full column has no free surface. Its head rises by `K` for each unit above
@@ -88,13 +120,61 @@ that a long ship on a swell is as deep at the bow as at the stern.
 
 So a solid follows the waves it makes itself, a step late, which would feed
 them. The columns under it therefore push with the surface they are about to
-have: a step of their last change ahead (`kernel::raise`). That holds back only
-how fast they fill and empty, not a current that passes. What floats reads the
-pressure that is really under it (`World::sample`), so it gets the push the
-water gives, and a crate and its waves come to rest.
+have: a step of their last change ahead (`kernel::raise`), and less of it the
+deeper the water is, from 0.4 of `reach` on. From two thirds of it a step could
+not carry all of that, and water under a solid at rest would churn. It holds
+back only how fast they fill and empty, not a current that passes. What floats
+reads the pressure that is really under it (`World::sample`), so it gets the
+push the water gives, and a crate and its waves come to rest.
 
 It is not a wall: fluid flows through the columns a solid fills to the bottom
 as soon as they hold any. A gate or a dam belongs to the ground.
+
+## Endless bodies
+
+One (`Supply::Endless`) keeps its level whatever is taken or added, and what it
+gave is what it owes.
+
+- **Its edge.** A tile beside one at rest lets its waves out (`Step::away`): the
+  face moves as fast as a wave of that height would, so none comes back. Any
+  other face at rest is a wall until the drop is `disturb`, and waves would run
+  to and fro between such walls for minutes. A wave higher than `swell` (0.1 m)
+  makes the next square a tile, so it runs on in full until it is that low. A
+  picture has the front of a big wave, and not the ripples behind it.
+- **Coming to rest.** A tile whose water stood within a quarter of `swell` of
+  the level for a second is part of the body again.
+
+## Seas
+
+A sea (`Supply::Sea`) is an endless body of any size, all of the plane
+or of a ball included. Making one reads no ground, and it costs nothing until
+something comes to it (`src/world/sea.rs`).
+
+- **What is in the world of it.** A square is looked at when a place, a solid
+  or a tile beside it asks, and rests in the world from then on. One that is as
+  the sea was made and that nothing came to for 512 steps is let go.
+  `World::sample` answers for the others without looking: the ground there is
+  not known, so its floor is infinitely deep.
+- **Edits of the ground** go through `World::dug`, with the heights between which
+  it changed. What they open below the level is dry at first when the sea was
+  not there, and a mine under the sea stays dry until something joins them. A
+  square with a dry hole below the level is a tile until it is full: at rest it
+  could not say so. Of a column that was dug or filled from bottom to top
+  nothing tells whether it was wet. It is taken to be as the nearest that is
+  sure. Ground that was only not known before goes through
+  `World::terrain_changed`, and the sea is there as if it always had been.
+- **Where its area ends** over ground below its level it would run out for ever.
+  `World::rim` names the squares its side goes through, and `World::side_at` what
+  is there: whoever makes a lake asks first. One that ground holds runs out only
+  where that is dug away. What lies still of it makes up for what ran out: a
+  small lake that is all in motion goes down as any water does.
+- **What a save has of it** is the sea itself and what is not as it was made.
+- **What is drawn of it.** Whoever draws a sea draws all of it, so its water is
+  not in the triangles of `World::patches`. `World::changes` tells column by
+  column how much higher or lower the sea is in a tile and where there is none
+  (`src/world/shown.rs`). Water is the sea's surface while it stands within 2 m
+  of the level and nothing is between them; beyond that it falls, and is in the
+  triangles. The room under a sea's bed is told too: an eye there is not in it.
 
 ## Mixtures
 
@@ -178,7 +258,9 @@ with two fluids in every column 13 us to write, as 8.7 kB (25 December 2026).
 To take one in that another world tells of takes 0.11 ms, most of it to read the
 ground again; 0.15 ms over a flooded cave.
 
-Other work on the machine slows single runs by up to a third.
+Other work on the machine slows single runs by up to a third. Ground that goes
+round costs the plane nothing: four runs before and after it, taking turns, are
+both from 83 to 87 for a dam break (25 December 2026).
 
 Dam break against the exact solution after 4 s, area of the error in m^2
 (`tests/dam_break.rs`):

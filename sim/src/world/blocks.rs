@@ -3,6 +3,7 @@
 
 use super::World;
 use super::surface::{Layer, Mesh, Patch, Point, View, whitened};
+use crate::grid::Frame;
 use crate::kernel::{CELLS, N, STRIDE, at};
 use crate::tile::{Edge, TileKey};
 use crate::units::{CellSize, depth, metres};
@@ -43,13 +44,15 @@ impl Steps {
 }
 
 impl World {
-    pub(super) fn blocks(&self, key: TileKey, layer: Layer<'_>, origin: [f64; 3]) -> Patch {
+    pub(super) fn blocks(&self, key: TileKey, layer: Layer<'_>, frame: &Frame) -> Patch {
         let view = self.view(key, layer);
         let steps = Steps::of(self.settings.cell);
-        let mut mesh = self.mesh(key, layer, origin);
+        let mut mesh = self.mesh(key, layer, frame);
         let own = || (1..=N).flat_map(|j| (1..=N).map(move |i| at(i, j)));
         let mut top = [i32::MIN; CELLS];
-        for cell in own().filter(|&cell| view.column(cell).is_wet()) {
+        let of_sea = self.of_sea(key, layer, &view);
+        let is_own = |cell: usize| view.column(cell).is_wet() && of_sea[cell / STRIDE] >> (cell % STRIDE) & 1 == 0;
+        for cell in own().filter(|&cell| is_own(cell)) {
             top[cell] = steps.up(view.top[cell]);
         }
 
@@ -64,8 +67,9 @@ impl World {
             let (i, j) = (cell % STRIDE, cell / STRIDE);
             let (mut wide, mut long) = (1, 1);
             if still(cell) {
-                wide = (i..=N).take_while(|&i| same(at(i, j))).count();
-                long = (j..=N).take_while(|&j| (i..i + wide).all(|i| same(at(i, j)))).count();
+                let ends = |first: usize| first..=N.min(first + mesh.widest - 1);
+                wide = ends(i).take_while(|&i| same(at(i, j))).count();
+                long = ends(j).take_while(|&j| (i..i + wide).all(|i| same(at(i, j)))).count();
             }
             for j in j..j + long {
                 drawn[at(i, j)..at(i + wide, j)].fill(true);

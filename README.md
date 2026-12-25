@@ -39,9 +39,57 @@ there flows and what it weighs, caves included. It is
 told in turn what stands in the fluid and makes room for it (`World::displace`):
 the level rises by what a crate pushes aside, and a boat makes waves.
 
+## Seas and lakes
+
+A level's sea is whatever `pulsar_liquids` says lies still there: a water volume,
+on the plane or round a planet, without end or bounded to a box. The session takes it
+over by itself, with no component of this plugin in the level
+(`fluids_component::seas`). It costs nothing until something comes to it, however
+large it is (`sim/KERNEL.md`). From then on:
+
+- a canal dug to it fills, and so does a pit once something joins them;
+- a mine under it, or inland and deeper than it is high, stays dry until it is
+  opened;
+- a boat, or anything that falls in, makes waves that run out into it;
+- a port or a bucket takes from it, and its level stays.
+
+Ground that is hollow below its level when the level begins is full of it: nothing
+says whether a cave of the terrain is open to the sea. A level with a sea and no
+ground at all has no waves in it, and things float in it as before.
+
+A lake or a pool (a bounded water volume) is a sea that ends at the sides of its box,
+so the box has to reach into the shore or the walls all around. Where it ends over
+ground below the water, or over none, the water would run out into the level for ever:
+such a lake stays as it was placed, without waves, and things float in it. So does one
+of more than 4 km each way. A lake keeps its level as long as part of it lies still; a
+small one that is all in motion runs out through a channel dug to it. A pond that is to
+hold just what is in it is a Fluid Body.
+
+## On planets
+
+A planet is anything that pulls toward its own middle (`pulsar_gravity`) and says
+that it is solid ground all round (`SolidSource::ball`): a voxel planet today. A
+place belongs to the planet that pulls there, and to the level where none does.
+Every component works there as elsewhere: "up" is out of the planet's middle, and
+a Fluid Body's box lies on its ground.
+
+On a planet the fluid is in the planet's own frame (`fluids_component::globes`,
+`sim/KERNEL.md`). So one that flies and turns takes its lakes along, and what
+the water does there is what it would do on a planet that stands still. A Fluid
+Body on a planet that moves has to be a child of it, or the planet leaves it
+behind.
+
+What it lies on is the planet's own ground, and what other sources have standing
+there (`SolidSource::columns_around`). Physics colliders don't follow a parent
+object, so walls of them hold water only on a planet that stands still.
+
+Not in it: the flow a sensor reads is without the planet's own motion; columns
+near an edge of the cube they are laid out on are up to 1.4 times narrower, and a
+flood that starts there runs up to an eighth less far.
+
 ## Running beside the game
 
-A play session has one fluid world while any fluid component is in play, on a
+A play session has one fluid world while any fluid component or sea is in play, on a
 thread of its own at 30 steps a second. The game thread hands over what changed
 each frame and never waits for a step, except when a script moves fluid: that
 waits for the step under way, at most. So does a body in fluid or right over it, on
@@ -121,7 +169,7 @@ its whole box, and the ground hides what lies under it (`fluids_component::at_re
 
 Phase F1 (pond and bucket) is built and was tried in the editor on an RTX 3060, in a
 mesh and in a voxel level. Phase F2 (looks right) is built. Phase F3 (whole world) is in progress: fluids are
-saved with a game, and players see the server's. Not yet: seas, planets, and anything that is not a liquid.
+saved with a game, players see the server's, and planets have them. Seas and lakes are part of it too. Not yet: anything that is not a liquid.
 
 | Crate | Path | What |
 |---|---|---|

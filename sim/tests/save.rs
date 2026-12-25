@@ -6,36 +6,6 @@ use std::cell::Cell;
 use common::*;
 use fluids_sim::*;
 
-/// The world as another process gets it: through bytes, into an empty one.
-#[track_caller]
-fn again(world: &World, terrain: &dyn Terrain) -> World {
-    let mut saved = Saved {
-        cell: world.settings().cell,
-        bodies: Default::default(),
-        squares: Default::default(),
-    };
-    let kept = world.saved();
-    let mut bytes = Vec::new();
-    kept.bodies.values().for_each(|body| body.write(&mut bytes));
-    kept.squares.values().for_each(|square| square.write(&mut bytes));
-    let mut from = &bytes[..];
-    for id in kept.bodies.keys() {
-        saved.bodies.insert(*id, SavedBody::read(&mut from).expect("a body"));
-    }
-    for key in kept.squares.keys() {
-        saved
-            .squares
-            .insert(*key, SavedSquare::read(&mut from).expect("a square"));
-    }
-    println!("{} squares in {} bytes", kept.squares.len(), bytes.len());
-    assert!(from.is_empty(), "{} bytes are left over", from.len());
-    assert_eq!(saved, kept, "what is read is what was written");
-    let mut new = World::new(world.settings().clone(), world.fluids().clone());
-    new.restore(saved, terrain);
-    assert_exact(&new);
-    new
-}
-
 /// Everything in the ground, a fluid each.
 fn held(world: &World) -> [i64; 2] {
     [WATER, OIL].map(|fluid| {
@@ -68,7 +38,7 @@ fn what_nobody_touched_is_not_saved() {
     let mut world = world(Settings::default());
     world.add_body(pool(WATER, [0.0, 0.0], [120.0, 200.0], 0.0), &ground);
     let sea = BodySpec {
-        endless: true,
+        supply: Supply::Endless,
         ..pool(WATER, [200.0, 0.0], [400.0, 200.0], 0.0)
     };
     world.add_body(sea, &HeightField(|_, _| -9.0));
@@ -92,11 +62,16 @@ fn a_dam_break_goes_on_where_it_was_saved() {
     let broken = Cell::new(false);
     let ground = Ground(|x, y| valley(x, y, broken.get()));
     let mut world = world(Settings::default());
-    let cell = world.settings().cell;
     world.add_body(pool(WATER, [0.0, 0.0], [32.0, 32.0], 3.0), &ground);
     world.add_body(pool(OIL, [80.0, 0.0], [96.0, 32.0], 0.5), &ground);
     broken.set(true);
-    world.terrain_changed(cells([32.0, 12.0], [33.0, 20.0], cell), &ground);
+    world.terrain_changed(
+        &Area::Flat {
+            min: [32.0, 12.0],
+            max: [33.0, 20.0],
+        },
+        &ground,
+    );
     for _ in 0..180 {
         world.step(&ground);
     }
@@ -223,9 +198,9 @@ fn a_drained_lake_has_its_level_before_its_ground_is_there() {
     for known in [300, i32::MAX] {
         let half = Partly(&ground, known);
         new.terrain_changed(
-            CellRect {
-                min: [-100; 2],
-                size: [1_000; 2],
+            &Area::Flat {
+                min: [-50.0; 2],
+                max: [450.0; 2],
             },
             &half,
         );
@@ -254,20 +229,23 @@ fn an_endless_sea_keeps_only_where_it_was_changed() {
         if hole || sea { -3.0 } else { 1.0 }
     });
     let mut world = world(Settings::default());
-    let cell = world.settings().cell;
     let sea = BodySpec {
-        endless: true,
+        supply: Supply::Endless,
         ..pool(WATER, [0.0, 0.0], [288.0, 640.0], 0.0)
     };
     world.add_body(sea, &ground);
     dug.set(true);
-    world.terrain_changed(cells([280.0, 100.0], [312.0, 110.0], cell), &ground);
+    world.terrain_changed(
+        &Area::Flat {
+            min: [280.0, 100.0],
+            max: [312.0, 110.0],
+        },
+        &ground,
+    );
     settle(&mut world, &ground, 60_000);
     let saved = world.saved();
     println!("{} of {} squares", saved.squares.len(), world.stats().squares_at_rest);
-    // The channel is in 6. A few that settled a hair off the sea's level are
-    // bodies of their own.
-    assert!((6..20).contains(&saved.squares.len()), "{}", saved.squares.len());
+    assert_eq!(saved.squares.len(), 3, "the channel is in 3");
     let mut other = again(&world, &ground);
     settle(&mut other, &ground, 60_000);
     assert!((surface(&other, 300.0, 105.0, 0.0)).abs() < 0.01);
@@ -293,11 +271,16 @@ fn a_pond_that_ran_dry_stays_dry() {
         soak: 0.002,
         ..Settings::default()
     });
-    let cell = world.settings().cell;
     let spec = pool(WATER, [2.0, 2.0], [30.0, 30.0], -0.5);
     world.add_body(spec, &ground);
     dug.set(true);
-    world.terrain_changed(cells([16.0, 15.0], [40.0, 17.0], cell), &ground);
+    world.terrain_changed(
+        &Area::Flat {
+            min: [16.0, 15.0],
+            max: [40.0, 17.0],
+        },
+        &ground,
+    );
     settle(&mut world, &ground, 60_000);
     let other = again(&world, &ground);
     let pond = |world: &World| world.sample([10.0, 16.0, -2.9]).map_or(0.0, |sample| sample.depth);
@@ -311,10 +294,15 @@ fn damaged_bytes_are_refused_and_never_panic() {
     let broken = Cell::new(false);
     let ground = Ground(|x, y| valley(x, y, broken.get()));
     let mut world = world(Settings::default());
-    let cell = world.settings().cell;
     world.add_body(pool(WATER, [0.0, 0.0], [32.0, 32.0], 3.0), &ground);
     broken.set(true);
-    world.terrain_changed(cells([32.0, 12.0], [33.0, 20.0], cell), &ground);
+    world.terrain_changed(
+        &Area::Flat {
+            min: [32.0, 12.0],
+            max: [33.0, 20.0],
+        },
+        &ground,
+    );
     for _ in 0..200 {
         world.step(&ground);
     }

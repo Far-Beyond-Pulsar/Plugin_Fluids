@@ -1,13 +1,15 @@
 //! Taking what is not as it was made out of a world, and putting it in an
 //! empty one ([`crate::saved`]).
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use super::World;
 use super::rest::{Filled, house};
+use crate::area::Area;
 use crate::body::{Body, BodyId};
 use crate::contents::Contents;
 use crate::fluid::FluidId;
+use crate::grid::{BallId, Land};
 use crate::kernel::{Flow, N, at};
 use crate::saved::{COLUMNS, Kind, Motion, Saved, SavedBody, SavedLayer, SavedSquare, SavedTile};
 use crate::terrain::Terrain;
@@ -22,14 +24,21 @@ fn cell(column: usize) -> usize {
 impl World {
     /// Everything that is not as the bodies were made.
     pub fn saved(&self) -> Saved {
-        Saved {
+        let mut saved = Saved {
             cell: self.settings.cell,
+            balls: BTreeMap::new(),
             bodies: self.changed_bodies().collect(),
             squares: self
                 .changed_squares()
                 .filter_map(|(key, _)| Some((key, self.saved_square(key)?)))
                 .collect(),
-        }
+        };
+        let lands = saved.squares.keys().filter_map(|key| key.land.on_ball());
+        let areas = saved.bodies.values().filter_map(|body| body.spec.area.ball());
+        let used: BTreeSet<BallId> = lands.map(|(ball, _)| ball).chain(areas).collect();
+        let balls = self.balls().filter(|(id, _)| used.contains(id));
+        saved.balls = balls.map(|(id, ball)| (id, *ball)).collect();
+        saved
     }
 
     /// The bodies that are not as they were made.
@@ -45,19 +54,11 @@ impl World {
     pub fn changed_squares(&self) -> impl Iterator<Item = (TileKey, u64)> + '_ {
         let tiles = self.tiles.iter().flatten().map(|tile| (tile.key, tile.revision));
         let rests = self.rests.iter().filter(|(_, rest)| !rest.as_made);
-        let boxes: Vec<_> = self
-            .bodies
-            .iter()
-            .flatten()
-            .filter(|body| !body.found)
-            .filter_map(|body| self.square_range(&body.spec))
-            .collect();
+        let made = self.bodies.iter().flatten().filter(|body| !body.found);
+        let areas: Vec<_> = made.map(|body| self.grid.may_meet(&body.spec.area, 0)).collect();
         let dry = self.changed.iter().filter(move |key| {
             let holds = self.by_key.contains_key(key) || self.rests.contains_key(key) || self.coming.contains_key(key);
-            let within = |(first, last): &(TileKey, TileKey)| {
-                (first.x..=last.x).contains(&key.x) && (first.y..=last.y).contains(&key.y)
-            };
-            !holds && boxes.iter().any(within)
+            !holds && areas.iter().any(|holds| holds(**key))
         });
         tiles
             .chain(rests.map(|(key, rest)| (*key, rest.made)))
@@ -99,7 +100,10 @@ impl World {
             self.by_key.is_empty() && self.rests.is_empty() && self.bodies.is_empty(),
             "only an empty world takes back what was saved"
         );
-        let count = self.steps.len();
+        for (id, ball) in saved.balls {
+            self.set_ball(id, ball.radius, ball.gravity);
+        }
+        let count = self.steps.on(Land::PLANE).len();
         let known = move |fluid: FluidId| {
             if usize::from(fluid.0) < count {
                 fluid
@@ -123,6 +127,9 @@ impl World {
             ids.insert(id, self.put_body(body));
         }
         for (key, mut square) in saved.squares {
+            if !self.grid.has(key) {
+                continue;
+            }
             square.rename(known);
             match square.0 {
                 Kind::Dry => {}
@@ -185,11 +192,11 @@ impl World {
     }
 
     /// Puts the squares that wait for their ground where it is known now, of
-    /// all or of those from the first to the last. Returns which.
-    pub(super) fn come_back(&mut self, area: Option<(TileKey, TileKey)>, terrain: &dyn Terrain) -> HashSet<TileKey> {
-        let within = |key: &TileKey| {
-            area.is_none_or(|(first, last)| (first.x..=last.x).contains(&key.x) && (first.y..=last.y).contains(&key.y))
-        };
+    /// all or of those that read the ground of an area. Returns which.
+    pub(super) fn come_back(&mut self, area: Option<&Area>, terrain: &dyn Terrain) -> HashSet<TileKey> {
+        let grid = self.grid.clone();
+        let meets = area.map(|area| grid.may_meet(area, 1));
+        let within = |key: &TileKey| meets.as_ref().is_none_or(|meets| meets(*key));
         let mut back = HashSet::new();
         for index in 0..self.bodies.len() {
             let Some(body) = &mut self.bodies[index] else { continue };
@@ -213,7 +220,7 @@ impl World {
                         self.rests.insert(key, rest);
                         self.body_mut(id).expect("in use").put_back(key);
                         back.insert(key);
-                        if live && !spec.endless {
+                        if live && !spec.is_endless() {
                             run_out.push(key);
                         }
                     }
@@ -241,7 +248,7 @@ impl World {
             if self.rests.contains_key(&key) {
                 self.enter(key, base, terrain);
             }
-            if let Some(tile) = Tile::on(terrain, self.settings.cell, key, base) {
+            if let Some(tile) = Tile::on(terrain, &self.grid, key, base) {
                 let saved = self.coming.remove(&key).expect("one that is due");
                 moves.extend(self.put_tile(tile, saved));
                 back.insert(key);

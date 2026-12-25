@@ -1,16 +1,21 @@
 //! A pond, a lake, a flooded room: fluid at rest over the ground.
 
 use engine_class_derive::{engine_class, world_component};
-use fluids_sim::BodySpec;
+use fluids_sim::{Area, BodySpec, Supply};
+use glam::{DMat4, DVec3};
 
 use crate::fluids;
-use crate::session::{InFluid, Scene};
+use crate::globes::{Globe, Globes};
+use crate::ground::to_sim;
+use crate::session::{InFluid, Not, Scene};
 use crate::simulation::Thing;
 
 /// Fluid standing at the object's height, over whatever ground is in a box
 /// under it. It lies still until something disturbs it: ground dug away
-/// beside it, a pump, a bucket. The box is along the world's axes. Changing
-/// or moving the component makes the body again, full.
+/// beside it, a pump, a bucket. The box is along the world's axes. On a
+/// planet it lies round it, along the object's own X as that is level there.
+/// Changing or moving the component makes the body again, full; moving the
+/// planet does not.
 #[engine_class(category = "Fluids", clone, debug, serialize, deserialize)]
 #[category("Fluid", category_color = "#3BA7D9")]
 #[serde(default)]
@@ -48,22 +53,60 @@ impl Default for FluidBodyComponent {
 impl FluidBodyComponent {}
 
 impl FluidBodyComponent {
-    /// The body with its object at a point of the fluid world's axes.
-    pub(crate) fn spec(&self, [x, y, level]: [f64; 3]) -> Result<BodySpec, String> {
+    /// The body with its object at a place in the world.
+    pub(crate) fn spec(&self, globes: &Globes, object: DMat4) -> Result<BodySpec, String> {
         let half = self.size.map(|size| f64::from(size.max(0.0)) * 0.5);
+        let at = object.w_axis.truncate();
+        let axes = [object.x_axis, object.z_axis].map(|axis| axis.truncate());
+        let (area, level) = around(globes.over(at), at, axes, half)?;
         Ok(BodySpec {
             fluid: fluids::named(&self.fluid)?,
-            min: [x - half[0], y - half[1]],
-            max: [x + half[0], y + half[1]],
+            area,
             bottom: level - f64::from(self.depth.max(0.0)),
             level,
-            endless: self.endless,
+            supply: if self.endless { Supply::Endless } else { Supply::Own },
         })
     }
 }
 
+/// The ground as far as `half` each way from a point, and how high that is: on
+/// the planet, if it is on one, along these axes of an object, elsewhere along
+/// the world's.
+pub(crate) fn around(
+    globe: Option<&Globe>,
+    at: DVec3,
+    axes: [DVec3; 2],
+    half: [f64; 2],
+) -> Result<(Area, f64), &'static str> {
+    let Some(globe) = globe else {
+        let [x, y, level] = to_sim(at.to_array());
+        let area = Area::Flat {
+            min: [x - half[0], y - half[1]],
+            max: [x + half[0], y + half[1]],
+        };
+        return Ok((area, level));
+    };
+    let there = globe.place.to_local(at);
+    let up = there.try_normalize().ok_or("it is in the middle of a planet")?;
+    let level = |axis: DVec3| {
+        let along = globe.place.rotation.inverse() * axis.normalize_or_zero();
+        let along = along - up * up.dot(along);
+        // One that stands upright shows no way.
+        (along.length() > 1.0e-3).then(|| along.normalize())
+    };
+    let along = level(axes[0]).or(level(axes[1])).unwrap_or(up.any_orthonormal_vector());
+    let area = Area::Round {
+        ball: globe.id,
+        middle: up.to_array(),
+        along: along.to_array(),
+        half,
+    };
+    Ok((area, there.length() - globe.ball.radius))
+}
+
 impl InFluid for FluidBodyComponent {
-    fn thing(&self, scene: &mut Scene<'_>) -> Result<Thing, String> {
-        self.spec(scene.point([0.0; 3])).map(Thing::Body)
+    fn thing(&self, scene: &mut Scene<'_>) -> Result<Thing, Not> {
+        let object = scene.object_at(scene.owner)?;
+        Ok(Thing::Body(self.spec(scene.globes, object)?))
     }
 }
