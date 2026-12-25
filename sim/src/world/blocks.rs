@@ -50,7 +50,9 @@ impl World {
         let mut mesh = self.mesh(key, layer, frame);
         let own = || (1..=N).flat_map(|j| (1..=N).map(move |i| at(i, j)));
         let mut top = [i32::MIN; CELLS];
-        for cell in own().filter(|&cell| view.column(cell).is_wet()) {
+        let of_sea = self.of_sea(key, layer, &view);
+        let is_own = |cell: usize| view.column(cell).is_wet() && of_sea[cell / STRIDE] >> (cell % STRIDE) & 1 == 0;
+        for cell in own().filter(|&cell| is_own(cell)) {
             top[cell] = steps.up(view.top[cell]);
         }
 

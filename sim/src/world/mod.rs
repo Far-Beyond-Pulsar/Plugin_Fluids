@@ -13,6 +13,7 @@ mod moves;
 mod rest;
 mod save;
 mod sea;
+mod shown;
 mod step;
 mod surface;
 
@@ -20,6 +21,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 
 pub use displace::{Hull, HullColumn};
 pub use moves::{ContainerId, End, Place, PortId, Sample};
+pub use shown::{SeaChange, SeaPoint};
 pub use surface::{Footprint, Patch, Stamp, Style, Vertex};
 
 use crate::area::Area;

@@ -164,6 +164,12 @@ something comes to it (`src/world/sea.rs`).
   sure. Ground that was only not known before goes through
   `World::terrain_changed`, and the sea is there as if it always had been.
 - **What a save has of it** is the sea itself and what is not as it was made.
+- **What is drawn of it.** Whoever draws a sea draws all of it, so its water is
+  not in the triangles of `World::patches`. `World::changes` tells column by
+  column how much higher or lower the sea is in a tile and where there is none
+  (`src/world/shown.rs`). Water is the sea's surface while it stands within 2 m
+  of the level and nothing is between them; beyond that it falls, and is in the
+  triangles. The room under a sea's bed is told too: an eye there is not in it.
 
 ## Mixtures
 

@@ -288,3 +288,103 @@ fn a_sea_waits_for_ground_that_is_not_known() {
     assert!(of(now) > of(before), "{before:?}, {now:?}");
     assert_exact(&world);
 }
+
+/// The sea's picture at a place, from the square that has its middle.
+fn shown(world: &World, x: f64, y: f64) -> Option<SeaPoint> {
+    let cell = world.settings().cell.metres();
+    let column = [x, y].map(|along| (along / cell).floor() as i32);
+    let n = TILE_CELLS as i32;
+    let of = |key: &TileKey| [0, 1].map(|axis| column[axis] - key.origin()[axis]);
+    let key = world
+        .squares_in_use()
+        .find(|key| of(key).iter().all(|index| (0..n).contains(index)))?;
+    let [i, j] = of(&key).map(|index| index as usize + 1);
+    let change = world.changes(key, &Frame::over([0.0; 3]))?;
+    let point = change.points[j * SeaChange::SIDE + i];
+    let middle = column.map(|index| ((f64::from(index) + 0.5) * cell) as f32);
+    assert_eq!([point.at[0], point.at[1]], middle);
+    Some(point)
+}
+
+/// Everything in triangles, which is what is no sea.
+fn triangles(world: &World) -> usize {
+    let patches = world
+        .squares_in_use()
+        .flat_map(|key| world.patches(key, &Frame::over([0.0; 3]), Style::Smooth));
+    patches.map(|patch| patch.triangles.len()).sum()
+}
+
+#[test]
+fn the_seas_own_surface_shows_what_was_done_to_it() {
+    let ground = HeightField(coast);
+    let (mut world, _) = at_sea(&ground);
+    world.transfer(
+        End::Outside(WATER),
+        place(12.0, 5.0, 0.0, 3.0),
+        Amount::from_m3(12.0),
+        &ground,
+    );
+    assert!(shown(&world, 12.0, 5.0).unwrap().at[2] > 0.1);
+    for _ in 0..40 {
+        world.step(&ground);
+        for x in [6.0, 12.0, 18.0, 30.0] {
+            let Some(point) = shown(&world, x, 5.0) else { continue };
+            let there = surface(&world, x, 5.0, 0.0) as f32;
+            assert!((point.at[2] - there).abs() < 0.01 && !point.hole, "{point:?}, {there}");
+        }
+    }
+    assert_eq!(triangles(&world), 0, "the sea is drawn once");
+}
+
+#[test]
+fn a_pit_beside_the_sea_is_a_hole_in_it_until_it_is_full() {
+    let before = HeightField(coast);
+    let (mut world, _) = at_sea(&before);
+    let in_pit = |x: f64, y: f64| (44.0..60.0).contains(&x) && (0.0..8.0).contains(&y);
+    let pit = Ground(dug(in_pit, (-5.0, 9.0)));
+    let area = |min: f64, max: f64| Area::Flat {
+        min: [min, -1.0],
+        max: [max, 9.0],
+    };
+    world.dug(&area(43.0, 61.0), [-6.0, 3.0], &pit);
+    world.step(&pit);
+    let middle = shown(&world, 52.0, 4.0).unwrap();
+    assert!(middle.hole && middle.dry_under.unwrap() > 0.0, "{middle:?}");
+    // The land beside it is no hole, but whoever looks from close to its side
+    // is not in the sea.
+    let wall = shown(&world, 60.25, 4.0).unwrap();
+    assert!(!wall.hole && wall.dry_under.unwrap() > 0.0, "{wall:?}");
+    assert_eq!(triangles(&world), 0);
+
+    // A canal joins them.
+    let joined = Ground(dug(
+        move |x, y| in_pit(x, y) || (30.0..44.5).contains(&x) && (2.0..6.0).contains(&y),
+        (-5.0, 9.0),
+    ));
+    world.dug(&area(29.0, 45.0), [-6.0, 3.0], &joined);
+    let mut fell = 0;
+    for _ in 0..40 {
+        world.step(&joined);
+        fell = fell.max(triangles(&world));
+    }
+    assert!(fell > 0, "what runs down into it is not the sea yet");
+    settle(&mut world, &joined, 6000);
+    let full = shown(&world, 52.0, 4.0);
+    assert!(full.is_none_or(|point| !point.hole && point.at[2].abs() < 0.05 && point.dry_under.is_none()));
+    assert_eq!(triangles(&world), 0);
+}
+
+#[test]
+fn a_room_under_the_sea_is_dry_and_the_sea_goes_over_it() {
+    let before = HeightField(coast);
+    let (mut world, _) = at_sea(&before);
+    let near = |x: f64, y: f64| (x - 4.0).abs() < 3.0 && y.abs() < 3.0;
+    let mine = Ground(dug(near, (-16.0, -13.0)));
+    world.dug(&square(4.0, 0.0), [-17.0, -12.0], &mine);
+    world.step(&mine);
+    let over = shown(&world, 4.0, 0.0).unwrap();
+    assert_eq!((over.hole, over.at[2], over.dry_under), (false, 0.0, Some(-10.0)));
+    // In its wall too, and not far from it.
+    assert_eq!(shown(&world, 7.25, 0.0).unwrap().dry_under, Some(-10.0));
+    assert_eq!(shown(&world, 12.0, 0.0).unwrap().dry_under, None);
+}

@@ -44,6 +44,10 @@ pub(super) struct Seas {
 }
 
 impl Seas {
+    pub fn ids(&self) -> &[BodyId] {
+        &self.ids
+    }
+
     pub fn retain(&mut self, keep: impl Fn(&TileKey) -> bool) {
         self.dry.retain(&keep);
         self.due.retain(&keep);
@@ -75,7 +79,7 @@ impl World {
         self.seas.due.extend(beside);
     }
 
-    fn sea(&self, id: BodyId) -> &Body {
+    pub(super) fn sea(&self, id: BodyId) -> &Body {
         self.body(id).expect("a sea is taken off the list with its body")
     }
 
