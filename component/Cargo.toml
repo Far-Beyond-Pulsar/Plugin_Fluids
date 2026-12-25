@@ -10,6 +10,8 @@ description = "Fluids (`pulsar.fluids`): the fluid components, and the session t
 fluids_sim = { workspace = true }
 # The ground it lies on.
 pulsar_solids = { workspace = true }
+# What floats and swims asks for the fluid through this.
+pulsar_liquids = { workspace = true }
 # The surface goes to whoever draws water (`helio_water_api::live`).
 helio-water-api = { workspace = true }
 engine_class_derive = { workspace = true }

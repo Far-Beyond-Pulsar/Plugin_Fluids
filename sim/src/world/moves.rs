@@ -77,6 +77,18 @@ struct Column {
     j: usize,
 }
 
+impl Column {
+    fn of([x, y]: [i32; 2]) -> Self {
+        let key = TileKey::of_cell(x, y);
+        let [ox, oy] = key.origin();
+        Self {
+            key,
+            i: (x - ox) as usize + 1,
+            j: (y - oy) as usize + 1,
+        }
+    }
+}
+
 impl World {
     pub fn add_container(&mut self, capacity: Amount) -> ContainerId {
         let container = Container {
@@ -248,13 +260,7 @@ impl World {
             for gx in (cx - reach).floor() as i32..=(cx + reach).floor() as i32 {
                 let (dx, dy) = (f64::from(gx) + 0.5 - cx, f64::from(gy) + 0.5 - cy);
                 if (gx, gy) == own || dx * dx + dy * dy <= reach * reach {
-                    let key = TileKey::of_cell(gx, gy);
-                    let [ox, oy] = key.origin();
-                    columns.push(Column {
-                        key,
-                        i: (gx - ox) as usize + 1,
-                        j: (gy - oy) as usize + 1,
-                    });
+                    columns.push(Column::of([gx, gy]));
                 }
             }
         }
@@ -288,7 +294,7 @@ impl World {
 
     /// The sheet of a tile whose span in a column holds height `z`, else the
     /// nearest below it.
-    fn sheet_at(&self, slot: u32, cell: usize, z: i32) -> Option<usize> {
+    pub(super) fn sheet_at(&self, slot: u32, cell: usize, z: i32) -> Option<usize> {
         // A point on the ground may be a little under it.
         let slack = depth(self.settings.cell.metres());
         let sheets = &self.tile(slot).sheets;
@@ -434,7 +440,8 @@ impl World {
     /// What is in the column at a point: in the span of open space the point
     /// is in, or the nearest under it. `None` where that is dry.
     pub fn sample(&self, point: [f64; 3]) -> Option<Sample> {
-        let column = *self.columns(Place { at: point, radius: 0.0 }).first()?;
+        let cell = self.settings.cell.metres();
+        let column = Column::of([0, 1].map(|axis| (point[axis] / cell).floor() as i32));
         let z = depth(point[2]);
         let made = |fluid, floor: i32, surface: i32, velocity| Sample {
             fluid,

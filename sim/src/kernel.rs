@@ -389,6 +389,17 @@ pub fn surfaces(step: &Step, floor: &Ints, ceiling: &Ints, depth: &Ints, roofed:
 }
 }
 
+/// Adds how deep solids stand in the columns to their surfaces.
+pub fn raise(sunk: &Ints, flow: &mut Flow) {
+    for j in 1..=N {
+        let k = at(1, j);
+        let surface = row_mut::<_, N>(&mut flow.surface, k);
+        for (surface, sunk) in surface.iter_mut().zip(row::<_, N>(sunk, k)) {
+            *surface = surface.saturating_add(*sunk);
+        }
+    }
+}
+
 vectorised! {
 /// New velocities of every face of the sheet, near and far edges included:
 /// advection, the push of the surface's slope, drag.

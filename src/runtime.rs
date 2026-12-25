@@ -60,6 +60,13 @@ pub(crate) fn build(p: &mut pulsar_plugins::PluginBuilder) {
         install: |scene| scene.register_subsystem(BodiesAtRest::default()),
     });
 
+    // What floats or swims asks where the fluid is, how deep and how it flows.
+    p.add(pulsar_liquids::LiquidsRegistration {
+        origin: p.origin(),
+        name: "fluids.world",
+        liquids: fluids_component::liquids::liquids,
+    });
+
     // The next level starts without this one's water. What a player carries
     // stays in the bucket.
     p.add(LevelEndRegistration {

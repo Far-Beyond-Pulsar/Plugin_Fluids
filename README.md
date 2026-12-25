@@ -31,12 +31,17 @@ really moved, at once.
 The ground is whatever `pulsar_solids` says is solid: voxel terrains and fixed
 physics colliders today. A pond over ground that is still loading waits for it.
 
+Whatever floats or swims asks the engine's `pulsar_liquids`, which names no
+plugin. This one answers for its fluid world: how deep a point is, how the fluid
+there flows and what it weighs, caves included. The simulation makes room for solids (`World::displace`); physics bodies are not handed to it yet.
+
 ## Running beside the game
 
 A play session has one fluid world while any fluid component is in play, on a
 thread of its own at 30 steps a second. The game thread hands over what changed
 each frame and never waits for a step, except when a script moves fluid: that
-waits for the step under way, at most. The next level starts without this
+waits for the step under way, at most. So does a body in fluid or right over it, on
+the physics thread; one with no fluid under it is told so without waiting. The next level starts without this
 one's water; a container that outlives the level keeps what it holds.
 
 ## Drawing it

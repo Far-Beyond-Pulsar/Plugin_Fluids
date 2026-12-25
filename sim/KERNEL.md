@@ -72,6 +72,23 @@ into sheets of at most one span a column, so the row loops stay simple. Faces
 between spans of different sheets are links: the same expressions without
 carried momentum.
 
+## Solids in the fluid
+
+`World::displace` takes what floats, stands or lies in the fluid as columns
+with a bottom and a top (`src/world/displace.rs`). A column it covers shows
+`floor + h + s`, where `s` is how deep the solid stands there. So the fluid
+runs out from under it until the surfaces agree, and the level elsewhere rises
+by the solid's volume. Nothing is added to the accounts. A solid that moves
+raises the surface ahead of it and lowers it behind, which is its wave.
+
+`s` is measured from the mean level of the fluid around the solid, not from
+the columns it covers. Their own surface contains `s`, and a solid measured
+from it would hold up its own level in a pond that has drained. The price is
+that a long ship on a swell is as deep at the bow as at the stern.
+
+It is not a wall: fluid flows through the columns a solid fills to the bottom
+as soon as they hold any. A gate or a dam belongs to the ground.
+
 ## Mixtures
 
 A column stores its whole depth and, for each fluid other than the sheet's
@@ -97,6 +114,8 @@ as far.
   on a slope always has one.
 - Fluid thinner than `film` soaks into the ground, unless the pool beside it
   reaches it. Without that, films creep down rough hills and nothing sleeps.
+- A tile with a solid in it sleeps as a tile. It wakes when the solid moved by
+  more than `wake`.
 - A tile that stands level becomes part of a body: a level, an amount and one
   byte a column. A body exchanges fluid with the moving tiles beside it, and a
   drop of `disturb` makes a tile of its next square.
