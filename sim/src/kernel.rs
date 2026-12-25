@@ -21,7 +21,8 @@ pub const ROWS: usize = N + 3;
 /// Cells of an array.
 pub const CELLS: usize = STRIDE * ROWS;
 
-const GRAVITY: f32 = 9.81;
+/// Metres a second squared, over the plane.
+pub const GRAVITY: f64 = 9.81;
 /// The share of a column the limiter leaves in it: more than the rounding of
 /// four `f32` products can add up to, so no column goes below zero.
 const KEEP: f32 = 1.0e-6;
@@ -180,8 +181,7 @@ const MEETING: f64 = 1.5;
 const FOAM_LEAST: f32 = 1.0 / 256.0;
 
 impl Step {
-    pub fn new(dt: f64, cell: f64, chezy: f32, viscosity: f32, settle: f32) -> Self {
-        let g = f64::from(GRAVITY);
+    pub fn new(dt: f64, cell: f64, g: f64, chezy: f32, viscosity: f32, settle: f32) -> Self {
         let chezy = f64::from(chezy).max(1.0e-3);
         // A wave crosses half a cell a step at most: g D (dt / cell)^2 = 1/4.
         let reach = 0.25 * cell * cell / (g * dt * dt);
@@ -199,6 +199,18 @@ impl Step {
             foam_meeting: FOAM_MEETING as f32,
             meeting: (MEETING * dt * f64::from(FOAM_EVERY)) as f32,
         }
+    }
+
+    /// The constants for the faces along each axis of columns that are this
+    /// many times as wide.
+    pub fn stretched(&self, [x, y]: [f32; 2]) -> [Self; 2] {
+        let reach = self.reach * x.min(y).powi(2);
+        [x, y].map(|wide| Self {
+            courant: self.courant / wide,
+            push: self.push / wide,
+            reach,
+            ..*self
+        })
     }
 
     /// The head a full column of height `room` gains from one unit too many:
@@ -412,13 +424,14 @@ pub fn raise(sunk: &Ints, flow: &mut Flow) {
 vectorised! {
 /// New velocities of every face of the sheet, near and far edges included:
 /// advection, the push of the surface's slope, drag.
-pub fn velocities(step: &Step, floor: &Ints, ceiling: &Ints, flow: &mut Flow) {
+pub fn velocities(steps: &[Step; 2], floor: &Ints, ceiling: &Ints, flow: &mut Flow) {
+    let [x, y] = steps;
     let Flow { surface, reach, vx, vy, next_vx, next_vy, qx, qy, .. } = flow;
     for j in 1..=N {
-        face_row::<1, STRIDE, { N + 1 }>(step, floor, ceiling, surface, reach, vx, qx, qy, next_vx, at(1, j));
+        face_row::<1, STRIDE, { N + 1 }>(x, floor, ceiling, surface, reach, vx, qx, qy, next_vx, at(1, j));
     }
     for j in 1..=N + 1 {
-        face_row::<STRIDE, 1, N>(step, floor, ceiling, surface, reach, vy, qy, qx, next_vy, at(1, j));
+        face_row::<STRIDE, 1, N>(y, floor, ceiling, surface, reach, vy, qy, qx, next_vy, at(1, j));
     }
 }
 }
@@ -483,13 +496,14 @@ fn face_row<const BACK: usize, const SIDE: usize, const LEN: usize>(
 
 vectorised! {
 /// The depth units each face would carry, from the upwind column.
-pub fn fluxes(step: &Step, floor: &Ints, ceiling: &Ints, flow: &mut Flow) {
+pub fn fluxes(steps: &[Step; 2], floor: &Ints, ceiling: &Ints, flow: &mut Flow) {
+    let [x, y] = steps;
     let Flow { surface, next_vx, next_vy, qx, qy, .. } = flow;
     for j in 1..=N {
-        flux_row::<1, { N + 1 }>(step, floor, ceiling, surface, next_vx, qx, at(1, j));
+        flux_row::<1, { N + 1 }>(x, floor, ceiling, surface, next_vx, qx, at(1, j));
     }
     for j in 1..=N + 1 {
-        flux_row::<STRIDE, N>(step, floor, ceiling, surface, next_vy, qy, at(1, j));
+        flux_row::<STRIDE, N>(y, floor, ceiling, surface, next_vy, qy, at(1, j));
     }
 }
 }

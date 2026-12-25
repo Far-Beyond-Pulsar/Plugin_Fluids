@@ -19,7 +19,8 @@ use std::collections::BTreeMap;
 use super::World;
 use crate::body::Rest;
 use crate::fluid::FluidId;
-use crate::kernel::{CELLS, FALL, Floats, Ints, N, STRIDE, at};
+use crate::grid::{Frame, Joint, Lie};
+use crate::kernel::{CELLS, FALL, Floats, GRAVITY, Ints, N, STRIDE, at};
 use crate::tile::{Around, Edge, LinkEnd, NONE, Tile, TileKey};
 use crate::units::{SOLID, depth, metres};
 
@@ -28,9 +29,11 @@ const DRY: i32 = i32::MIN;
 /// Metres that quads of level water overlap the ones beside them, whose
 /// corners do not meet theirs.
 const OVERLAP: f64 = 0.02;
+/// Metres that a flat quad of level water may be under the round surface it
+/// stands for.
+const SAG: f64 = 0.002;
 /// Parts of a falling sheet from its lip to its foot.
 const FALLING: usize = 4;
-const GRAVITY: f64 = 9.81;
 /// Metres a second at which even the slowest water leaves a lip.
 const SLOWEST: f64 = 0.4;
 /// Columns that a sheet's foot is in front of its lip: off the wall, and still
@@ -50,14 +53,14 @@ pub(super) fn whitened(fallen: f64) -> f32 {
 /// A corner of the surface's triangles, and how the fluid moves there.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Vertex {
-    /// Metres from the point the world was asked to draw around: along the
-    /// ground's axes, then height.
+    /// Metres from the origin of the [`Frame`] the world was asked to draw in,
+    /// along its axes: the last is height.
     pub at: [f32; 3],
     /// In metres; of a falling sheet, that of the water at its lip.
     pub depth: f32,
-    /// Metres a second along the ground.
+    /// Metres a second along the frame's level axes.
     pub flow: [f32; 2],
-    /// Metres the surface climbs for each metre along the ground, taken over
+    /// Metres the surface climbs for each metre along them, taken over
     /// the columns around this one: smoother than the triangles are.
     pub slope: [f32; 2],
     /// Metres a second the surface rose in the last step: that long before
@@ -98,11 +101,19 @@ impl World {
     }
 
     pub fn stamp(&self, key: TileKey) -> Stamp {
-        Stamp(std::array::from_fn(|index| {
-            let key = TileKey {
-                x: key.x + index as i32 % 3 - 1,
-                y: key.y + index as i32 / 3 - 1,
-            };
+        let beside = |edge| self.grid.neighbour(key, edge);
+        // Those past a corner, from the side that has them.
+        let corners = [
+            (Edge::Left, 0),
+            (Edge::Left, N + 1),
+            (Edge::Right, 0),
+            (Edge::Right, N + 1),
+        ]
+        .map(|(edge, row)| self.past_corner(key, edge, row).0);
+        let [a, b, c, d] = corners;
+        let [left, right, near, far] = Edge::ALL.map(beside);
+        let keys = [key, left, right, near, far, a, b, c, d];
+        Stamp(keys.map(|key| {
             if let Some(&slot) = self.by_key.get(&key) {
                 self.tile(slot).revision
             } else if let Some(rest) = self.rests.get(&key) {
@@ -113,8 +124,20 @@ impl World {
         }))
     }
 
-    /// The surface in a square, around the point `origin`.
-    pub fn patches(&self, key: TileKey, origin: [f64; 3], style: Style) -> Vec<Patch> {
+    /// A frame to draw some squares in that stands upright at `key`.
+    pub fn frame(&self, key: TileKey) -> Frame {
+        match self.grid.ball(key.land) {
+            Some(ball) => ball.frame(key),
+            None => {
+                let [x, y] = key.origin().map(|cell| f64::from(cell) * self.settings.cell.metres());
+                Frame::over([x, y, 0.0])
+            }
+        }
+    }
+
+    /// The surface in a square, as it is in `frame`. On a ball that is one of
+    /// a square nearby ([`Self::frame`]).
+    pub fn patches(&self, key: TileKey, frame: &Frame, style: Style) -> Vec<Patch> {
         // A dry layer too: it draws the shores of the squares after it.
         let layers: Vec<_> = match self.by_key.get(&key) {
             Some(&slot) => {
@@ -126,8 +149,8 @@ impl World {
         layers
             .into_iter()
             .map(|layer| match style {
-                Style::Smooth => self.patch(key, layer, origin),
-                Style::Blocks => self.blocks(key, layer, origin),
+                Style::Smooth => self.patch(key, layer, frame),
+                Style::Blocks => self.blocks(key, layer, frame),
             })
             .filter(|patch| !patch.triangles.is_empty())
             .collect()
@@ -137,9 +160,32 @@ impl World {
         self.body(rest.body).map_or(DRY, |body| body.level)
     }
 
+    /// The square past a corner of one, `edge` of it at `row` 0 or `N + 1`,
+    /// over the square beyond that side; and how they meet on the way.
+    fn past_corner(&self, key: TileKey, edge: Edge, row: usize) -> (TileKey, Corner) {
+        let (over, first) = self.grid.beyond(key, edge);
+        let beyond = edge.beyond(row);
+        let [i, j] = first.column([beyond % STRIDE, beyond / STRIDE]);
+        let then = match (i, j) {
+            (0, _) => Edge::Left,
+            (_, 0) => Edge::Near,
+            (1..=N, _) => Edge::Far,
+            _ => Edge::Right,
+        };
+        let (next, second) = self.grid.beyond(over, then);
+        let corner = Corner {
+            over,
+            side: [i, j],
+            then,
+            column: second.column([i, j]),
+            joints: [first, second],
+        };
+        (next, corner)
+    }
+
     /// What `layer` of the square at `key` goes on as beyond `edge`.
     fn beyond<'a>(&'a self, key: TileKey, layer: Layer<'a>, edge: Edge, row: usize) -> Option<Layer<'a>> {
-        let next = key.neighbour(edge);
+        let next = self.grid.neighbour(key, edge);
         match layer {
             Layer::Sheet(tile, sheet) => match tile.around[edge as usize] {
                 Around::Tile(slot) => {
@@ -195,8 +241,8 @@ impl World {
                 self.column(layer, x, y)
             } else {
                 let next = self.beyond(key, layer, edge, if edge.is_x() { j } else { i })?;
-                let around = |k: usize| (k + N - 1) % N + 1;
-                self.column(next, around(x), around(y))
+                let [x, y] = self.grid.beyond(key, edge).1.column([x, y]);
+                self.column(next, x, y)
             };
             Some(column.top)
         };
@@ -223,6 +269,7 @@ impl World {
             wet: [0; N + 2],
             level: [0; N + 2],
             drawn: Box::new([false; CELLS]),
+            yields: [None; 2],
         };
         match layer {
             Layer::Sheet(tile, sheet) => {
@@ -246,17 +293,17 @@ impl World {
                 view.level[1..=N].fill(((1 << N) - 1) << 1);
             }
         }
-        let mut ring = |[i, j]: [usize; 2], next: Layer<'_>, [x, y]: [usize; 2]| {
-            let column = self.column(next, x, y);
+        let mut ring = |[i, j]: [usize; 2], key: TileKey, next: Layer<'_>, [x, y]: [usize; 2], joints: &[Joint]| {
+            let mut column = self.column(next, x, y);
+            column.flow = joints
+                .iter()
+                .rev()
+                .fold(column.flow, |flow, joint| joint.direction(flow));
             view.set(at(i, j), column);
             view.drawn[at(i, j)] = true;
             if column.is_wet() && matches!((layer, next), (Layer::Sheet(..), _) | (_, Layer::Sheet(..))) {
-                let beside = |k: usize| (k > N) as i32 - (k == 0) as i32;
-                let key = TileKey {
-                    x: key.x + beside(i),
-                    y: key.y + beside(j),
-                };
-                view.slope[at(i, j)] = self.slope(key, next, x, y);
+                let slope = self.slope(key, next, x, y);
+                view.slope[at(i, j)] = joints.iter().rev().fold(slope, |slope, joint| joint.climb(slope));
             }
             if let (Layer::Rest(own), Layer::Rest(next)) = (layer, next)
                 && own.body == next.body
@@ -266,40 +313,61 @@ impl World {
         };
         const END: usize = N + 1;
         let mut dry = Vec::new();
+        let mut three = false;
         for row in 1..=N {
-            for (edge, own, across) in [
-                (Edge::Left, [0, row], [N, row]),
-                (Edge::Right, [END, row], [1, row]),
-                (Edge::Near, [row, 0], [row, N]),
-                (Edge::Far, [row, END], [row, 1]),
-            ] {
+            for edge in Edge::ALL {
                 if let Some(next) = self.beyond(key, layer, edge, row) {
-                    ring(own, next, across);
+                    let (over, joint) = self.grid.beyond(key, edge);
+                    let beyond = edge.beyond(row);
+                    let own = [beyond % STRIDE, beyond / STRIDE];
+                    ring(own, over, next, joint.column(own), &[joint]);
                 }
             }
         }
-        for (x, i, across_i) in [(Edge::Left, 0, N), (Edge::Right, END, 1)] {
-            for (y, j, across_j) in [(Edge::Near, 0, N), (Edge::Far, END, 1)] {
-                let around = |first: Edge, row: usize, then: Edge, along: usize| {
-                    let side = self.beyond(key, layer, first, row)?;
-                    self.beyond(key.neighbour(first), side, then, along)
-                };
-                let (last_i, last_j) = (i.clamp(1, N), j.clamp(1, N));
-                if let Some(next) = around(x, last_j, y, across_i).or_else(|| around(y, last_i, x, across_j)) {
-                    ring([i, j], next, [across_i, across_j]);
+        for (x, i) in [(Edge::Left, 0), (Edge::Right, END)] {
+            for (y, j) in [(Edge::Near, 0), (Edge::Far, END)] {
+                let ways = [(x, j), (y, i)].map(|(edge, row)| (edge, row, self.past_corner(key, edge, row)));
+                three = ways[0].2.0 != ways[1].2.0;
+                let around = ways.iter().find_map(|(edge, row, (next, corner))| {
+                    let side = self.beyond(key, layer, *edge, (*row).clamp(1, N))?;
+                    let [u, v] = corner.side;
+                    let along = if corner.then.is_x() { v } else { u };
+                    let layer = self.beyond(corner.over, side, corner.then, along)?;
+                    Some((*next, layer, corner))
+                });
+                if let Some((next, layer, corner)) = around {
+                    ring([i, j], next, layer, corner.column, &corner.joints);
                     continue;
                 }
                 // The squares beside it know the ground there.
-                for (first, row, cell) in [(x, last_j, at(across_i, j)), (y, last_i, at(i, across_j))] {
-                    if let Some(Layer::Sheet(tile, sheet)) = self.beyond(key, layer, first, row) {
-                        dry.push((at(i, j), tile.sheets[sheet].floor[cell]));
+                for (edge, row, (_, corner)) in &ways {
+                    if let Some(Layer::Sheet(tile, sheet)) = self.beyond(key, layer, *edge, (*row).clamp(1, N)) {
+                        let [u, v] = corner.side;
+                        dry.push((at(i, j), tile.sheets[sheet].floor[at(u, v)]));
                         break;
                     }
                 }
             }
         }
+        // At two of a cube's corners three squares meet and none of them is
+        // the one whose quad it is: the first that is there has it.
+        for (lone, edges, cells) in [
+            (0, [Edge::Left, Edge::Far], [at(0, N), at(1, END)]),
+            (1, [Edge::Right, Edge::Near], [at(END, 1), at(N, 0)]),
+        ] {
+            let beside = edges.map(|edge| self.grid.beyond(key, edge));
+            if beside.iter().all(|(_, joint)| joint.turned) {
+                let before = |k: usize| view.drawn[cells[k]] && beside[k].0 < key;
+                view.yields[lone] = Some(before(0) || before(1));
+            }
+        }
         for (cell, floor) in dry {
             view.set(cell, Column::dry(floor));
+        }
+        if three {
+            // The last corner is where only three squares meet: its quad is a
+            // triangle, and no part of a larger one.
+            view.level[END] &= !(1 << END);
         }
         for j in 0..N + 2 {
             let row = &view.top[at(0, j)..=at(END, j)];
@@ -312,16 +380,19 @@ impl World {
     }
 
     /// No triangles yet.
-    pub(super) fn mesh(&self, key: TileKey, layer: Layer<'_>, origin: [f64; 3]) -> Mesh {
+    pub(super) fn mesh(&self, key: TileKey, layer: Layer<'_>, frame: &Frame) -> Mesh {
         let cell = self.settings.cell.metres();
         let first = key.origin();
+        let bend = self.grid.ball(key.land).map(|ball| (8.0 * ball.radius * SAG).sqrt());
         Mesh {
             // The middle of column (0, 0), outside the square.
-            corner: [0, 1].map(|axis| (f64::from(first[axis]) - 0.5) * cell - origin[axis]),
+            corner: [0, 1].map(|axis| (f64::from(first[axis]) - 0.5) * cell - frame.origin[axis]),
+            lie: self.grid.lie(key, frame),
+            widest: bend.map_or(N, |bend| ((bend / cell) as usize).clamp(1, N)),
             cell,
             step: self.fall(),
             per_second: f64::from(self.settings.steps_per_second),
-            height: origin[2],
+            height: frame.origin[2],
             shared: Box::new([u32::MAX; CELLS]),
             patch: Patch {
                 fluid: match layer {
@@ -336,9 +407,9 @@ impl World {
         }
     }
 
-    fn patch(&self, key: TileKey, layer: Layer<'_>, origin: [f64; 3]) -> Patch {
+    fn patch(&self, key: TileKey, layer: Layer<'_>, frame: &Frame) -> Patch {
         let view = self.view(key, layer);
-        let mut mesh = self.mesh(key, layer, origin);
+        let mut mesh = self.mesh(key, layer, frame);
         let wet: u32 = view.wet.iter().map(|row| row.count_ones()).sum();
         let level: u32 = view.level.iter().map(|row| row.count_ones()).sum();
         mesh.patch.vertices.reserve((wet - level) as usize);
@@ -361,7 +432,7 @@ impl World {
             any &= !(level[j] | apart[j]);
             while left[j] != 0 {
                 let i = left[j].trailing_zeros() as usize;
-                mesh.level(&view, [i, j], largest(&mut left, i, j));
+                mesh.level(&view, [i, j], largest(&mut left, i, j, mesh.widest));
             }
             while any != 0 {
                 let i = any.trailing_zeros() as usize;
@@ -413,13 +484,21 @@ impl World {
             if meets.iter().all(|&met| met == NONE) {
                 continue;
             }
-            let (from, to) = (edge.opposite().inside(1), edge.beyond(1));
+            // The row here of a column on the other square's side.
+            let joint = tile.joint(edge);
+            let row = |cell: usize| {
+                let along = if joint.side.is_x() {
+                    cell / STRIDE
+                } else {
+                    cell % STRIDE
+                };
+                (joint.side.inside(along) == cell).then(|| joint.row(along))
+            };
             self.for_each_link(self.tile(slot), |own, other, column| {
-                let cell = usize::from(own.cell);
-                let row = if edge.is_x() { cell / STRIDE } else { cell % STRIDE };
-                let along = if edge.is_x() { 1 } else { STRIDE };
-                if edge.opposite().inside(row) == cell && cell.abs_diff(other) != along && meets[row - 1] == own.sheet {
-                    meet(cell + to - from, other + to - from, column);
+                if let (Some(here), Some(there)) = (row(own.cell.into()), row(other))
+                    && meets[here - 1] == own.sheet
+                {
+                    meet(edge.beyond(here), edge.beyond(there), column);
                 }
             });
         }
@@ -438,21 +517,37 @@ impl World {
             visit(link.b, link.a.cell.into(), column(tile, link.a));
         }
         // Links to the next tiles are in the one to the right or beyond.
-        for (edge, side, step) in [(Edge::Left, 0, 1), (Edge::Near, 1, STRIDE)] {
-            if let Around::Tile(slot) = tile.around[edge as usize] {
-                let behind = self.tile(slot);
+        for edge in Edge::ALL {
+            let Around::Tile(slot) = tile.around[edge as usize] else {
+                continue;
+            };
+            let across = self.tile(slot);
+            if let Some(side) = edge.link_side() {
                 for link in &tile.edge_links[side] {
-                    visit(link.b, usize::from(link.b.cell) - step, column(behind, link.a));
+                    let cell = usize::from(link.b.cell);
+                    visit(link.b, edge.beyond_from(cell), column(across, link.a));
                 }
-            }
-            if let Around::Tile(slot) = tile.around[edge.opposite() as usize] {
-                let next = self.tile(slot);
-                for link in &next.edge_links[side] {
-                    visit(link.a, usize::from(link.a.cell) + step, column(next, link.b));
+            } else {
+                let side = tile.joint(edge).side.link_side().expect("left or near");
+                for link in &across.edge_links[side] {
+                    let cell = usize::from(link.a.cell);
+                    visit(link.a, edge.beyond_from(cell), column(across, link.b));
                 }
             }
         }
     }
+}
+
+/// The way from a square to the one past a corner of it.
+struct Corner {
+    /// The square between, the column of its ring the corner is, and the side
+    /// that is beyond.
+    over: TileKey,
+    side: [usize; 2],
+    then: Edge,
+    /// The column of the square past the corner.
+    column: [usize; 2],
+    joints: [Joint; 2],
 }
 
 /// The quads of a row, a bit each: from the ring's first column to the last
@@ -537,6 +632,9 @@ pub(super) struct View {
     level: [u64; N + 2],
     /// Columns of the ring that are in another square.
     drawn: Box<[bool; CELLS]>,
+    /// For the far left and the near right corner, where they are a cube's
+    /// and no square's own: whether another square has the quad there.
+    yields: [Option<bool>; 2],
 }
 
 /// The columns at the corners of the quad from `(i, j)`.
@@ -576,6 +674,8 @@ impl View {
     fn is_drawn_elsewhere(&self, i: usize, j: usize) -> bool {
         let [near_left, near_right, far_left, _] = corners(i, j);
         match (i, j) {
+            (0, N) if let Some(yields) = self.yields[0] => yields,
+            (N, 0) if let Some(yields) = self.yields[1] => yields,
             (0, 0) => self.drawn[near_left] || self.drawn[near_right] || self.drawn[far_left],
             (_, 0) => self.drawn[near_left] || self.drawn[near_right],
             (0, N) => self.drawn[near_left],
@@ -585,12 +685,13 @@ impl View {
     }
 }
 
-/// Takes the largest rectangle of set bits from `(i, j)` on, widest first,
-/// and returns its size.
-fn largest(rows: &mut [u64; N + 1], i: usize, j: usize) -> [usize; 2] {
-    let width = (rows[j] >> i).trailing_ones() as usize;
+/// Takes the largest rectangle of set bits from `(i, j)` on, widest first and
+/// no side longer than `most`, and returns its size.
+fn largest(rows: &mut [u64; N + 1], i: usize, j: usize, most: usize) -> [usize; 2] {
+    let width = ((rows[j] >> i).trailing_ones() as usize).min(most);
     let bits = ((1u64 << width) - 1) << i;
-    let height = rows[j..].iter().take_while(|&&row| row & bits == bits).count();
+    let full = rows[j..].iter().take_while(|&&row| row & bits == bits);
+    let height = full.count().min(most);
     for row in &mut rows[j..j + height] {
         *row &= !bits;
     }
@@ -599,6 +700,10 @@ fn largest(rows: &mut [u64; N + 1], i: usize, j: usize) -> [usize; 2] {
 
 pub(super) struct Mesh {
     corner: [f64; 2],
+    /// On a ball, how the columns lie.
+    lie: Option<Lie>,
+    /// Columns that one flat quad of level water spans at most.
+    pub(super) widest: usize,
     pub(super) cell: f64,
     /// [`FALL`] in depth units.
     pub(super) step: i64,
@@ -673,17 +778,39 @@ impl Point {
 }
 
 impl Mesh {
-    /// A vertex at a place in columns.
-    pub(super) fn vertex(&mut self, [i, j]: [f64; 2], level: Point) -> u32 {
-        self.patch.vertices.push(Vertex {
-            at: [
+    /// A place in columns at a height in metres, in the frame.
+    fn point(&self, [i, j]: [f64; 2], height: f64) -> [f32; 3] {
+        match &self.lie {
+            Some(lie) => lie.point([i, j], height).map(|part| part as f32),
+            None => [
                 (self.corner[0] + i * self.cell) as f32,
                 (self.corner[1] + j * self.cell) as f32,
-                (metres(level.height) - self.height) as f32,
+                (height - self.height) as f32,
             ],
+        }
+    }
+
+    /// A flow along the square's axes, along the frame's.
+    fn direction(&self, place: [f64; 2], flow: [f32; 2]) -> [f32; 2] {
+        self.lie.as_ref().map_or(flow, |lie| lie.direction(place, flow))
+    }
+
+    /// The slope of a surface that climbs so many metres a column along the
+    /// square's axes.
+    fn slope(&self, place: [f64; 2], climb: [f64; 2]) -> [f32; 2] {
+        match &self.lie {
+            Some(lie) => lie.slope(place, climb),
+            None => climb.map(|climb| (climb / self.cell) as f32),
+        }
+    }
+
+    /// A vertex at a place in columns.
+    pub(super) fn vertex(&mut self, place: [f64; 2], level: Point) -> u32 {
+        self.patch.vertices.push(Vertex {
+            at: self.point(place, metres(level.height)),
             depth: metres(level.depth) as f32,
-            flow: level.flow,
-            slope: [0.0; 2],
+            flow: self.direction(place, level.flow),
+            slope: self.slope(place, [0.0; 2]),
             rise: (metres(level.rise) * self.per_second) as f32,
             foam: level.foam,
         });
@@ -696,7 +823,7 @@ impl Mesh {
             let place = [cell % STRIDE, cell / STRIDE].map(|index| index as f64);
             let vertex = self.vertex(place, Point::on(view.column(cell)));
             let slope = view.slope(cell, self.step);
-            self.patch.vertices[vertex as usize].slope = slope.map(|climb| (metres(climb) / self.cell) as f32);
+            self.patch.vertices[vertex as usize].slope = self.slope(place, slope.map(metres));
             self.shared[cell] = vertex;
         }
         self.shared[cell]
@@ -910,19 +1037,19 @@ impl Mesh {
             let behind = (thin * (1.0 - (1.0 - time).powi(2))).min(gone);
             let mix = |a: f32, b: f32| a + (b - a) * time as f32;
             let vertex = Vertex {
-                at: [0.0, 0.0, (metres(top.height) - self.height - fallen) as f32],
+                at: [0.0; 3],
                 depth: thin as f32,
-                flow: way.map(|along| (along * speed) as f32),
-                slope: way.map(|along| (-2.0 * drop * time / out * along) as f32),
+                flow: self.direction(place, way.map(|along| (along * speed) as f32)),
+                slope: self.slope(place, way.map(|along| -2.0 * drop * time / out * along * self.cell)),
                 rise: (mix(metres(top.rise) as f32, metres(bottom.rise) as f32) * self.per_second as f32),
                 foam: top.foam.max(whitened(fallen)),
             };
             for (edge, (back, down)) in edges.iter_mut().zip([(0.0, 0.0), (behind, under)]) {
-                let [x, y] = [0, 1].map(|axis| self.corner[axis] + place[axis] * self.cell + way[axis] * (gone - back));
+                let place = [0, 1].map(|axis| place[axis] + way[axis] * (gone - back) / self.cell);
                 edge[part] = self.patch.vertices.len() as u32;
-                let height = (vertex.at[2] - down as f32).max((metres(bottom.height) - self.height) as f32);
+                let height = (metres(top.height) - fallen - down).max(metres(bottom.height));
                 self.patch.vertices.push(Vertex {
-                    at: [x as f32, y as f32, height],
+                    at: self.point(place, height),
                     ..vertex
                 });
             }

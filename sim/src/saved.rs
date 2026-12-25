@@ -12,9 +12,11 @@
 
 use std::collections::BTreeMap;
 
+use crate::area::Area;
 use crate::body::{BodyId, BodySpec, Rest, Stage};
 use crate::contents::Contents;
 use crate::fluid::FluidId;
+use crate::grid::{BallId, Land};
 use crate::kernel::N;
 use crate::tile::TileKey;
 use crate::units::{Amount, CellSize, HEIGHT_LIMIT, metres};
@@ -29,6 +31,8 @@ const SPEED_STEPS: f32 = 256.0;
 /// Metres. A body is read with no box wider or farther out than this.
 const FARTHEST: f64 = 1.0e7;
 const WIDEST: f64 = 2.0e5;
+/// The most balls a world is read with: as many as their faces have numbers.
+const MOST_BALLS: usize = u16::MAX as usize / 6 - 1;
 /// The most parts one mixture is read with.
 const MOST_FLUIDS: usize = 64;
 
@@ -390,6 +394,9 @@ impl SavedBody {
         self.stage.write(&mut out);
         out.count(self.unfilled.len());
         for key in &self.unfilled {
+            if matches!(self.spec.area, Area::Round { .. }) {
+                out.count(usize::from(key.land.number()));
+            }
             out.number(i64::from(key.x));
             out.number(i64::from(key.y));
         }
@@ -408,8 +415,13 @@ impl SavedBody {
         let stage = Stage::read(&mut from)?;
         let unfilled = (0..from.count(from.0.len())?)
             .map(|_| {
+                let land = match spec.area {
+                    Area::Flat { .. } => Land::PLANE,
+                    Area::Round { .. } => Land::of_number(from.count(u16::MAX as usize)? as u16),
+                };
                 let mut index = || i32::try_from(from.number()?).ok();
                 Some(TileKey {
+                    land,
                     x: index()?,
                     y: index()?,
                 })
@@ -443,10 +455,22 @@ impl Standing {
     pub fn write(&self, out: &mut Vec<u8>) {
         let mut out = Writer(out);
         let spec = &self.spec;
-        out.byte(u8::from(self.found) | u8::from(spec.endless) << 1);
+        let round = matches!(spec.area, Area::Round { .. });
+        out.byte(u8::from(self.found) | u8::from(spec.endless) << 1 | u8::from(round) << 2);
         out.count(usize::from(spec.fluid.0));
-        for metres in spec.min.into_iter().chain(spec.max).chain([spec.bottom, spec.level]) {
-            out.0.extend(metres.to_le_bytes());
+        let mut metres = |parts: &[f64]| parts.iter().for_each(|part| out.0.extend(part.to_le_bytes()));
+        match &spec.area {
+            Area::Flat { min, max } => [min, max].into_iter().for_each(|corner| metres(corner)),
+            Area::Round {
+                middle, along, half, ..
+            } => {
+                [middle, along].into_iter().for_each(|way| metres(way));
+                metres(half);
+            }
+        }
+        metres(&[spec.bottom, spec.level]);
+        if let Area::Round { ball, .. } = spec.area {
+            out.count(usize::from(ball.0));
         }
         out.number(i64::from(self.level));
         out.count(self.contents.parts().count());
@@ -462,21 +486,38 @@ impl Standing {
         let mut from = Reader(bytes);
         let flags = from.byte()?;
         let fluid = from.fluid()?;
-        let mut metres = [0.0; 6];
-        for value in &mut metres {
-            *value = f64::from_le_bytes(from.bytes()?);
-            if value.is_nan() || value.abs() > FARTHEST {
+        let mut metres = || Some(f64::from_le_bytes(from.bytes()?)).filter(|value| value.abs() <= FARTHEST);
+        let mut area = if flags & 4 == 0 {
+            let [x0, y0, x1, y1] = [metres()?, metres()?, metres()?, metres()?];
+            if (x1 - x0).max(y1 - y0) > WIDEST {
                 return None;
             }
-        }
-        let [x0, y0, x1, y1, bottom, level] = metres;
-        if (x1 - x0).max(y1 - y0) > WIDEST {
-            return None;
+            Area::Flat {
+                min: [x0, y0],
+                max: [x1, y1],
+            }
+        } else {
+            let middle = [metres()?, metres()?, metres()?];
+            let along = [metres()?, metres()?, metres()?];
+            let half = [metres()?, metres()?];
+            let is_way = |way: [f64; 3]| (way.iter().map(|part| part * part).sum::<f64>() - 1.0).abs() < 1.0e-6;
+            if half[0].max(half[1]) > WIDEST / 2.0 || !is_way(middle) || !is_way(along) {
+                return None;
+            }
+            Area::Round {
+                ball: BallId(0),
+                middle,
+                along,
+                half,
+            }
+        };
+        let (bottom, level) = (metres()?, metres()?);
+        if let Area::Round { ball, .. } = &mut area {
+            *ball = BallId(from.count(MOST_BALLS)? as u16);
         }
         let spec = BodySpec {
             fluid,
-            min: [x0, y0],
-            max: [x1, y1],
+            area,
             bottom,
             level,
             endless: flags & 2 != 0,

@@ -100,6 +100,9 @@ impl World {
     ) {
         let mut moves = Vec::new();
         for (key, square) in squares {
+            if !self.grid.has(key) {
+                continue;
+            }
             self.clear_square(key);
             self.stirred.insert(key);
             let Some(square) = square else {
@@ -124,7 +127,7 @@ impl World {
     }
 
     /// Takes everything out of a square.
-    fn clear_square(&mut self, key: TileKey) {
+    pub(super) fn clear_square(&mut self, key: TileKey) {
         let per_depth = self.limits.amount_per_depth;
         if let Some(&slot) = self.by_key.get(&key) {
             let tile = self.remove(slot);
@@ -164,7 +167,7 @@ impl World {
             self.ledger.given.add(fluid, Amount(units * per_depth));
             self.meet(fluid);
         });
-        match Tile::on(terrain, self.settings.cell, key, base) {
+        match Tile::on(terrain, &self.grid, key, base) {
             Some(over) => self.put_tile(over, tile),
             None => {
                 self.coming.insert(key, tile);
@@ -181,10 +184,7 @@ impl World {
                 continue;
             };
             let spec = body.spec.clone();
-            let within = self.square_range(&spec).is_some_and(|(first, last)| {
-                (first.x..=last.x).contains(&key.x) && (first.y..=last.y).contains(&key.y)
-            });
-            if !within {
+            if !self.grid.may_meet(&spec.area, 0)(key) {
                 continue;
             }
             match self.fill(id, &spec, key, terrain) {

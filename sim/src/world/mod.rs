@@ -21,10 +21,12 @@ pub use displace::{Hull, HullColumn};
 pub use moves::{ContainerId, End, Place, PortId, Sample};
 pub use surface::{Patch, Stamp, Style, Vertex};
 
+use crate::area::Area;
 use crate::body::{Body, BodyId, BodySpec, Rest};
 use crate::contents::Contents;
-use crate::fluid::{FluidId, Fluids};
-use crate::kernel::{N, Step};
+use crate::fluid::{Fluid, FluidId, Fluids};
+use crate::grid::{Ball, BallId, Cell, Grid, Land};
+use crate::kernel::{GRAVITY, N, Step};
 use crate::saved::SavedTile;
 use crate::terrain::Terrain;
 use crate::tile::{Tile, TileKey};
@@ -123,8 +125,9 @@ pub struct World {
     settings: Settings,
     limits: Limits,
     fluids: Fluids,
-    /// The step's constants, a fluid each.
-    steps: Vec<Step>,
+    grid: Grid,
+    /// The step's constants, a fluid each: over the plane, then on each ball.
+    steps: Vec<Vec<Step>>,
     tiles: Vec<Option<Box<Tile>>>,
     free: Vec<u32>,
     by_key: HashMap<TileKey, u32>,
@@ -157,6 +160,13 @@ pub struct World {
     scratch: step::Scratch,
 }
 
+fn steps(settings: &Settings, fluids: &Fluids, gravity: f64) -> Vec<Step> {
+    let dt = 1.0 / f64::from(settings.steps_per_second.max(1));
+    let cell = settings.cell.metres();
+    let step = |fluid: &Fluid| Step::new(dt, cell, gravity, fluid.chezy, fluid.viscosity, settings.settle);
+    fluids.iter().map(|(_, fluid)| step(fluid)).collect()
+}
+
 /// What a world holds and is stepping.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Stats {
@@ -168,24 +178,15 @@ pub struct Stats {
 
 impl World {
     pub fn new(settings: Settings, fluids: Fluids) -> Self {
-        let dt = 1.0 / f64::from(settings.steps_per_second.max(1));
-        let steps = fluids
-            .iter()
-            .map(|(_, fluid)| {
-                Step::new(
-                    dt,
-                    settings.cell.metres(),
-                    fluid.chezy,
-                    fluid.viscosity,
-                    settings.settle,
-                )
-            })
-            .collect();
         Self {
             limits: Limits::new(&settings),
+            grid: Grid {
+                cell: settings.cell,
+                balls: Vec::new(),
+            },
+            steps: vec![steps(&settings, &fluids, GRAVITY)],
             settings,
             fluids,
-            steps,
             tiles: Vec::new(),
             free: Vec::new(),
             by_key: HashMap::new(),
@@ -214,6 +215,72 @@ impl World {
 
     pub fn fluids(&self) -> &Fluids {
         &self.fluids
+    }
+
+    /// Gives the world a ball to have fluid on, or changes how strongly one
+    /// pulls. The plane is always there. One of another size is another ball:
+    /// whatever is on it goes ([`Self::remove_ball`]).
+    pub fn set_ball(&mut self, id: BallId, radius: f64, gravity: f64) {
+        let ball = Ball::new(radius, gravity, self.settings.cell);
+        match self.ball(id) {
+            Some(old) if *old == ball => return,
+            Some(old) if old.radius != radius => self.remove_ball(id),
+            _ => {}
+        }
+        let index = usize::from(id.0);
+        if self.grid.balls.len() <= index {
+            self.grid.balls.resize(index + 1, None);
+            self.steps.resize_with(index + 2, Vec::new);
+        }
+        self.grid.balls[index] = Some(ball);
+        self.steps[index + 1] = steps(&self.settings, &self.fluids, gravity);
+    }
+
+    /// Takes a ball out of the world, with the bodies and all fluid on it.
+    pub fn remove_ball(&mut self, id: BallId) {
+        let on_it = |land: Land| land.on_ball().is_some_and(|(on, _)| on == id);
+        let whose = |body: &BodySpec| matches!(body.area, Area::Round { ball, .. } if ball == id);
+        let bodies: Vec<BodyId> = self
+            .bodies()
+            .filter(|body| self.spec(*body).is_some_and(whose))
+            .collect();
+        for body in bodies {
+            self.remove_body(body);
+        }
+        let tiles = self.by_key.keys().chain(self.coming.keys()).copied();
+        let squares: Vec<TileKey> = tiles.filter(|key| on_it(key.land)).collect();
+        for key in squares {
+            self.clear_square(key);
+        }
+        self.changed.retain(|key| !on_it(key.land));
+        self.stirred.retain(|key| !on_it(key.land));
+        self.displaced.retain(|key| !on_it(key.land));
+        if let Some(ball) = self.grid.balls.get_mut(usize::from(id.0)) {
+            *ball = None;
+        }
+    }
+
+    pub fn ball(&self, id: BallId) -> Option<&Ball> {
+        self.grid.ball(Land::face(id, 0))
+    }
+
+    pub fn balls(&self) -> impl Iterator<Item = (BallId, &Ball)> {
+        let balls = (0u16..).map(BallId).zip(&self.grid.balls);
+        balls.filter_map(|(id, ball)| Some((id, ball.as_ref()?)))
+    }
+
+    /// The columns whose middle is in an area. It looks at every column of the
+    /// squares around it, so it is for areas the size of a boat.
+    pub fn columns_in(&self, area: &Area) -> impl Iterator<Item = Cell> + use<'_> {
+        let squares = self.grid.squares(area, 0, usize::MAX).unwrap_or_default();
+        squares.into_iter().flat_map(TileKey::cells).filter({
+            let holds = self.grid.holds(area);
+            move |cell| holds(*cell)
+        })
+    }
+
+    fn steps_on(&self, land: Land) -> &[Step] {
+        &self.steps[land.ground()]
     }
 
     pub fn ledger(&self) -> &Ledger {

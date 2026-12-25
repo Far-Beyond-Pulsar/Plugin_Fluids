@@ -5,9 +5,11 @@ use std::collections::{BTreeMap, HashSet};
 
 use super::World;
 use super::rest::{Filled, house};
+use crate::area::Area;
 use crate::body::{Body, BodyId};
 use crate::contents::Contents;
 use crate::fluid::FluidId;
+use crate::grid::Land;
 use crate::kernel::{Flow, N, at};
 use crate::saved::{COLUMNS, Kind, Motion, Saved, SavedBody, SavedLayer, SavedSquare, SavedTile};
 use crate::terrain::Terrain;
@@ -45,19 +47,11 @@ impl World {
     pub fn changed_squares(&self) -> impl Iterator<Item = (TileKey, u64)> + '_ {
         let tiles = self.tiles.iter().flatten().map(|tile| (tile.key, tile.revision));
         let rests = self.rests.iter().filter(|(_, rest)| !rest.as_made);
-        let boxes: Vec<_> = self
-            .bodies
-            .iter()
-            .flatten()
-            .filter(|body| !body.found)
-            .filter_map(|body| self.square_range(&body.spec))
-            .collect();
+        let made = self.bodies.iter().flatten().filter(|body| !body.found);
+        let areas: Vec<_> = made.map(|body| self.grid.may_meet(&body.spec.area, 0)).collect();
         let dry = self.changed.iter().filter(move |key| {
             let holds = self.by_key.contains_key(key) || self.rests.contains_key(key) || self.coming.contains_key(key);
-            let within = |(first, last): &(TileKey, TileKey)| {
-                (first.x..=last.x).contains(&key.x) && (first.y..=last.y).contains(&key.y)
-            };
-            !holds && boxes.iter().any(within)
+            !holds && areas.iter().any(|holds| holds(**key))
         });
         tiles
             .chain(rests.map(|(key, rest)| (*key, rest.made)))
@@ -99,7 +93,7 @@ impl World {
             self.by_key.is_empty() && self.rests.is_empty() && self.bodies.is_empty(),
             "only an empty world takes back what was saved"
         );
-        let count = self.steps.len();
+        let count = self.steps_on(Land::PLANE).len();
         let known = move |fluid: FluidId| {
             if usize::from(fluid.0) < count {
                 fluid
@@ -123,6 +117,9 @@ impl World {
             ids.insert(id, self.put_body(body));
         }
         for (key, mut square) in saved.squares {
+            if !self.grid.has(key) {
+                continue;
+            }
             square.rename(known);
             match square.0 {
                 Kind::Dry => {}
@@ -185,11 +182,11 @@ impl World {
     }
 
     /// Puts the squares that wait for their ground where it is known now, of
-    /// all or of those from the first to the last. Returns which.
-    pub(super) fn come_back(&mut self, area: Option<(TileKey, TileKey)>, terrain: &dyn Terrain) -> HashSet<TileKey> {
-        let within = |key: &TileKey| {
-            area.is_none_or(|(first, last)| (first.x..=last.x).contains(&key.x) && (first.y..=last.y).contains(&key.y))
-        };
+    /// all or of those that read the ground of an area. Returns which.
+    pub(super) fn come_back(&mut self, area: Option<&Area>, terrain: &dyn Terrain) -> HashSet<TileKey> {
+        let grid = self.grid.clone();
+        let meets = area.map(|area| grid.may_meet(area, 1));
+        let within = |key: &TileKey| meets.as_ref().is_none_or(|meets| meets(*key));
         let mut back = HashSet::new();
         for index in 0..self.bodies.len() {
             let Some(body) = &mut self.bodies[index] else { continue };
@@ -241,7 +238,7 @@ impl World {
             if self.rests.contains_key(&key) {
                 self.enter(key, base, terrain);
             }
-            if let Some(tile) = Tile::on(terrain, self.settings.cell, key, base) {
+            if let Some(tile) = Tile::on(terrain, &self.grid, key, base) {
                 let saved = self.coming.remove(&key).expect("one that is due");
                 moves.extend(self.put_tile(tile, saved));
                 back.insert(key);

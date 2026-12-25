@@ -6,24 +6,33 @@
 //! few that do not (a cave's mouth, a fork) are joined by [`Link`]s.
 
 use crate::fluid::FluidId;
+use crate::grid::{Cell, Grid, Joint, Land};
 use crate::kernel::{CELLS, Flow, Gap, Ints, N, at};
 use crate::terrain::{CellRect, Columns, Span, Terrain};
-use crate::units::{CellSize, SOLID};
+use crate::units::SOLID;
 
 /// A tile's position, in tiles.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct TileKey {
+    pub land: Land,
     pub x: i32,
     pub y: i32,
 }
 
 impl TileKey {
     /// The tile holding a cell.
-    pub fn of_cell(x: i32, y: i32) -> Self {
+    pub fn of(cell: Cell) -> Self {
         Self {
-            x: x.div_euclid(N as i32),
-            y: y.div_euclid(N as i32),
+            land: cell.land,
+            x: cell.x.div_euclid(N as i32),
+            y: cell.y.div_euclid(N as i32),
         }
+    }
+
+    /// The tile holding a cell, and the column of it that it is.
+    pub(crate) fn holding(cell: Cell) -> (Self, [usize; 2]) {
+        let place = |index: i32| index.rem_euclid(N as i32) as usize + 1;
+        (Self::of(cell), [place(cell.x), place(cell.y)])
     }
 
     /// The tile's first cell.
@@ -31,18 +40,21 @@ impl TileKey {
         [self.x * N as i32, self.y * N as i32]
     }
 
-    pub fn neighbour(self, edge: Edge) -> Self {
-        let [dx, dy] = edge.step();
-        Self {
-            x: self.x + dx,
-            y: self.y + dy,
-        }
+    /// The tile's columns.
+    pub(crate) fn cells(self) -> impl Iterator<Item = Cell> {
+        let area = CellRect {
+            land: self.land,
+            min: self.origin(),
+            size: [N as u32; 2],
+        };
+        area.cells()
     }
 
     /// The tile and the ring of columns around it.
     pub(crate) fn ringed(self) -> CellRect {
         let [x, y] = self.origin();
         CellRect {
+            land: self.land,
             min: [x - 1, y - 1],
             size: [N as u32 + 2; 2],
         }
@@ -303,6 +315,10 @@ pub(crate) enum Around {
 
 pub struct Tile {
     pub(crate) key: TileKey,
+    /// The tile's place beyond each side, and how the two meet there.
+    pub(crate) beside: [(TileKey, Joint); 4],
+    /// How wide its columns are ([`Grid::stretch`]).
+    pub(crate) stretch: [f32; 2],
     pub(crate) sheets: Vec<Sheet>,
     /// Links between two sheets of this tile.
     pub(crate) links: Vec<Link>,
@@ -324,15 +340,13 @@ pub struct Tile {
 
 impl Tile {
     /// A dry tile over the ground, or `None` while the ground is unknown.
-    pub(crate) fn on(terrain: &dyn Terrain, cell: CellSize, key: TileKey, fluid: FluidId) -> Option<Self> {
+    pub(crate) fn on(terrain: &dyn Terrain, grid: &Grid, key: TileKey, fluid: FluidId) -> Option<Self> {
         let mut columns = Columns::default();
-        if !terrain.columns(key.ringed(), cell, &mut columns) {
-            return None;
-        }
-        Some(Self::from_columns(key, &columns, fluid))
+        let known = grid.has(key) && terrain.columns(key.ringed(), grid.cell, &mut columns);
+        known.then(|| Self::from_columns(grid, key, &columns, fluid))
     }
 
-    pub(crate) fn from_columns(key: TileKey, columns: &Columns, fluid: FluidId) -> Self {
+    fn from_columns(grid: &Grid, key: TileKey, columns: &Columns, fluid: FluidId) -> Self {
         let width = N + 2;
         assert_eq!(columns.len(), width * width, "a tile's columns and the ring around it");
         let ring = Edge::ALL.map(|edge| {
@@ -351,6 +365,8 @@ impl Tile {
         let (sheets, links) = layers(columns, fluid);
         Self {
             key,
+            beside: Edge::ALL.map(|edge| grid.beyond(key, edge)),
+            stretch: grid.stretch(key),
             sheets,
             links,
             edge_links: [Vec::new(), Vec::new()],
@@ -387,12 +403,18 @@ impl Tile {
         }
     }
 
+    /// How the tile meets the one beyond a side.
+    pub(crate) fn joint(&self, edge: Edge) -> Joint {
+        self.beside[edge as usize].1
+    }
+
     /// Joins two tiles, `behind` to the left of or nearer than `self`.
     /// Spans that meet are paired, each with at most one on the other side;
     /// what is left over is linked.
     pub(crate) fn join(&mut self, slot: u32, behind: &mut Self, behind_slot: u32, edge: Edge) {
         debug_assert!(matches!(edge, Edge::Left | Edge::Near));
-        let back = edge.opposite();
+        let joint = self.joint(edge);
+        let back = joint.side;
         self.around[edge as usize] = Around::Tile(behind_slot);
         behind.around[back as usize] = Around::Tile(slot);
         for (tile, side) in [(&mut *self, edge), (&mut *behind, back)] {
@@ -402,7 +424,7 @@ impl Tile {
         }
         let mut links = Vec::new();
         for row in 1..=N {
-            let (own, other) = (edge.inside(row), back.inside(row));
+            let (own, other) = (edge.inside(row), joint.inside(row));
             for b in 0..self.sheets.len() {
                 let Some(span) = self.sheets[b].span(own) else { continue };
                 // Same-numbered sheets first: open ground meets open ground.
@@ -414,11 +436,11 @@ impl Tile {
                     };
                     let (near, far) = (
                         self.sheets[b].meets[edge as usize][row - 1],
-                        behind.sheets[a].meets[back as usize][row - 1],
+                        behind.sheets[a].meets[back as usize][joint.row(row) - 1],
                     );
                     if near == NONE && far == NONE {
                         self.sheets[b].meets[edge as usize][row - 1] = a as u8;
-                        behind.sheets[a].meets[back as usize][row - 1] = b as u8;
+                        behind.sheets[a].meets[back as usize][joint.row(row) - 1] = b as u8;
                     } else {
                         links.push(Link::new(
                             (
@@ -476,14 +498,14 @@ impl Edge {
 
 /// Copies the floors and ceilings `tile` meets across `edge` into its halo.
 fn halo(tile: &mut Tile, across: &Tile, edge: Edge) {
-    let back = edge.opposite();
+    let joint = tile.joint(edge);
     for sheet in &mut tile.sheets {
         for row in 1..=N {
             let met = sheet.meets[edge as usize][row - 1];
             let span = across
                 .sheets
                 .get(usize::from(met))
-                .and_then(|other| other.span(back.inside(row)));
+                .and_then(|other| other.span(joint.inside(row)));
             sheet.floor[edge.beyond(row)] = span.map_or(SOLID, |span| span.floor);
             sheet.ceiling[edge.beyond(row)] = span.map_or(SOLID, |span| span.ceiling);
         }

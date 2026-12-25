@@ -12,8 +12,10 @@ fn main() {
     world.add_body(
         BodySpec {
             fluid: FluidId(0),
-            min: [0.0; 2],
-            max: [80.0, 160.0],
+            area: Area::Flat {
+                min: [0.0; 2],
+                max: [80.0, 160.0],
+            },
             bottom: -100.0,
             level: 3.0,
             endless: false,
@@ -27,7 +29,7 @@ fn main() {
         columns += world.tiles().map(|tile| tile.wet_columns().count()).sum::<usize>();
         let start = Instant::now();
         for key in world.squares_in_use() {
-            for patch in world.patches(key, [0.0; 3], Style::Smooth) {
+            for patch in world.patches(key, &Frame::over([0.0; 3]), Style::Smooth) {
                 triangles += patch.triangles.len();
             }
         }

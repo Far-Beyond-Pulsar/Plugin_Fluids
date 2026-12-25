@@ -18,7 +18,7 @@ fn crate_at(world: &World, [x, y]: [f64; 2], size: [f64; 2], bottom: f64, top: f
     let columns = (index(y)..index(y + size[1]))
         .flat_map(|j| (index(x)..index(x + size[0])).map(move |i| [i, j]))
         .map(|cell| HullColumn {
-            cell,
+            cell: cell.into(),
             bottom,
             top,
             share: 1.0,

@@ -50,8 +50,7 @@ pub fn noise(x: f64, y: f64) -> f64 {
 pub fn pool(fluid: FluidId, min: [f64; 2], max: [f64; 2], level: f64) -> BodySpec {
     BodySpec {
         fluid,
-        min,
-        max,
+        area: Area::Flat { min, max },
         bottom: -1000.0,
         level,
         endless: false,
@@ -59,17 +58,10 @@ pub fn pool(fluid: FluidId, min: [f64; 2], max: [f64; 2], level: f64) -> BodySpe
 }
 
 pub fn place(x: f64, y: f64, z: f64, radius: f64) -> End {
-    End::Place(Place { at: [x, y, z], radius })
-}
-
-/// Every cell of a rectangle in metres.
-pub fn cells(min: [f64; 2], max: [f64; 2], cell: CellSize) -> CellRect {
-    let index = |metres: f64| (metres / cell.metres()).floor() as i32;
-    let (a, b) = (min.map(index), max.map(index));
-    CellRect {
-        min: a,
-        size: [(b[0] - a[0] + 1) as u32, (b[1] - a[1] + 1) as u32],
-    }
+    End::Place(Place {
+        at: [x, y, z].into(),
+        radius,
+    })
 }
 
 #[track_caller]
@@ -101,4 +93,38 @@ pub fn surface(world: &World, x: f64, y: f64, z: f64) -> f64 {
     world
         .sample([x, y, z])
         .map_or(f64::NEG_INFINITY, |sample| sample.surface)
+}
+
+/// The world as another process gets it: through bytes, into an empty one.
+#[track_caller]
+pub fn again(world: &World, terrain: &dyn Terrain) -> World {
+    let mut saved = Saved {
+        cell: world.settings().cell,
+        bodies: Default::default(),
+        squares: Default::default(),
+    };
+    let kept = world.saved();
+    let mut bytes = Vec::new();
+    kept.bodies.values().for_each(|body| body.write(&mut bytes));
+    kept.squares.values().for_each(|square| square.write(&mut bytes));
+    let mut from = &bytes[..];
+    for id in kept.bodies.keys() {
+        saved.bodies.insert(*id, SavedBody::read(&mut from).expect("a body"));
+    }
+    for key in kept.squares.keys() {
+        saved
+            .squares
+            .insert(*key, SavedSquare::read(&mut from).expect("a square"));
+    }
+    println!("{} squares in {} bytes", kept.squares.len(), bytes.len());
+    assert!(from.is_empty(), "{} bytes are left over", from.len());
+    assert_eq!(saved, kept, "what is read is what was written");
+    let mut new = World::new(world.settings().clone(), world.fluids().clone());
+    // The ground comes before what is on it.
+    for (id, ball) in world.balls() {
+        new.set_ball(id, ball.radius, ball.gravity);
+    }
+    new.restore(saved, terrain);
+    assert_exact(&new);
+    new
 }
