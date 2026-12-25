@@ -426,15 +426,16 @@ fn a_pit_beside_the_sea_is_a_hole_in_it_until_it_is_full() {
     assert_eq!(triangles(&world), 0);
 }
 
-/// Squares of it have no water and none beside them, so nothing in them moves.
+/// Some squares of it have no water and none beside them, and one has the sea
+/// too: nothing moves in any.
 #[test]
 fn a_large_pit_stays_a_hole_in_the_sea() {
     let before = HeightField(coast);
     let (mut world, _) = at_sea(&before);
-    let in_pit = |x: f64, y: f64| (48.0..96.0).contains(&x) && (0.0..48.0).contains(&y);
+    let in_pit = |x: f64, y: f64| (44.0..96.0).contains(&x) && (0.0..48.0).contains(&y);
     let pit = Ground(dug(in_pit, (-5.0, 9.0)));
     let area = Area::Flat {
-        min: [47.0, -1.0],
+        min: [43.0, -1.0],
         max: [97.0, 49.0],
     };
     world.dug(&area, [-6.0, 3.0], &pit);
@@ -443,7 +444,7 @@ fn a_large_pit_stays_a_hole_in_the_sea() {
     }
     assert_eq!(world.stats().awake, 0);
     for world in [&world, &again(&world, &pit)] {
-        for (x, y) in [(50.0, 2.0), (72.0, 24.0), (94.0, 46.0)] {
+        for (x, y) in [(45.0, 2.0), (50.0, 2.0), (72.0, 24.0), (94.0, 46.0)] {
             let point = shown(world, x, y).expect("the sea's picture has it");
             assert!(point.hole && point.dry_under.unwrap() > 0.0, "{x}, {y}: {point:?}");
         }

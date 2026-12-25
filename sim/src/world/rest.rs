@@ -455,7 +455,7 @@ impl World {
     }
 
     /// Rests the tiles that stopped moving: one that stands level becomes part
-    /// of a body, one that ran dry goes unless a sea is over it, and any other sleeps.
+    /// of a body, one that ran dry goes, and any other sleeps. So does a hole in a sea.
     pub(super) fn rest_quiet_tiles(&mut self, terrain: &dyn Terrain) {
         let after = self.limits.sleep_after.max(1);
         for slot in self.awake.clone() {
@@ -472,7 +472,7 @@ impl World {
             if self.fold(slot, None, terrain) {
                 continue;
             }
-            if self.tile(slot).is_dry() && !self.is_under_a_sea(self.tile(slot)) {
+            if self.tile(slot).is_dry() && !self.has_a_hole(self.tile(slot)) {
                 self.remove(slot);
                 continue;
             }
@@ -502,7 +502,7 @@ impl World {
             return false;
         }
         // What stands in it holds part of the level up: it sleeps as a tile.
-        if tile.sheets[0].sunk.is_some() {
+        if tile.sheets[0].sunk.is_some() || self.has_a_hole(tile) {
             return false;
         }
         let calm_at = calm_in.and_then(|id| self.body(id)).map(|body| body.level);
