@@ -100,10 +100,12 @@ pub fn surface(world: &World, x: f64, y: f64, z: f64) -> f64 {
 pub fn again(world: &World, terrain: &dyn Terrain) -> World {
     let mut saved = Saved {
         cell: world.settings().cell,
+        balls: Default::default(),
         bodies: Default::default(),
         squares: Default::default(),
     };
     let kept = world.saved();
+    saved.balls.clone_from(&kept.balls);
     let mut bytes = Vec::new();
     kept.bodies.values().for_each(|body| body.write(&mut bytes));
     kept.squares.values().for_each(|square| square.write(&mut bytes));
@@ -120,10 +122,6 @@ pub fn again(world: &World, terrain: &dyn Terrain) -> World {
     assert!(from.is_empty(), "{} bytes are left over", from.len());
     assert_eq!(saved, kept, "what is read is what was written");
     let mut new = World::new(world.settings().clone(), world.fluids().clone());
-    // The ground comes before what is on it.
-    for (id, ball) in world.balls() {
-        new.set_ball(id, ball.radius, ball.gravity);
-    }
     new.restore(saved, terrain);
     assert_exact(&new);
     new

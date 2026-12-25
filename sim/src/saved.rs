@@ -16,7 +16,7 @@ use crate::area::Area;
 use crate::body::{BodyId, BodySpec, Rest, Stage};
 use crate::contents::Contents;
 use crate::fluid::FluidId;
-use crate::grid::{BallId, Land};
+use crate::grid::{Ball, BallId, Land};
 use crate::kernel::N;
 use crate::tile::TileKey;
 use crate::units::{Amount, CellSize, HEIGHT_LIMIT, metres};
@@ -31,8 +31,6 @@ const SPEED_STEPS: f32 = 256.0;
 /// Metres. A body is read with no box wider or farther out than this.
 const FARTHEST: f64 = 1.0e7;
 const WIDEST: f64 = 2.0e5;
-/// The most balls a world is read with: as many as their faces have numbers.
-const MOST_BALLS: usize = u16::MAX as usize / 6 - 1;
 /// The most parts one mixture is read with.
 const MOST_FLUIDS: usize = 64;
 
@@ -40,6 +38,8 @@ const MOST_FLUIDS: usize = 64;
 #[derive(Clone, Debug, PartialEq)]
 pub struct Saved {
     pub cell: CellSize,
+    /// The balls some of it is on.
+    pub balls: BTreeMap<BallId, Ball>,
     pub bodies: BTreeMap<BodyId, SavedBody>,
     pub squares: BTreeMap<TileKey, SavedSquare>,
 }
@@ -395,7 +395,7 @@ impl SavedBody {
         out.count(self.unfilled.len());
         for key in &self.unfilled {
             if matches!(self.spec.area, Area::Round { .. }) {
-                out.count(usize::from(key.land.number()));
+                out.count(key.land.number() as usize);
             }
             out.number(i64::from(key.x));
             out.number(i64::from(key.y));
@@ -417,7 +417,7 @@ impl SavedBody {
             .map(|_| {
                 let land = match spec.area {
                     Area::Flat { .. } => Land::PLANE,
-                    Area::Round { .. } => Land::of_number(from.count(u16::MAX as usize)? as u16),
+                    Area::Round { .. } => Land::of_number(from.count(u32::MAX as usize)? as u32)?,
                 };
                 let mut index = || i32::try_from(from.number()?).ok();
                 Some(TileKey {
@@ -470,7 +470,7 @@ impl Standing {
         }
         metres(&[spec.bottom, spec.level]);
         if let Area::Round { ball, .. } = spec.area {
-            out.count(usize::from(ball.0));
+            out.count(ball.0 as usize);
         }
         out.number(i64::from(self.level));
         out.count(self.contents.parts().count());
@@ -513,7 +513,7 @@ impl Standing {
         };
         let (bottom, level) = (metres()?, metres()?);
         if let Area::Round { ball, .. } = &mut area {
-            *ball = BallId(from.count(MOST_BALLS)? as u16);
+            *ball = BallId(from.count(BallId::END as usize - 1)? as u32);
         }
         let spec = BodySpec {
             fluid,

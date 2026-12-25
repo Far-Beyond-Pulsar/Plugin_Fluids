@@ -8,7 +8,7 @@ use std::f64::consts::TAU;
 use common::*;
 use fluids_sim::*;
 
-const ID: BallId = BallId(0);
+const ID: BallId = BallId(BallId::END - 1);
 const RADIUS: f64 = 200.0;
 
 type Vector = [f64; 3];
@@ -163,6 +163,26 @@ fn a_flood_does_not_see_the_sides_of_the_cube() {
         assert_exact(&world);
         let level = one_level(&world);
         assert!((0.10..0.13).contains(&level), "{middle:?}: {level}");
+    }
+}
+
+/// What the fluid's motion is told in is what the ball turns by.
+#[test]
+fn a_velocity_runs_the_way_the_ground_does() {
+    let ball = Ball::new(RADIUS, 9.81, CellSize::Half);
+    for middle in places()
+        .into_iter()
+        .map(|way| unit([way[0] + 0.03, way[1] - 0.02, way[2] + 0.05]))
+    {
+        let spot = ball.spot(ID, middle.map(|part| part * RADIUS));
+        for velocity in [[1.0, 0.0], [0.0, 1.0]] {
+            let along = ball.along(spot, velocity);
+            let mut ahead = spot;
+            (0..2).for_each(|axis| ahead.at[axis] += velocity[axis] * 0.1);
+            let [from, to] = [spot, ahead].map(|spot| ball.point(spot));
+            let ran = unit([0, 1, 2].map(|k| to[k] - from[k]));
+            assert!(dot(ran, along) > 0.9999, "{middle:?} {along:?} {ran:?}");
+        }
     }
 }
 

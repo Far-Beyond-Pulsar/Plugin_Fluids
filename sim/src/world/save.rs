@@ -1,7 +1,7 @@
 //! Taking what is not as it was made out of a world, and putting it in an
 //! empty one ([`crate::saved`]).
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use super::World;
 use super::rest::{Filled, house};
@@ -9,7 +9,7 @@ use crate::area::Area;
 use crate::body::{Body, BodyId};
 use crate::contents::Contents;
 use crate::fluid::FluidId;
-use crate::grid::Land;
+use crate::grid::{BallId, Land};
 use crate::kernel::{Flow, N, at};
 use crate::saved::{COLUMNS, Kind, Motion, Saved, SavedBody, SavedLayer, SavedSquare, SavedTile};
 use crate::terrain::Terrain;
@@ -24,14 +24,21 @@ fn cell(column: usize) -> usize {
 impl World {
     /// Everything that is not as the bodies were made.
     pub fn saved(&self) -> Saved {
-        Saved {
+        let mut saved = Saved {
             cell: self.settings.cell,
+            balls: BTreeMap::new(),
             bodies: self.changed_bodies().collect(),
             squares: self
                 .changed_squares()
                 .filter_map(|(key, _)| Some((key, self.saved_square(key)?)))
                 .collect(),
-        }
+        };
+        let lands = saved.squares.keys().filter_map(|key| key.land.on_ball());
+        let areas = saved.bodies.values().filter_map(|body| body.spec.area.ball());
+        let used: BTreeSet<BallId> = lands.map(|(ball, _)| ball).chain(areas).collect();
+        let balls = self.balls().filter(|(id, _)| used.contains(id));
+        saved.balls = balls.map(|(id, ball)| (id, *ball)).collect();
+        saved
     }
 
     /// The bodies that are not as they were made.
@@ -93,7 +100,10 @@ impl World {
             self.by_key.is_empty() && self.rests.is_empty() && self.bodies.is_empty(),
             "only an empty world takes back what was saved"
         );
-        let count = self.steps_on(Land::PLANE).len();
+        for (id, ball) in saved.balls {
+            self.set_ball(id, ball.radius, ball.gravity);
+        }
+        let count = self.steps.on(Land::PLANE).len();
         let known = move |fluid: FluidId| {
             if usize::from(fluid.0) < count {
                 fluid

@@ -37,6 +37,14 @@ impl Area {
         max: [f64::INFINITY; 2],
     };
 
+    /// The ball it is on.
+    pub fn ball(&self) -> Option<BallId> {
+        match self {
+            Self::Flat { .. } => None,
+            Self::Round { ball, .. } => Some(*ball),
+        }
+    }
+
     /// All of a ball.
     pub fn whole(ball: BallId) -> Self {
         Self::Round {
@@ -197,7 +205,7 @@ mod tests {
         let cell = CellSize::Half;
         Grid {
             cell,
-            balls: vec![Some(Ball::new(radius, 9.81, cell))],
+            balls: [(ID, Ball::new(radius, 9.81, cell))].into(),
         }
     }
 

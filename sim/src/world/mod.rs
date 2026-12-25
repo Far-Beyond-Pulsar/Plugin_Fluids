@@ -126,8 +126,7 @@ pub struct World {
     limits: Limits,
     fluids: Fluids,
     grid: Grid,
-    /// The step's constants, a fluid each: over the plane, then on each ball.
-    steps: Vec<Vec<Step>>,
+    steps: Steps,
     tiles: Vec<Option<Box<Tile>>>,
     free: Vec<u32>,
     by_key: HashMap<TileKey, u32>,
@@ -160,6 +159,21 @@ pub struct World {
     scratch: step::Scratch,
 }
 
+/// The step's constants, a fluid each: over the plane, and on each ball.
+struct Steps {
+    plane: Vec<Step>,
+    balls: HashMap<BallId, Vec<Step>>,
+}
+
+impl Steps {
+    fn on(&self, land: Land) -> &[Step] {
+        match land.on_ball() {
+            Some((ball, _)) => &self.balls[&ball],
+            None => &self.plane,
+        }
+    }
+}
+
 fn steps(settings: &Settings, fluids: &Fluids, gravity: f64) -> Vec<Step> {
     let dt = 1.0 / f64::from(settings.steps_per_second.max(1));
     let cell = settings.cell.metres();
@@ -182,9 +196,12 @@ impl World {
             limits: Limits::new(&settings),
             grid: Grid {
                 cell: settings.cell,
-                balls: Vec::new(),
+                balls: BTreeMap::new(),
             },
-            steps: vec![steps(&settings, &fluids, GRAVITY)],
+            steps: Steps {
+                plane: steps(&settings, &fluids, GRAVITY),
+                balls: HashMap::new(),
+            },
             settings,
             fluids,
             tiles: Vec::new(),
@@ -227,19 +244,15 @@ impl World {
             Some(old) if old.radius != radius => self.remove_ball(id),
             _ => {}
         }
-        let index = usize::from(id.0);
-        if self.grid.balls.len() <= index {
-            self.grid.balls.resize(index + 1, None);
-            self.steps.resize_with(index + 2, Vec::new);
-        }
-        self.grid.balls[index] = Some(ball);
-        self.steps[index + 1] = steps(&self.settings, &self.fluids, gravity);
+        self.grid.balls.insert(id, ball);
+        let steps = steps(&self.settings, &self.fluids, gravity);
+        self.steps.balls.insert(id, steps);
     }
 
     /// Takes a ball out of the world, with the bodies and all fluid on it.
     pub fn remove_ball(&mut self, id: BallId) {
         let on_it = |land: Land| land.on_ball().is_some_and(|(on, _)| on == id);
-        let whose = |body: &BodySpec| matches!(body.area, Area::Round { ball, .. } if ball == id);
+        let whose = |body: &BodySpec| body.area.ball() == Some(id);
         let bodies: Vec<BodyId> = self
             .bodies()
             .filter(|body| self.spec(*body).is_some_and(whose))
@@ -255,9 +268,8 @@ impl World {
         self.changed.retain(|key| !on_it(key.land));
         self.stirred.retain(|key| !on_it(key.land));
         self.displaced.retain(|key| !on_it(key.land));
-        if let Some(ball) = self.grid.balls.get_mut(usize::from(id.0)) {
-            *ball = None;
-        }
+        self.grid.balls.remove(&id);
+        self.steps.balls.remove(&id);
     }
 
     pub fn ball(&self, id: BallId) -> Option<&Ball> {
@@ -265,8 +277,7 @@ impl World {
     }
 
     pub fn balls(&self) -> impl Iterator<Item = (BallId, &Ball)> {
-        let balls = (0u16..).map(BallId).zip(&self.grid.balls);
-        balls.filter_map(|(id, ball)| Some((id, ball.as_ref()?)))
+        self.grid.balls.iter().map(|(id, ball)| (*id, ball))
     }
 
     /// The columns whose middle is in an area. It looks at every column of the
@@ -277,10 +288,6 @@ impl World {
             let holds = self.grid.holds(area);
             move |cell| holds(*cell)
         })
-    }
-
-    fn steps_on(&self, land: Land) -> &[Step] {
-        &self.steps[land.ground()]
     }
 
     pub fn ledger(&self) -> &Ledger {

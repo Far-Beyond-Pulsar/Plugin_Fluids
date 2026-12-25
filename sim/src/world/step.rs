@@ -117,12 +117,12 @@ impl World {
 
     /// The constants for a fluid through a tile's two kinds of face.
     pub(super) fn consts(&self, tile: &Tile, fluid: FluidId) -> [Step; 2] {
-        self.steps_on(tile.key.land)[usize::from(fluid.0)].stretched(tile.stretch)
+        self.steps.on(tile.key.land)[usize::from(fluid.0)].stretched(tile.stretch)
     }
 
     pub(super) fn surfaces(&mut self, slot: u32) {
         let tile = self.tiles[slot as usize].as_mut().expect("a slot in use");
-        let steps = &self.steps[tile.key.land.ground()];
+        let steps = self.steps.on(tile.key.land);
         for sheet in &mut tile.sheets {
             let [step, _] = steps[usize::from(sheet.fluid.0)].stretched(tile.stretch);
             let flow = sheet.flow.as_mut().expect("awake");
@@ -135,7 +135,7 @@ impl World {
 
     fn velocities(&mut self, slot: u32) {
         let tile = self.tiles[slot as usize].as_mut().expect("a slot in use");
-        let steps = &self.steps[tile.key.land.ground()];
+        let steps = self.steps.on(tile.key.land);
         for sheet in &mut tile.sheets {
             let step = steps[usize::from(sheet.fluid.0)].stretched(tile.stretch);
             kernel::velocities(&step, &sheet.floor, &sheet.ceiling, sheet.flow.as_mut().expect("awake"));
@@ -144,7 +144,7 @@ impl World {
 
     pub(super) fn fluxes(&mut self, slot: u32) {
         let tile = self.tiles[slot as usize].as_mut().expect("a slot in use");
-        let steps = &self.steps[tile.key.land.ground()];
+        let steps = self.steps.on(tile.key.land);
         for sheet in &mut tile.sheets {
             let step = steps[usize::from(sheet.fluid.0)].stretched(tile.stretch);
             let flow = sheet.flow.as_mut().expect("awake");
@@ -247,7 +247,7 @@ impl World {
             let (key, joint) = tile.beside[edge as usize];
             let axis = usize::from(!edge.is_x());
             let (land, stretch) = (tile.key.land, tile.stretch);
-            let step = |sheet: &Sheet| self.steps_on(land)[usize::from(sheet.fluid.0)].stretched(stretch)[axis];
+            let step = |sheet: &Sheet| self.steps.on(land)[usize::from(sheet.fluid.0)].stretched(stretch)[axis];
             match tile.around[edge as usize] {
                 Around::Tile(slot) => {
                     let across = self.tile(slot);
@@ -647,7 +647,7 @@ impl World {
                 }
             }
         }
-        let steps = self.steps_on(tile.key.land);
+        let steps = self.steps.on(tile.key.land);
         for sheet in &mut tile.sheets {
             let [step, _] = steps[usize::from(sheet.fluid.0)].stretched(tile.stretch);
             let flow = sheet.flow.as_mut().expect("awake");

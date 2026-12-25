@@ -14,29 +14,35 @@
 //! their own speed. An amount does not: the same depth over any cell is the
 //! same amount.
 
+use std::collections::BTreeMap;
 use std::f64::consts::{FRAC_PI_2, FRAC_PI_4};
 
 use crate::kernel::N;
 use crate::tile::{Edge, TileKey};
 use crate::units::CellSize;
 
-/// A ball of a world.
+/// A ball of a world, by any number under [`BallId::END`]: whoever makes it
+/// gives one that is the same in the next game and on every machine.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct BallId(pub u16);
+pub struct BallId(pub u32);
+
+impl BallId {
+    pub const END: u32 = 1 << 29;
+}
 
 /// Ground with a grid of its own: the plane, or a face of a ball.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct Land(u16);
+pub struct Land(u32);
 
-const FACES: u16 = 6;
+const FACES: u32 = 6;
 
 impl Land {
     pub const PLANE: Self = Self(0);
 
     /// One of the six faces of a ball.
     pub fn face(ball: BallId, face: u8) -> Self {
-        debug_assert!(u16::from(face) < FACES);
-        Self(1 + ball.0 * FACES + u16::from(face))
+        debug_assert!(u32::from(face) < FACES && ball.0 < BallId::END);
+        Self(1 + ball.0 * FACES + u32::from(face))
     }
 
     /// The ball and which of its faces this is. None for the plane.
@@ -45,18 +51,14 @@ impl Land {
         Some((BallId(index / FACES), (index % FACES) as u8))
     }
 
-    /// Which ground it is of: 0 the plane, then a ball each.
-    pub(crate) fn ground(self) -> usize {
-        self.0.div_ceil(FACES).into()
-    }
-
     /// A number for it, to write down.
-    pub fn number(self) -> u16 {
+    pub fn number(self) -> u32 {
         self.0
     }
 
-    pub fn of_number(number: u16) -> Self {
-        Self(number)
+    /// The one with a number, if there is one.
+    pub fn of_number(number: u32) -> Option<Self> {
+        (number <= BallId::END * FACES).then_some(Self(number))
     }
 }
 
@@ -279,7 +281,7 @@ impl Ball {
     /// The way out in the middle of a column. One past a face's side is the
     /// column of the next face there.
     pub fn way_of(&self, cell: Cell) -> [f64; 3] {
-        let cell = self.wrapped(cell).unwrap_or(cell);
+        let cell = self.column(cell).unwrap_or(cell);
         let face = cell.land.on_ball().map_or(0, |(_, face)| face);
         self.way(face, [cell.x, cell.y].map(|index| f64::from(index) + 0.5))
     }
@@ -306,6 +308,20 @@ impl Ball {
         (way, sides)
     }
 
+    /// Something that runs along the axes of the ground at a spot, such as
+    /// [`crate::Sample::velocity`], in the ball's frame.
+    pub fn along(&self, spot: Spot, [a, b]: [f64; 2]) -> [f64; 3] {
+        let [x, y] = [spot.at[0], spot.at[1]].map(|along| (along / self.cell).floor() as i32);
+        let (_, sides) = self.lie(Cell { land: spot.land, x, y });
+        let [x, y] = sides.map(|side| side.map(|part| part / dot(side, side).sqrt()));
+        [0, 1, 2].map(|k| x[k] * a + y[k] * b)
+    }
+
+    /// Metres a column spans in the middle of a face, as places have it.
+    pub fn cell(&self) -> f64 {
+        self.cell
+    }
+
     /// An upright frame over a point of the ball: the middle of a square.
     pub(crate) fn frame(&self, key: TileKey) -> Frame {
         let [x, y] = key.origin().map(|first| first + N as i32 / 2);
@@ -326,7 +342,7 @@ impl Ball {
 
     /// The column that `cell`, up to a face past the sides of its own, is.
     /// None past a corner, where there is none.
-    fn wrapped(&self, cell: Cell) -> Option<Cell> {
+    pub fn column(&self, cell: Cell) -> Option<Cell> {
         let cells = self.squares * N as i32;
         let (ball, face) = cell.land.on_ball()?;
         let [x, y] = [cell.x, cell.y].map(|index| (0..cells).contains(&index));
@@ -485,13 +501,13 @@ fn moved(key: TileKey, edge: Edge) -> TileKey {
 #[derive(Clone, Debug)]
 pub(crate) struct Grid {
     pub cell: CellSize,
-    pub balls: Vec<Option<Ball>>,
+    pub balls: BTreeMap<BallId, Ball>,
 }
 
 impl Grid {
     pub fn ball(&self, land: Land) -> Option<&Ball> {
         let (ball, _) = land.on_ball()?;
-        self.balls.get(usize::from(ball.0))?.as_ref()
+        self.balls.get(&ball)
     }
 
     /// Whether there is ground at a square.
@@ -508,10 +524,10 @@ impl Grid {
         let columns = key.ringed().cells().map(|cell| {
             // Past a cube's corner is the column beside it once more.
             let mut own = cell;
-            if ball.wrapped(cell).is_none() {
+            if ball.column(cell).is_none() {
                 own.x = cell.x.clamp(0, last);
             }
-            let there = ball.wrapped(own).expect("a column past one side at most");
+            let there = ball.column(own).expect("a column past one side at most");
             let (way, sides) = ball.lie(there);
             let edge = match (own.x, own.y) {
                 (..0, _) => Edge::Left,
@@ -555,7 +571,7 @@ impl Grid {
         if cell.land == Land::PLANE {
             return Some(cell);
         }
-        self.ball(cell.land)?.wrapped(cell)
+        self.ball(cell.land)?.column(cell)
     }
 
     /// How wide the columns of a square are along its axes, for each metre of
@@ -615,7 +631,7 @@ mod tests {
         let ball = ball();
         let grid = Grid {
             cell: CellSize::Quarter,
-            balls: vec![None, None, None, Some(ball)],
+            balls: BTreeMap::from([(ID, ball)]),
         };
         let of = |key: TileKey, [i, j]: [usize; 2]| Cell {
             land: key.land,

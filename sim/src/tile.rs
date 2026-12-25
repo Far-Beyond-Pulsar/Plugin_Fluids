@@ -40,6 +40,25 @@ impl TileKey {
         [self.x * N as i32, self.y * N as i32]
     }
 
+    pub fn write(self, out: &mut Vec<u8>) {
+        let parts = [self.land.number(), self.x.cast_unsigned(), self.y.cast_unsigned()];
+        parts.iter().for_each(|part| out.extend(part.to_le_bytes()));
+    }
+
+    /// Reads a key and leaves what follows it in `bytes`.
+    pub fn read(bytes: &mut &[u8]) -> Option<Self> {
+        let mut word = || {
+            let (word, rest) = bytes.split_first_chunk()?;
+            *bytes = rest;
+            Some(u32::from_le_bytes(*word))
+        };
+        Some(Self {
+            land: Land::of_number(word()?)?,
+            x: word()?.cast_signed(),
+            y: word()?.cast_signed(),
+        })
+    }
+
     /// The tile's columns.
     pub(crate) fn cells(self) -> impl Iterator<Item = Cell> {
         let area = CellRect {
