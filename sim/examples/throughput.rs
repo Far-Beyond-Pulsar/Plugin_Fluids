@@ -3,7 +3,8 @@
 //! `cargo run --release --example throughput`. Grids of 512 x 512 columns of
 //! 0.25 m, stepped with sleeping off: a dam break over a rough bed; still
 //! water; the same with every third 8 m square over a flooded cave; and the
-//! dam break with two fluids in every column.
+//! dam break with two fluids in every column. Then what it takes to read the
+//! fluid at a point, as what floats does for each of its cells.
 
 use std::time::Instant;
 
@@ -88,9 +89,17 @@ fn measure(name: &str, high: f64, caves: bool, mixed: bool) {
         })
         .fold(f64::INFINITY, f64::min);
     assert!(world.balance().is_empty(), "the amounts are exact");
+    // Points all over it, as what floats asks for them.
+    let points: Vec<_> = (0..100_000u32)
+        .map(|i| [7919, 104_729].map(|prime| f64::from(i.wrapping_mul(prime) % 4096) / 4096.0 * SIDE))
+        .map(|[x, y]| [x, y, 0.2])
+        .collect();
+    let start = Instant::now();
+    let wet = points.iter().filter(|&&point| world.sample(point).is_some()).count();
+    let read = start.elapsed().as_nanos() as f64 / points.len() as f64;
     let rate = (columns * steps) as f64 / seconds / 1.0e6;
     println!(
-        "{name}: {rate:.1} M column-steps/s; 100,000 columns at 30 Hz take {:.1}% of a core ({:?})",
+        "{name}: {rate:.1} M column-steps/s; 100,000 columns at 30 Hz take {:.1}% of a core; {read:.0} ns to read a point ({wet} wet) ({:?})",
         3.0 / rate * 100.0,
         world.stats()
     );
