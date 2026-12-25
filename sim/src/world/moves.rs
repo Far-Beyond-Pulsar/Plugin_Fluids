@@ -127,6 +127,19 @@ impl World {
             .map(|container| container.capacity)
     }
 
+    /// Makes a container hold something else, given from outside.
+    pub fn fill_container(&mut self, id: ContainerId, contents: Contents) {
+        let Some(container) = self.containers.get_mut(id.0 as usize).and_then(Option::as_mut) else {
+            return;
+        };
+        let old = std::mem::replace(&mut container.contents, contents.clone());
+        self.ledger.given.add_all(&contents);
+        for (fluid, amount) in old.parts() {
+            self.ledger.given.add(fluid, -amount);
+        }
+        contents.parts().for_each(|part| self.meet(part.0));
+    }
+
     /// Changes how much a container can hold. One that holds more keeps it,
     /// and takes nothing until it has room again.
     pub fn set_capacity(&mut self, id: ContainerId, capacity: Amount) {

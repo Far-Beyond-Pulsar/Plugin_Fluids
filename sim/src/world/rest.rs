@@ -65,6 +65,7 @@ impl World {
         self.touch();
         for key in &body.squares {
             self.rests.remove(key);
+            self.stirred.insert(*key);
             self.wake_around(*key);
         }
         self.forget(id);
@@ -181,7 +182,9 @@ impl World {
         }
         let units = square.units;
         let per_depth = self.limits.amount_per_depth;
-        self.changed.remove(&key);
+        if self.changed.remove(&key) {
+            self.stirred.insert(key);
+        }
         self.rest_square(key, square.rest.made_so());
         if !endless {
             let amount = Amount(units * per_depth);
@@ -273,6 +276,7 @@ impl World {
             .map_or(fluid, |body| body.contents.main().unwrap_or(body.spec.fluid));
         let mut tile = Tile::on(terrain, self.settings.cell, key, own)?;
         let rest = self.rests.remove(&key).expect("found above");
+        self.stirred.insert(key);
         if rest.as_made {
             self.changed.insert(key);
         }
@@ -365,6 +369,7 @@ impl World {
         // No tile before it at this square had this revision.
         tile.revision = self.touch() << 32;
         let key = tile.key;
+        self.stirred.insert(key);
         for edge in Edge::ALL {
             match self.by_key.get(&key.neighbour(edge)).copied() {
                 Some(other) if matches!(edge, Edge::Left | Edge::Near) => {
@@ -390,6 +395,7 @@ impl World {
     pub(super) fn remove(&mut self, slot: u32) -> Box<Tile> {
         let tile = self.tiles[slot as usize].take().expect("a slot in use");
         self.touch();
+        self.stirred.insert(tile.key);
         self.by_key.remove(&tile.key);
         self.awake.retain(|&awake| awake != slot);
         self.free.push(slot);
@@ -467,8 +473,9 @@ impl World {
             }
             let tile = self.tile_mut(slot);
             tile.awake = false;
-            // It is drawn once more, without its last motion.
+            // It is drawn and told once more, without its last motion.
             tile.revision += 1;
+            let key = tile.key;
             for sheet in &mut tile.sheets {
                 sheet.flow = None;
                 sheet.carried.retain(|carried| carried.depth.iter().any(|&h| h > 0));
@@ -476,6 +483,7 @@ impl World {
             for link in tile.links.iter_mut().chain(tile.edge_links.iter_mut().flatten()) {
                 (link.speed, link.flux) = (0.0, 0);
             }
+            self.stirred.insert(key);
             self.awake.retain(|&awake| awake != slot);
         }
     }
@@ -534,21 +542,27 @@ impl World {
             None => Rest::new(id, &floor, brim),
         };
         rest.made = self.touch();
-        let body = self.bodies[id.0 as usize].as_mut().expect("found by `body_for`");
-        if body.is_bare() || !body.suits(&rest, level) {
-            let squares = body.squares.iter().filter_map(|key| self.rests.get(key));
-            // Borrowed apart: the squares are read while the body is written.
-            let squares: Vec<&Rest> = squares.collect();
-            body.measure(squares.into_iter(), rest.lowest, level);
-        }
+        let body = self.body_mut(id).expect("found by `body_for`");
         if body.is_bare() {
             (body.level, body.checked) = (level, level);
         }
         tile.for_each_fluid(|fluid, units| body.contents.add(fluid, Amount(units * per_depth)));
-        body.cover(tile.key, &rest);
-        body.settle(per_depth);
+        self.cover(id, tile.key, &rest, level);
+        self.body_mut(id).expect("found by `body_for`").settle(per_depth);
         self.rests.insert(tile.key, rest);
         true
+    }
+
+    /// Adds a square's columns to a body that stands at `level`, and measures
+    /// its ground again if it was not measured that deep.
+    pub(super) fn cover(&mut self, id: BodyId, key: TileKey, rest: &Rest, level: i32) {
+        let body = self.bodies[id.0 as usize].as_mut().expect("a body in use");
+        if body.is_bare() || !body.suits(rest, level) {
+            let squares: Vec<TileKey> = body.squares.clone();
+            let squares = squares.iter().filter_map(|key| self.rests.get(key));
+            body.measure(squares, rest.lowest, level);
+        }
+        body.cover(key, rest);
     }
 
     /// A square as its body made it, when that says as much about `floor`, the

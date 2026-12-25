@@ -62,6 +62,24 @@ impl Contents {
         }
     }
 
+    /// `total` of the same mixture.
+    pub fn scaled(&self, total: Amount) -> Self {
+        let of = i128::from(self.total().0);
+        let mut scaled = Self::default();
+        if of <= 0 {
+            return scaled;
+        }
+        let (mut before, mut given) = (0i128, 0i64);
+        for (fluid, amount) in self.parts() {
+            before += i128::from(amount.0);
+            // What all parts up to this one come to: they add up exactly.
+            let up_to = (i128::from(total.0) * before / of) as i64;
+            scaled.add(fluid, Amount(up_to - given));
+            given = up_to;
+        }
+        scaled
+    }
+
     /// Takes `amount`, or everything when there is less, with each fluid in
     /// proportion. The parts add up to what was taken exactly.
     pub fn take(&mut self, amount: Amount) -> Self {
