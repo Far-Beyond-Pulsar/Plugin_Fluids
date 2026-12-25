@@ -104,7 +104,7 @@ impl World {
         }
         self.scratch = scratch;
         self.level_bodies(terrain);
-        self.rest_quiet_tiles();
+        self.rest_quiet_tiles(terrain);
     }
 
     /// Lends one tile out of the world, so that it can read the others.
@@ -118,7 +118,7 @@ impl World {
         self.steps[usize::from(fluid.0)]
     }
 
-    fn surfaces(&mut self, slot: u32) {
+    pub(super) fn surfaces(&mut self, slot: u32) {
         let tile = self.tiles[slot as usize].as_mut().expect("a slot in use");
         for sheet in &mut tile.sheets {
             let step = &self.steps[usize::from(sheet.fluid.0)];
@@ -138,7 +138,7 @@ impl World {
         }
     }
 
-    fn fluxes(&mut self, slot: u32) {
+    pub(super) fn fluxes(&mut self, slot: u32) {
         let tile = self.tiles[slot as usize].as_mut().expect("a slot in use");
         for sheet in &mut tile.sheets {
             let step = &self.steps[usize::from(sheet.fluid.0)];
@@ -146,6 +146,14 @@ impl World {
             kernel::fluxes(step, &sheet.floor, &sheet.ceiling, flow);
             kernel::asked(flow);
         }
+    }
+
+    /// What a tile knows of its neighbours before it finds its fluxes.
+    pub(super) fn far_faces(&mut self, slot: u32) {
+        self.with_tile(slot, |world, tile| {
+            world.fill_halo(tile, true);
+            world.edges(tile, &mut Scratch::default());
+        });
     }
 
     /// Fills a tile's halo: surfaces, depths and the last step's motion.

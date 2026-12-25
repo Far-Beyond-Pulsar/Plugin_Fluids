@@ -10,10 +10,11 @@ mod blocks;
 mod displace;
 mod moves;
 mod rest;
+mod save;
 mod step;
 mod surface;
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 pub use displace::{Hull, HullColumn};
 pub use moves::{ContainerId, End, Place, PortId, Sample};
@@ -23,6 +24,7 @@ use crate::body::{Body, BodyId, Rest};
 use crate::contents::Contents;
 use crate::fluid::{FluidId, Fluids};
 use crate::kernel::{N, Step};
+use crate::saved::SavedTile;
 use crate::terrain::Terrain;
 use crate::tile::{Tile, TileKey};
 use crate::units::{Amount, CellSize, DEPTH_PER_METRE, depth};
@@ -134,6 +136,10 @@ pub struct World {
     ports: Vec<Option<Port>>,
     /// The squares whose tiles have solids in them.
     displaced: Vec<TileKey>,
+    /// Squares a body filled as it was made and does not any more.
+    changed: HashSet<TileKey>,
+    /// Tiles put back whose ground is not known yet.
+    coming: BTreeMap<TileKey, SavedTile>,
     ledger: Ledger,
     /// Whether any two fluids may meet. While not, nothing looks for mixtures.
     mixing: bool,
@@ -185,6 +191,8 @@ impl World {
             containers: Vec::new(),
             ports: Vec::new(),
             displaced: Vec::new(),
+            changed: HashSet::new(),
+            coming: BTreeMap::new(),
             ledger: Ledger::default(),
             mixing: false,
             only: None,
@@ -256,6 +264,9 @@ impl World {
     pub fn balance(&self) -> Contents {
         let mut sum = Contents::default();
         for tile in self.tiles.iter().flatten() {
+            tile.for_each_fluid(|fluid, units| sum.add(fluid, Amount(units * self.limits.amount_per_depth)));
+        }
+        for tile in self.coming.values() {
             tile.for_each_fluid(|fluid, units| sum.add(fluid, Amount(units * self.limits.amount_per_depth)));
         }
         for body in self.bodies.iter().flatten() {

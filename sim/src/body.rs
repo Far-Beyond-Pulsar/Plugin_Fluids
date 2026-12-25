@@ -8,6 +8,7 @@
 use crate::contents::Contents;
 use crate::fluid::FluidId;
 use crate::kernel::{CELLS, Ints, N, at};
+use crate::saved::{Reader, SavedBody, Writer};
 use crate::tile::TileKey;
 use crate::units::{Amount, HEIGHT_LIMIT};
 
@@ -31,6 +32,7 @@ pub struct BodySpec {
 }
 
 /// The columns of a resting body in one tile's square.
+#[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Rest {
     pub body: BodyId,
     /// One bit a column, a row a word.
@@ -44,6 +46,8 @@ pub(crate) struct Rest {
     pub brim: i32,
     /// Unlike that of any square before it.
     pub made: u64,
+    /// It is as its body was made, so the body and the ground say all of it.
+    pub as_made: bool,
 }
 
 impl Rest {
@@ -71,7 +75,58 @@ impl Rest {
             step,
             brim,
             made: 0,
+            as_made: false,
         }
+    }
+
+    pub fn write(&self, out: &mut Writer) {
+        out.count(self.body.0 as usize);
+        self.wet.iter().for_each(|&row| out.word(row));
+        for number in [self.lowest, self.step, self.brim] {
+            out.number(i64::from(number));
+        }
+        for (j, i) in self.columns() {
+            out.byte(self.floors[j][i]);
+        }
+    }
+
+    pub fn read(from: &mut Reader) -> Option<Self> {
+        let body = BodyId(from.count(u32::MAX as usize)? as u32);
+        let mut wet = [0; N];
+        for row in &mut wet {
+            *row = from.word()?;
+        }
+        let mut number = || i32::try_from(from.number()?).ok();
+        let mut rest = Self {
+            body,
+            wet,
+            floors: Box::new([[0; N]; N]),
+            lowest: number()?,
+            step: number()?,
+            brim: number()?,
+            made: 0,
+            as_made: false,
+        };
+        // Every floor it can name is a height.
+        let highest = i64::from(rest.lowest) + 255 * i64::from(rest.step);
+        if rest.step < 1 || rest.lowest < -HEIGHT_LIMIT || highest > i64::from(HEIGHT_LIMIT) + 255 {
+            return None;
+        }
+        for (j, i) in rest.columns().collect::<Vec<_>>() {
+            rest.floors[j][i] = from.byte()?;
+        }
+        Some(rest)
+    }
+
+    /// Notes that it is as its body was made.
+    pub fn made_so(self) -> Self {
+        Self { as_made: true, ..self }
+    }
+
+    /// The row and the place in it of each wet column, from 0.
+    fn columns(&self) -> impl Iterator<Item = (usize, usize)> + use<> {
+        let wet = self.wet;
+        (0..N).flat_map(move |j| (0..N).filter_map(move |i| (wet[j] >> i & 1 == 1).then_some((j, i))))
     }
 
     /// The floor of column `(i, j)` (1 to `N`), when the body fills it.
@@ -101,7 +156,8 @@ const BINS: usize = 512;
 
 /// How many of a body's columns have their floor in each slice of height:
 /// enough to turn an amount into a level in one walk.
-struct Stage {
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct Stage {
     base: i32,
     width: i32,
     count: Vec<u32>,
@@ -139,8 +195,60 @@ impl Stage {
 
     fn remove(&mut self, floor: i32) {
         let slice = self.slice(floor);
-        self.count[slice] -= 1;
+        // Under a body that comes back the ground may have changed: then it is
+        // measured again once all of it is known (`Body::all_back`).
+        self.count[slice] = self.count[slice].saturating_sub(1);
         self.sum[slice] -= i64::from(floor);
+    }
+
+    /// The same columns in slices that suit other heights.
+    fn regrown(&self, lowest: i32, level: i32) -> Self {
+        let mut new = Self::new(lowest.min(self.base), level);
+        for (&count, &sum) in self.count.iter().zip(&self.sum).filter(|(count, _)| **count > 0) {
+            let slice = new.slice(sum.div_euclid(i64::from(count)) as i32);
+            new.count[slice] += count;
+            new.sum[slice] += sum;
+        }
+        new
+    }
+
+    pub fn write(&self, out: &mut Writer) {
+        out.number(i64::from(self.base));
+        out.number(i64::from(self.width));
+        let used = || (0..BINS).filter(|&slice| self.count[slice] > 0);
+        out.count(used().count());
+        let mut before = 0;
+        for slice in used() {
+            out.count(slice - before);
+            out.count(self.count[slice] as usize);
+            out.number(self.sum[slice]);
+            before = slice;
+        }
+    }
+
+    pub fn read(from: &mut Reader) -> Option<Self> {
+        let mut number = || i32::try_from(from.number()?).ok();
+        let (base, width) = (number()?, number()?);
+        if base.abs() > HEIGHT_LIMIT || width < 1 {
+            return None;
+        }
+        let mut stage = Self {
+            base,
+            width,
+            count: vec![0; BINS],
+            sum: vec![0; BINS],
+        };
+        let mut slice = 0;
+        for _ in 0..from.count(BINS)? {
+            slice += from.count(BINS)?;
+            *stage.count.get_mut(slice)? = from.count(u32::MAX as usize)? as u32;
+            let sum = from.number()?;
+            if sum.abs() > i64::from(stage.count[slice]) * i64::from(HEIGHT_LIMIT) {
+                return None;
+            }
+            stage.sum[slice] = sum;
+        }
+        Some(stage)
     }
 
     fn columns(&self) -> u64 {
@@ -192,8 +300,16 @@ pub(crate) struct Body {
     pub found: bool,
     /// Squares whose ground was not known when the body was made.
     pub waiting: Vec<TileKey>,
+    /// Squares of a body put back ([`World::restore`]) whose ground is not
+    /// known yet. What they hold is in `contents` and `stage` already.
+    ///
+    /// [`World::restore`]: crate::World::restore
+    pub coming_back: Vec<TileKey>,
     /// The level when its neighbours were last checked for waking.
     pub checked: i32,
+    /// What its squares held as it was made. `None` for one that was put back,
+    /// or that a square left or joined: it is not as it was made any more.
+    pub as_made: Option<Amount>,
 }
 
 impl Body {
@@ -207,7 +323,67 @@ impl Body {
             squares: Vec::new(),
             found: false,
             waiting: Vec::new(),
+            coming_back: Vec::new(),
             checked: level,
+            as_made: Some(Amount::ZERO),
+        }
+    }
+
+    /// A body as it was saved, without its squares.
+    pub fn saved(saved: SavedBody) -> Self {
+        Self {
+            level: saved.level,
+            checked: saved.level,
+            settled: Some(saved.contents.total()),
+            contents: saved.contents,
+            spec: saved.spec,
+            stage: saved.stage,
+            squares: Vec::new(),
+            found: saved.found,
+            waiting: saved.unfilled,
+            coming_back: Vec::new(),
+            as_made: None,
+        }
+    }
+
+    pub fn save(&self) -> SavedBody {
+        SavedBody {
+            spec: self.spec.clone(),
+            found: self.found,
+            contents: self.contents.clone(),
+            level: self.level,
+            stage: self.stage.clone(),
+            unfilled: self.waiting.clone(),
+        }
+    }
+
+    /// Whether nothing happened to it since it was made.
+    pub fn is_as_made(&self) -> bool {
+        self.as_made == Some(self.contents.total())
+    }
+
+    /// Whether it has no square, nor will have.
+    pub fn is_bare(&self) -> bool {
+        self.squares.is_empty() && self.coming_back.is_empty()
+    }
+
+    /// Puts a square back that is in its measure and its contents already.
+    pub fn put_back(&mut self, key: TileKey) {
+        self.squares.push(key);
+    }
+
+    /// All its squares are back. Over ground that changed meanwhile its
+    /// measure is wrong, and is taken again.
+    pub fn all_back<'a>(&mut self, rests: impl Iterator<Item = &'a Rest>) {
+        let mut stage = Stage {
+            count: vec![0; BINS],
+            sum: vec![0; BINS],
+            ..self.stage
+        };
+        rests.flat_map(Rest::floors).for_each(|floor| stage.add(floor));
+        if stage != self.stage {
+            self.stage = stage;
+            self.settled = None;
         }
     }
 
@@ -219,6 +395,12 @@ impl Body {
 
     /// Starts its measure of the ground over, for all its squares.
     pub fn measure<'a>(&mut self, rests: impl Iterator<Item = &'a Rest> + Clone, lowest: i32, level: i32) {
+        self.settled = None;
+        if !self.coming_back.is_empty() {
+            // Not all its floors are at hand.
+            self.stage = self.stage.regrown(lowest, level);
+            return;
+        }
         let lowest = rests
             .clone()
             .map(|rest| rest.lowest)
@@ -228,7 +410,6 @@ impl Body {
         // Room to deepen, so that a lake that grows is not measured each time.
         self.stage = Stage::new(lowest - (level - lowest).max(1) / 4, level);
         rests.flat_map(Rest::floors).for_each(|floor| self.stage.add(floor));
-        self.settled = None;
     }
 
     /// Adds a square's columns. Their fluid is added to `contents` apart.
@@ -238,6 +419,9 @@ impl Body {
         }
         self.settled = None;
         self.squares.push(key);
+        if !rest.as_made {
+            self.as_made = None;
+        }
     }
 
     pub fn uncover(&mut self, key: TileKey, rest: &Rest) {
@@ -246,6 +430,7 @@ impl Body {
         }
         self.settled = None;
         self.squares.retain(|square| *square != key);
+        self.as_made = None;
     }
 
     /// The columns at rest.
@@ -256,7 +441,7 @@ impl Body {
     /// Finds the level again after the amount or the columns changed.
     pub fn settle(&mut self, amount_per_depth: i64) {
         let total = self.contents.total();
-        if !self.spec.endless && !self.squares.is_empty() && self.settled != Some(total) {
+        if !self.spec.endless && !self.is_bare() && self.settled != Some(total) {
             self.level = self.stage.level(total.0 / amount_per_depth);
             self.settled = Some(total);
         }
