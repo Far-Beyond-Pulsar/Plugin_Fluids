@@ -37,6 +37,28 @@ there flows and what it weighs, caves included. It is
 told in turn what stands in the fluid and makes room for it (`World::displace`):
 the level rises by what a crate pushes aside, and a boat makes waves.
 
+## On planets
+
+A planet is anything that pulls toward its own middle (`pulsar_gravity`) and says
+that it is solid ground all round (`SolidSource::ball`): a voxel planet today. A
+place belongs to the planet that pulls there, and to the level where none does.
+Every component works there as elsewhere: "up" is out of the planet's middle, and
+a Fluid Body's box lies on its ground.
+
+On a planet the fluid is in the planet's own frame (`fluids_component::globes`,
+`sim/KERNEL.md`). So one that flies and turns takes its lakes along, and what
+the water does there is what it would do on a planet that stands still. A Fluid
+Body on a planet that moves has to be a child of it, or the planet leaves it
+behind.
+
+What it lies on is the planet's own ground, and what other sources have standing
+there (`SolidSource::columns_around`). Physics colliders don't follow a parent
+object, so walls of them hold water only on a planet that stands still.
+
+Not in it: the flow a sensor reads is without the planet's own motion; columns
+near an edge of the cube they are laid out on are up to 1.4 times narrower, and a
+flood that starts there runs up to an eighth less far.
+
 ## Running beside the game
 
 A play session has one fluid world while any fluid component is in play, on a
@@ -119,7 +141,7 @@ its whole box, and the ground hides what lies under it (`fluids_component::at_re
 
 Phase F1 (pond and bucket) is built and was tried in the editor on an RTX 3060, in a
 mesh and in a voxel level. Phase F2 (looks right) is built. Phase F3 (whole world) is in progress: fluids are
-saved with a game, and players see the server's. Not yet: seas and planets.
+saved with a game, players see the server's, and planets have them. Not yet: seas.
 
 | Crate | Path | What |
 |---|---|---|
