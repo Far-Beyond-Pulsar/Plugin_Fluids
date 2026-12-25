@@ -11,7 +11,7 @@ use crate::fluid::FluidId;
 use crate::kernel::{Flow, N, at};
 use crate::saved::{COLUMNS, Kind, Motion, Saved, SavedBody, SavedLayer, SavedSquare, SavedTile};
 use crate::terrain::Terrain;
-use crate::tile::{Tile, TileKey};
+use crate::tile::{Around, Tile, TileKey};
 use crate::units::Amount;
 
 /// The place of a column of a square in a sheet.
@@ -144,30 +144,41 @@ impl World {
                 }
             }
             self.changed.insert(key);
+            self.stirred.insert(key);
         }
         self.ledger.given.add_all(&given);
         self.come_back(None, terrain);
         ids
     }
 
-    /// Finds again what tiles in motion know from the last step, and from
-    /// each other: the next step carries motion by it.
-    fn run_on(&mut self) {
-        let awake = self.awake.clone();
-        for &slot in &awake {
+    /// Finds again what tiles that were put here in motion know from the last
+    /// step, and from the tiles beside them: the next step carries motion by it.
+    pub(super) fn run_on(&mut self, slots: &[u32]) {
+        for &slot in slots {
             self.surfaces(slot);
-            for sheet in &mut self.tile_mut(slot).sheets {
-                let flow = sheet.flow_mut();
-                (flow.next_vx, flow.next_vy) = (flow.vx.clone(), flow.vy.clone());
+            let beside = self.tile(slot).around;
+            let beside = beside.into_iter().filter_map(|around| match around {
+                Around::Tile(beside) => Some(beside),
+                Around::Ground => None,
+            });
+            // Between steps the new speeds are room for the next ones.
+            for slot in beside.chain([slot]) {
+                for sheet in &mut self.tile_mut(slot).sheets {
+                    if let Some(flow) = &mut sheet.flow {
+                        flow.next_vx.clone_from(&flow.vx);
+                        flow.next_vy.clone_from(&flow.vy);
+                    }
+                }
             }
         }
-        for &slot in &awake {
+        for &slot in slots {
             self.far_faces(slot);
         }
-        for &slot in &awake {
+        for &slot in slots {
             for sheet in &mut self.tile_mut(slot).sheets {
                 let flow = sheet.flow_mut();
-                (flow.vx, flow.vy) = (flow.next_vx.clone(), flow.next_vy.clone());
+                flow.vx.clone_from(&flow.next_vx);
+                flow.vy.clone_from(&flow.next_vy);
             }
             self.fluxes(slot);
         }
@@ -198,6 +209,7 @@ impl World {
                         let mut rest = rest.made_so();
                         rest.made = self.touch();
                         self.changed.remove(&key);
+                        self.stirred.insert(key);
                         self.rests.insert(key, rest);
                         self.body_mut(id).expect("in use").put_back(key);
                         back.insert(key);
@@ -221,7 +233,7 @@ impl World {
                 self.enter(key, spec.fluid, terrain);
             }
         }
-        let mut moves = false;
+        let mut moves = Vec::new();
         let due: Vec<TileKey> = self.coming.keys().filter(|key| within(key)).copied().collect();
         for key in due {
             let base = self.coming[&key].layers.first().map_or(FluidId(0), |layer| layer.fluid);
@@ -231,19 +243,17 @@ impl World {
             }
             if let Some(tile) = Tile::on(terrain, self.settings.cell, key, base) {
                 let saved = self.coming.remove(&key).expect("one that is due");
-                moves |= saved.awake;
-                self.put_tile(tile, saved);
+                moves.extend(self.put_tile(tile, saved));
                 back.insert(key);
             }
         }
-        if moves {
-            self.run_on();
-        }
+        self.run_on(&moves);
         back
     }
 
     /// Fills a tile over the ground as it is now with what a saved one held.
-    fn put_tile(&mut self, mut tile: Tile, saved: SavedTile) {
+    /// Returns its slot when it moves: then [`Self::run_on`] comes next.
+    pub(super) fn put_tile(&mut self, mut tile: Tile, saved: SavedTile) -> Option<u32> {
         let key = tile.key;
         tile.home = saved.home;
         for sheet in &mut tile.sheets {
@@ -272,10 +282,11 @@ impl World {
         if awake {
             self.awake.push(slot);
         }
+        awake.then_some(slot)
     }
 }
 
-fn save_tile(tile: &Tile) -> SavedTile {
+pub(super) fn save_tile(tile: &Tile) -> SavedTile {
     let layers = tile.sheets.iter().map(|sheet| {
         let mut layer = SavedLayer::new(sheet.fluid);
         layer.motion = sheet.flow.as_ref().map(|flow| {

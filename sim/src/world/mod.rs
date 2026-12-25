@@ -8,6 +8,7 @@
 
 mod blocks;
 mod displace;
+mod follow;
 mod moves;
 mod rest;
 mod save;
@@ -138,6 +139,9 @@ pub struct World {
     displaced: Vec<TileKey>,
     /// Squares a body filled as it was made and does not any more.
     changed: HashSet<TileKey>,
+    /// Squares that are no longer what they were when [`World::stirred`] was
+    /// last asked. Those in motion are not in it.
+    stirred: HashSet<TileKey>,
     /// Tiles put back whose ground is not known yet.
     coming: BTreeMap<TileKey, SavedTile>,
     ledger: Ledger,
@@ -192,6 +196,7 @@ impl World {
             ports: Vec::new(),
             displaced: Vec::new(),
             changed: HashSet::new(),
+            stirred: HashSet::new(),
             coming: BTreeMap::new(),
             ledger: Ledger::default(),
             mixing: false,
@@ -329,6 +334,12 @@ impl World {
 
     pub fn tile_at(&self, key: TileKey) -> Option<TileView<'_>> {
         self.by_key.get(&key).map(|&slot| TileView { tile: self.tile(slot) })
+    }
+
+    /// Every body there is.
+    pub fn bodies(&self) -> impl Iterator<Item = BodyId> + '_ {
+        let bodies = self.bodies.iter().enumerate();
+        bodies.filter_map(|(id, body)| body.as_ref().map(|_| BodyId(id as u32)))
     }
 
     /// What a body was made from.

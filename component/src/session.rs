@@ -12,6 +12,7 @@ use editor_task_queue::{ServiceDescription, ServiceHandle, ThreadRole};
 use fluids_sim::{Place, Style};
 use glam::DVec3;
 use helio_water_api::LiveSurface;
+use pulsar_class::replication::has_authority;
 use pulsar_component_lifecycle::{ActorCx, SessionKind, SessionScope, WorldActor};
 use pulsar_scene_model::hierarchy_transform::world_matrix_of;
 use pulsar_scene_model::world_ext::SceneWorldExt;
@@ -302,6 +303,7 @@ fn begin<T: InFluid>(world: &mut World, cx: &mut ActorCx<'_>, instance: Entity) 
         Style::Smooth
     };
     let session = cx.session().get_or_insert_with(|| FluidSession::start(kind, style));
+    session.shared.follow(!has_authority(world));
     world.insert(instance, FluidLink(session.shared.clone()));
     let mut member = Member {
         instance,
@@ -368,6 +370,7 @@ pub fn step(ctx: &mut SystemContext<'_>) {
     };
     session.settle(ctx.world);
     let world: &World = ctx.world;
+    session.shared.follow(!has_authority(world));
     let sources = pulsar_solids::sources(world);
     if !ground::same(&sources, &session.sources) {
         session.sources.clone_from(&sources);

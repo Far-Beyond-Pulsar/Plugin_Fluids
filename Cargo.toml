@@ -23,6 +23,7 @@ pulsar_plugins = { workspace = true }
 fluids_component = { workspace = true }
 # The engine seams the plugin registers into.
 engine_backend = { path = "../../../crates/core/engine_backend", default-features = false }
+pulsar_class = { workspace = true }
 pulsar_world_registry = { workspace = true }
 pulsar_liquids = { workspace = true }
 inventory = { workspace = true }

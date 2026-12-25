@@ -8,7 +8,7 @@
 use crate::contents::Contents;
 use crate::fluid::FluidId;
 use crate::kernel::{CELLS, Ints, N, at};
-use crate::saved::{Reader, SavedBody, Writer};
+use crate::saved::{Reader, SavedBody, Standing, Writer};
 use crate::tile::TileKey;
 use crate::units::{Amount, HEIGHT_LIMIT};
 
@@ -255,6 +255,22 @@ impl Stage {
         self.count.iter().map(|&c| u64::from(c)).sum()
     }
 
+    /// The depth units the columns hold below a level: [`Self::level`] the
+    /// other way round.
+    fn below(&self, level: i32) -> i64 {
+        let slices = self.count.iter().zip(&self.sum).filter(|(count, _)| **count > 0);
+        slices
+            .map(|(&count, &sum)| {
+                let mean = sum.div_euclid(i64::from(count));
+                if i64::from(level) > mean {
+                    i64::from(count) * i64::from(level) - sum
+                } else {
+                    0
+                }
+            })
+            .sum()
+    }
+
     /// The level at which the columns hold `depth` units in all. A slice
     /// fills as if its columns had their mean floor.
     fn level(&self, depth: i64) -> i32 {
@@ -445,6 +461,25 @@ impl Body {
             self.level = self.stage.level(total.0 / amount_per_depth);
             self.settled = Some(total);
         }
+    }
+
+    pub fn standing(&self) -> Standing {
+        Standing {
+            spec: self.spec.clone(),
+            found: self.found,
+            level: self.level,
+            contents: self.contents.clone(),
+        }
+    }
+
+    /// Holds what its squares do below its level, of a mixture.
+    pub fn hold_to_level(&mut self, mixture: &Contents, amount_per_depth: i64) {
+        let total = Amount(self.stage.below(self.level) * amount_per_depth);
+        self.contents = mixture.scaled(total);
+        if self.contents.is_empty() {
+            self.contents = Contents::of(self.spec.fluid, total);
+        }
+        self.settled = Some(total);
     }
 
     /// Takes the level the body was made with as the one its amount stands at,

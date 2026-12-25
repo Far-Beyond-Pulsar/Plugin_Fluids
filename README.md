@@ -64,6 +64,28 @@ that the level has elsewhere by then, or with another size, is full again.
 It is a frame or two after the level before the water is there, when physics
 has made the ground it lies on.
 
+## With other players
+
+In a multiplayer game the server decides where the fluid is and what is in a
+container, and every player sees the same, also one who joins later. Fluid moves
+where an event runs on the server; a method that moves it fails on a player's
+machine.
+
+Every machine simulates all of it, so it runs as smoothly for a player as for
+the server. The server only says how its own stands
+(`fluids_component::online`), a square of 32 x 32 columns or a body at a time:
+one that changed for the first time or came to rest at once, one that goes on
+moving again every half second, or as often as 64 KB a second to each player
+allow. A player's machine takes that in where it shows, and puts back what moved
+there and not on the server. A lake nobody touched is never spoken of.
+
+With 88 squares in motion, 22,500 m2 of flood, a player who heard of the dam
+break 4 steps late had the same surface 20 seconds later within 8 mm.
+
+What fluid lies on must be the same for everyone: a wall that comes down needs a
+Replication component. A server that has one zone of a larger world tells of no
+fluid yet.
+
 ## Drawing it
 
 After its steps the fluid thread makes triangles of the surface, a few for
@@ -97,8 +119,7 @@ its whole box, and the ground hides what lies under it (`fluids_component::at_re
 
 Phase F1 (pond and bucket) is built and was tried in the editor on an RTX 3060, in a
 mesh and in a voxel level. Phase F2 (looks right) is built. Phase F3 (whole world) is in progress: fluids are
-saved with a game. Not yet: players on other machines see their own water, and
-not the server's; seas and planets.
+saved with a game, and players see the server's. Not yet: seas and planets.
 
 | Crate | Path | What |
 |---|---|---|
@@ -117,5 +138,6 @@ cargo run --release -p fluids_sim --example surface        what the triangles co
 just test-crate fluids_plugin
 cargo test -p installed_plugins --test fluids          with physics and a Blueprint
 cargo test -p installed_plugins --test fluids_saved    saved games, levels left, a kept world
+cargo test -p installed_plugins --test fluids_online   a server and its players, one who joins late
 cargo test -p installed_plugins --test fluids_render   the picture, on any GPU
 ```

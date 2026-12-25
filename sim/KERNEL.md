@@ -142,6 +142,24 @@ as far.
   0.16 mm on average, and ends within 0.02 mm of it (`tests/save.rs`).
 - Bytes that are not a saved world are refused (`None`), and never a panic.
 
+## Following another world
+
+A player's world steps by itself and is put right by what the server's is
+(`world/follow.rs`).
+
+- `World::stirred` names the squares that may have changed since the last call,
+  and those in motion. It costs what moves.
+- `World::put_squares` makes squares what they are there, and `World::stand`
+  brings a body to its level there. A body then holds what its own squares do
+  below that level, so its amount and its level always agree. What that adds or
+  takes is entered as given: the balance stays zero.
+- A square put in motion goes on from its speeds and from the tiles beside it,
+  as after `restore`. Neither call wakes anything: what moves there is told too.
+- `World::off` says how far a square is from what it is there, in metres.
+- One that comes late is at once the same, 3 cm off at most two seconds after a
+  dam break it is told nothing more of, and the same to a millimetre once the
+  water rests (`tests/follow.rs`).
+
 ## Measured
 
 `cargo run --release --example throughput`, one thread of a 2.3 GHz Xeon cloud
@@ -157,6 +175,8 @@ before (foam in every step, and mixed fluxes split column by column):
 
 For a saved game a moving square takes 11 us to copy and 9 us to write, as 5.4 kB;
 with two fluids in every column 13 us to write, as 8.7 kB (25 December 2026).
+To take one in that another world tells of takes 0.11 ms, most of it to read the
+ground again; 0.15 ms over a flooded cave.
 
 Other work on the machine slows single runs by up to a third.
 

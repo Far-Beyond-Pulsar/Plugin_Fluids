@@ -5,7 +5,8 @@
 //! water; the same with every third 8 m square over a flooded cave; and the
 //! dam break with two fluids in every column. Then what it takes to read the
 //! fluid at a point, as what floats does for each of its cells, and to copy all
-//! of it for a saved game and write that down.
+//! of it for a saved game and write that down, and to take it in where another
+//! machine says so.
 
 use std::time::Instant;
 
@@ -117,6 +118,13 @@ fn measure(name: &str, high: f64, caves: bool, mixed: bool) {
         copied.as_secs_f64() * 1.0e6 / squares as f64,
         (start.elapsed() - copied).as_secs_f64() * 1.0e6 / squares as f64,
         bytes.len() / squares
+    );
+    let start = Instant::now();
+    let told = saved.squares.into_iter().map(|(key, square)| (key, Some(square)));
+    world.put_squares(told, &ground);
+    println!(
+        "    told to a player: a square in {:.1} us to take in",
+        start.elapsed().as_secs_f64() * 1.0e6 / squares as f64
     );
 }
 

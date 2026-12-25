@@ -6,8 +6,9 @@ use engine_backend::scene::{ClassSpec, ComponentsBuilder};
 use fluids_component::at_rest::BodiesAtRest;
 use fluids_component::{
     FluidBodyComponent, FluidContainerComponent, FluidPortComponent, FluidSensorComponent, FluidStateComponent, events,
-    session,
+    online, session,
 };
+use pulsar_class::replication::ReplicatedStateRegistration;
 use pulsar_world_registry::{
     ComponentEventRegistration, Presentation, SceneSubsystemRegistration, System, systems::COMPONENTS,
 };
@@ -86,6 +87,14 @@ pub(crate) fn build(p: &mut pulsar_plugins::PluginBuilder) {
         origin: p.origin(),
         name: "fluids.state",
         before_save: session::before_save,
+    });
+
+    // Players see the server's water.
+    p.add(ReplicatedStateRegistration {
+        origin: p.origin(),
+        name: "fluids.world",
+        news: online::news,
+        hear: online::hear,
     });
 }
 

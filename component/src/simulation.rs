@@ -8,7 +8,8 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::time::Instant;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 
 use editor_task_queue::TaskContext;
 use fluids_sim::{
@@ -23,6 +24,7 @@ use crate::ground::{Ground, Source};
 use crate::hulls::hull;
 use crate::kept::{self, Part, State};
 use crate::liquids::Squares;
+use crate::online::{Follower, Heard, Teller};
 use crate::picture::{Painter, Picture};
 
 /// Events kept for a game that does not collect them.
@@ -33,6 +35,9 @@ const SURFACED: f64 = 0.02;
 /// Metres a saved body may be off its component and still be its own: a place
 /// is worked out again when the level loads.
 const SAME_PLACE: f64 = 1.0e-3;
+/// How long the game's thread waits for a step before it leaves what players
+/// are to be told for the next time.
+const PATIENCE: Duration = Duration::from_micros(300);
 /// Failures after which the fluid stays still.
 const MOST_FAILURES: u32 = 3;
 
@@ -118,6 +123,8 @@ pub struct Simulation {
     /// Times the world was made again: its revisions start over.
     rebuilt: u32,
     failures: u32,
+    /// How the server's fluid is, on a player's machine.
+    follower: Follower,
 }
 
 impl Default for Simulation {
@@ -133,6 +140,7 @@ impl Default for Simulation {
             broken: false,
             rebuilt: 0,
             failures: 0,
+            follower: Follower::default(),
         }
     }
 }
@@ -141,7 +149,7 @@ fn new_world() -> World {
     World::new(Settings::default(), crate::fluids::all())
 }
 
-fn is_same(a: &BodySpec, b: &BodySpec) -> bool {
+pub(crate) fn is_same(a: &BodySpec, b: &BodySpec) -> bool {
     let metres = |spec: &BodySpec| {
         [
             spec.min[0],
@@ -289,6 +297,19 @@ impl Simulation {
     fn step(&mut self, seconds: f64) {
         self.world.displace(&self.hulls, &self.ground);
         self.world.advance(seconds, &self.ground);
+        self.follower.look(&mut self.world, &self.ground);
+    }
+
+    /// Takes in what the server said of its fluid.
+    fn hear(&mut self, heard: Vec<Heard>) {
+        for heard in &heard {
+            if let Heard::Container(id, holds) = heard
+                && let Some((_, _, Placed::Container(container))) = self.things.get(&id.bits())
+            {
+                self.world.fill_container(*container, holds.clone());
+            }
+        }
+        self.follower.hear(&mut self.world, &self.ground, heard);
     }
 
     /// Makes the fluid world again, as it was `saved` or with its bodies full
@@ -310,6 +331,7 @@ impl Simulation {
             self.place(id, thing, holds);
         }
         self.connect();
+        self.follower.start_over(&mut self.world, &self.ground);
         self.broken = false;
         self.rebuilt += 1;
     }
@@ -375,6 +397,8 @@ struct Inbox {
     changes: Vec<(Entity, Option<Thing>)>,
     sources: Option<Vec<Source>>,
     solids: Option<Vec<Solid>>,
+    /// What the server said.
+    heard: Vec<Heard>,
     /// Game time not simulated yet, in seconds.
     seconds: f64,
     /// All the game time there was.
@@ -402,6 +426,10 @@ pub struct Shared {
     /// Frames the fluid thread is done with.
     done: Mutex<u64>,
     finished: Condvar,
+    /// What the players of this server were told. Taken before `simulation`.
+    teller: Mutex<Teller>,
+    /// Another machine decides where fluid goes, and this one shows it.
+    follows: AtomicBool,
 }
 
 impl Shared {
@@ -469,7 +497,7 @@ impl Shared {
         if simulation.failures >= MOST_FAILURES {
             return None;
         }
-        let (saved, all_placed, changes, sources, solids) = {
+        let (saved, all_placed, changes, sources, solids, heard) = {
             let mut inbox = self.inbox.lock();
             (
                 inbox.saved.take(),
@@ -477,6 +505,7 @@ impl Shared {
                 std::mem::take(&mut inbox.changes),
                 inbox.sources.take(),
                 inbox.solids.take(),
+                std::mem::take(&mut inbox.heard),
             )
         };
         let result = catch_unwind(AssertUnwindSafe(|| {
@@ -488,6 +517,9 @@ impl Shared {
                 for body in std::mem::take(&mut simulation.unclaimed) {
                     simulation.world.remove_body(body);
                 }
+            }
+            if !heard.is_empty() {
+                simulation.hear(heard);
             }
             if let Some(solids) = solids {
                 let cell = simulation.world.settings().cell.metres();
@@ -525,6 +557,46 @@ impl Shared {
         result
     }
 
+    /// Says what players do not know of it. While a step has the world, that
+    /// waits for the next time.
+    pub(crate) fn tell(&self, scene: &pulsar_scenedb::World, anew: bool, say: &mut dyn FnMut(u64, Vec<u8>)) {
+        let mut teller = self.teller.lock();
+        if anew {
+            teller.start_over();
+        }
+        let Some(mut simulation) = self.simulation.try_lock_for(PATIENCE) else {
+            return;
+        };
+        let Simulation {
+            world, rebuilt, broken, ..
+        } = &mut *simulation;
+        if *broken {
+            return;
+        }
+        teller.tell(world, *rebuilt, say);
+        MutexGuard::unlock_fair(simulation);
+        teller.tell_containers(scene, self, say);
+    }
+
+    /// Takes in what the server said, before the next step.
+    pub(crate) fn hear(&self, heard: Heard) {
+        self.inbox.lock().heard.push(heard);
+    }
+
+    /// Says whether this machine only shows what a server decides: scripts
+    /// move no fluid here.
+    pub(crate) fn follow(&self, follows: bool) {
+        self.follows.store(follows, Ordering::Relaxed);
+    }
+
+    /// What a container held after the last step.
+    pub(crate) fn contents(&self, id: Entity) -> Option<Contents> {
+        match self.readings.lock().get(&id)? {
+            Reading::Container { contents, .. } => Some(contents.clone()),
+            Reading::Sensor(_) => None,
+        }
+    }
+
     pub(crate) fn squares<R>(&self, read: impl FnOnce(&Squares) -> R) -> R {
         read(&self.squares.read())
     }
@@ -541,8 +613,11 @@ impl Shared {
     }
 
     /// Moves up to `amount` and returns what moved. An error when an end is
-    /// not there.
+    /// not there, and on a player's machine: the server moves fluid.
     pub fn transfer(&self, from: Point, to: Point, amount: Amount) -> Result<Contents, String> {
+        if self.follows.load(Ordering::Relaxed) {
+            return Err("only the server moves fluid: do it in an event that runs on the server".into());
+        }
         self.with(|simulation| {
             let missing = || "there is no fluid container there".to_string();
             let from = simulation.end(from).ok_or_else(missing)?;
@@ -593,6 +668,7 @@ impl Shared {
         self.with(|simulation| {
             simulation.ground = Ground::default();
             simulation.hulls.clear();
+            simulation.follower = Follower::default();
             simulation.rebuild(None);
         });
     }

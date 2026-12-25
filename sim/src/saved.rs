@@ -17,7 +17,7 @@ use crate::contents::Contents;
 use crate::fluid::FluidId;
 use crate::kernel::N;
 use crate::tile::TileKey;
-use crate::units::{Amount, CellSize, HEIGHT_LIMIT};
+use crate::units::{Amount, CellSize, HEIGHT_LIMIT, metres};
 
 /// The columns of a square.
 pub(crate) const COLUMNS: usize = N * N;
@@ -53,6 +53,16 @@ pub struct SavedBody {
     pub(crate) stage: Stage,
     /// The squares it never filled, for their ground was not known.
     pub(crate) unfilled: Vec<TileKey>,
+}
+
+/// How a body stands: what it is, and its level, without its squares.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Standing {
+    pub spec: BodySpec,
+    /// It came from fluid that settled, and nobody made it.
+    pub found: bool,
+    pub(crate) level: i32,
+    pub(crate) contents: Contents,
 }
 
 /// What a square of the world holds.
@@ -174,6 +184,20 @@ impl SavedSquare {
             Kind::Dry => None,
             Kind::Rest(rest) => Some(rest.body),
             Kind::Tile(tile) => tile.home,
+        }
+    }
+
+    /// Whether it was in motion.
+    pub fn moves(&self) -> bool {
+        matches!(&self.0, Kind::Tile(tile) if tile.awake)
+    }
+
+    /// Gives it to a body of another world, in place of the one it had.
+    pub fn keep_in(&mut self, id: BodyId) {
+        match &mut self.0 {
+            Kind::Dry => {}
+            Kind::Rest(rest) => rest.body = id,
+            Kind::Tile(tile) => tile.home = Some(id),
         }
     }
 
@@ -341,6 +365,15 @@ impl SavedBody {
         &self.contents
     }
 
+    fn standing(&self) -> Standing {
+        Standing {
+            spec: self.spec.clone(),
+            found: self.found,
+            level: self.level,
+            contents: self.contents.clone(),
+        }
+    }
+
     /// See [`SavedSquare::rename`].
     pub fn rename(&mut self, name: impl Fn(FluidId) -> FluidId) {
         self.spec.fluid = name(self.spec.fluid);
@@ -349,6 +382,62 @@ impl SavedBody {
             contents.add(name(fluid), amount);
         }
         self.contents = contents;
+    }
+
+    pub fn write(&self, out: &mut Vec<u8>) {
+        self.standing().write(out);
+        let mut out = Writer(out);
+        self.stage.write(&mut out);
+        out.count(self.unfilled.len());
+        for key in &self.unfilled {
+            out.number(i64::from(key.x));
+            out.number(i64::from(key.y));
+        }
+    }
+
+    /// Reads a body and leaves what follows it in `bytes`. None when they are
+    /// not one.
+    pub fn read(bytes: &mut &[u8]) -> Option<Self> {
+        let Standing {
+            spec,
+            found,
+            level,
+            contents,
+        } = Standing::read(bytes)?;
+        let mut from = Reader(bytes);
+        let stage = Stage::read(&mut from)?;
+        let unfilled = (0..from.count(from.0.len())?)
+            .map(|_| {
+                let mut index = || i32::try_from(from.number()?).ok();
+                Some(TileKey {
+                    x: index()?,
+                    y: index()?,
+                })
+            })
+            .collect::<Option<_>>()?;
+        Some(Self {
+            spec,
+            found,
+            contents,
+            level,
+            stage,
+            unfilled,
+        })
+    }
+}
+
+impl Standing {
+    /// Metres its level is from another's.
+    pub fn off(&self, other: &Self) -> f64 {
+        metres((self.level - other.level).abs())
+    }
+
+    /// Whether it is of the same fluids as another, whatever the amounts.
+    pub fn is_alike(&self, other: &Self) -> bool {
+        self.contents
+            .parts()
+            .map(|part| part.0)
+            .eq(other.contents.parts().map(|part| part.0))
     }
 
     pub fn write(&self, out: &mut Vec<u8>) {
@@ -365,16 +454,10 @@ impl SavedBody {
             out.count(usize::from(fluid.0));
             out.number(amount.0);
         }
-        self.stage.write(&mut out);
-        out.count(self.unfilled.len());
-        for key in &self.unfilled {
-            out.number(i64::from(key.x));
-            out.number(i64::from(key.y));
-        }
     }
 
-    /// Reads a body and leaves what follows it in `bytes`. None when they are
-    /// not one.
+    /// Reads one and leaves what follows it in `bytes`. None when they are not
+    /// one.
     pub fn read(bytes: &mut &[u8]) -> Option<Self> {
         let mut from = Reader(bytes);
         let flags = from.byte()?;
@@ -408,23 +491,11 @@ impl SavedBody {
             }
             contents.add(fluid, amount);
         }
-        let stage = Stage::read(&mut from)?;
-        let unfilled = (0..from.count(from.0.len())?)
-            .map(|_| {
-                let mut index = || i32::try_from(from.number()?).ok();
-                Some(TileKey {
-                    x: index()?,
-                    y: index()?,
-                })
-            })
-            .collect::<Option<_>>()?;
         (level.abs() <= HEIGHT_LIMIT).then_some(Self {
             spec,
             found: flags & 1 != 0,
-            contents,
             level,
-            stage,
-            unfilled,
+            contents,
         })
     }
 }
