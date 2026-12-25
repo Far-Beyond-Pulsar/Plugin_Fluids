@@ -4,10 +4,11 @@
 //! - [`body`], [`port`], [`container`], [`sensor`]: what a level is built
 //!   from and what scripts call.
 //! - [`session`]: the game thread's side. A play session has one fluid world
-//!   while any fluid component is in play; each frame it hands over what
+//!   while any fluid component or sea is in play; each frame it hands over what
 //!   changed.
 //! - [`simulation`]: the fluid world with everything the level put in it, on
 //!   its own thread and clock.
+//! - `seas`: the seas that others put in the level, which it takes over.
 //! - [`globes`]: the planets of the level, where fluid goes all the way round.
 //! - [`ground`]: what is solid in the level, as that world asks for it.
 //! - [`liquids`]: the fluid as whatever floats or swims asks for it.
@@ -33,6 +34,7 @@ pub mod liquids;
 pub mod online;
 pub mod picture;
 pub mod port;
+mod seas;
 pub mod sensor;
 pub mod session;
 pub mod simulation;

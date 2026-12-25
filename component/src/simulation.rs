@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 use editor_task_queue::TaskContext;
 use fluids_sim::{
     Amount, Area, Ball, BallId, BodyId, BodySpec, ContainerId, Contents, End, FluidId, Hull, Place, PortId, Saved,
-    Settings, Spot, Style, World,
+    Settings, Spot, Style, Supply, World,
 };
 use glam::Vec3;
 use parking_lot::{Condvar, Mutex, MutexGuard, RwLock};
@@ -23,10 +23,10 @@ use pulsar_liquids::Solid;
 use pulsar_scenedb::Entity;
 
 use crate::globes::Globes;
-use crate::ground::{Ground, Source};
+use crate::ground::{Change, Ground, Source};
 use crate::hulls::hull;
 use crate::kept::{self, Part, State};
-use crate::liquids::Squares;
+use crate::liquids::{Sea, Squares};
 use crate::online::{Follower, Heard, Teller};
 use crate::picture::{Painter, Picture};
 
@@ -213,7 +213,8 @@ pub(crate) fn is_same<'a>(a: &BodySpec, b: &BodySpec, ball: impl FnOnce(BallId) 
         ) => {
             // The ways are of unit length: what they reach is metres.
             let far = ball(*on).map_or(1.0, |ball| ball.radius);
-            let long = half[0].max(half[1]);
+            // All the way round is no farther than round.
+            let long = half[0].max(half[1]).min(far * std::f64::consts::PI);
             let reach = |way: &[f64; 3], metres: f64| way.map(|part| part * metres);
             on == other
                 && all_near(&reach(middle, far), &reach(there, far))
@@ -222,7 +223,7 @@ pub(crate) fn is_same<'a>(a: &BodySpec, b: &BodySpec, ball: impl FnOnce(BallId) 
         }
         _ => false,
     };
-    (a.fluid, a.endless) == (b.fluid, b.endless) && same_area && all_near(&[a.bottom, a.level], &[b.bottom, b.level])
+    (a.fluid, a.supply) == (b.fluid, b.supply) && same_area && all_near(&[a.bottom, a.level], &[b.bottom, b.level])
 }
 
 impl Simulation {
@@ -242,8 +243,11 @@ impl Simulation {
         if sources.is_some() || globes.is_some() {
             self.ground.set(sources, globes);
         }
-        for area in self.ground.changes(self.world.settings().cell) {
-            self.world.terrain_changed(&area, &self.ground);
+        for Change { area, heights } in self.ground.changes(self.world.settings().cell) {
+            match heights {
+                Some(heights) => self.world.dug(&area, heights, &self.ground),
+                None => self.world.terrain_changed(&area, &self.ground),
+            }
         }
         if changes.is_empty() {
             return;
@@ -458,6 +462,18 @@ impl Simulation {
     /// changed.
     pub(crate) fn parts(&self, before: &BTreeMap<Part, State>) -> BTreeMap<Part, State> {
         kept::parts(&self.world, self.rebuilt, before)
+    }
+
+    /// The seas in the world.
+    fn seas(&self) -> impl Iterator<Item = Sea> {
+        self.things.values().filter_map(|(object, thing, _)| match thing {
+            Thing::Body(spec) if spec.supply == Supply::Sea => Some(Sea {
+                object: *object,
+                ball: spec.area.ball(),
+                level: spec.level,
+            }),
+            _ => None,
+        })
     }
 
     /// Tells what containers hold and sensors see.
@@ -741,7 +757,12 @@ impl Shared {
     fn survey(&self) {
         let now = {
             let simulation = self.simulation.lock();
-            self.squares.read().since(simulation.rebuilt, &simulation.world)
+            let squares = self.squares.read();
+            if simulation.failures >= MOST_FAILURES {
+                Some(Squares::default())
+            } else {
+                squares.since(simulation.rebuilt, &simulation.world, simulation.seas())
+            }
         };
         if let Some(now) = now {
             *self.squares.write() = now;
@@ -849,5 +870,32 @@ pub fn run(shared: &Shared, draws: bool, ctx: &TaskContext) {
         *shared.done.lock() = frames;
         shared.finished.notify_all();
         ctx.tick(started.elapsed());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// One that is not would be made again every frame.
+    #[test]
+    fn a_sea_is_the_same_as_itself() {
+        let id = BallId(3);
+        let ball = Ball::new(1000.0, 9.81, Settings::default().cell);
+        for area in [Area::PLANE, Area::whole(id)] {
+            let sea = BodySpec {
+                fluid: FluidId(0),
+                area,
+                bottom: -100.0,
+                level: 0.0,
+                supply: Supply::Sea,
+            };
+            let higher = BodySpec {
+                level: 0.1,
+                ..sea.clone()
+            };
+            assert!(is_same(&sea, &sea.clone(), |_| Some(&ball)));
+            assert!(!is_same(&sea, &higher, |_| Some(&ball)));
+        }
     }
 }

@@ -14,7 +14,7 @@ use helio_water_api::LiveSurface;
 use pulsar_component_lifecycle::SessionKind;
 use pulsar_events::gamma::{Channel, SubscribeOptions};
 use pulsar_events::{EventHub, FlushPoint};
-use pulsar_liquids::{Liquid, Liquids};
+use pulsar_liquids::{Liquid, Liquids, LiquidsRegistration, Pool, SolidPart, Surface};
 use pulsar_scene_model::attachments::{self, NewInstance};
 use pulsar_scene_model::hierarchy_transform::world_matrix_of;
 use pulsar_scene_model::world_ext::SceneWorldExt;
@@ -89,6 +89,39 @@ fn plateau(x: f64, z: f64, dug: f64) -> f64 {
     }
 }
 
+/// The sea of a level: water without end at this height, as another plugin has
+/// it.
+struct SeaHere(f64);
+
+inventory::submit! {
+    LiquidsRegistration {
+        origin: env!("CARGO_PKG_NAME"),
+        name: "test.sea",
+        liquids: |world, out| {
+            out.still.extend(world.query::<&SeaHere>().map(|(object, sea)| Pool {
+                object,
+                liquid: Liquid::named("water"),
+                surface: Surface::Flat(sea.0),
+                basin: None,
+                flow: DVec3::ZERO,
+                density: 1000.0,
+            }));
+        },
+    }
+}
+
+/// A sea bed at -6 m and land at 1 m from x = 20, with a channel in it at -3 m
+/// or, when that is dug at 52, a pit.
+fn coast(x: f64, z: f64, dug: f64) -> f64 {
+    let channel = (15.0..17.0).contains(&z) && (20.0..dug).contains(&x);
+    let pit = (15.0..17.0).contains(&z) && (50.0..54.0).contains(&x);
+    match () {
+        () if x < 20.0 => -6.0,
+        () if channel && dug < 45.0 || pit && dug == 52.0 => -3.0,
+        () => 1.0,
+    }
+}
+
 fn level_object(world: &mut World, position: [f64; 3]) -> Entity {
     let object = world.spawn();
     let place = TransformValue {
@@ -108,9 +141,13 @@ struct Level {
 
 impl Level {
     fn new() -> Self {
+        Self::on(plateau)
+    }
+
+    fn on(height: fn(f64, f64, f64) -> f64) -> Self {
         let mut world = World::new();
         let ground = Arc::new(Hills {
-            height: plateau,
+            height,
             state: Mutex::default(),
         });
         ground.load();
@@ -751,4 +788,70 @@ fn whatever_floats_is_told_how_deep_it_is_and_how_the_water_flows() {
     let waters = Liquids::of(&level.world);
     assert!(!waters.is_empty() && !waters.is_near(DVec3::new(41.0, -6.0, 16.0), 1.0));
     assert_eq!(waters.at(DVec3::new(60.0, -5.0, 16.0)), None);
+}
+
+/// A level with nothing of this plugin's in it, and a sea.
+#[test]
+fn the_sea_of_a_level_is_simulated_where_something_comes_to_it() {
+    let mut level = Level::on(coast);
+    let sea = level_object(&mut level.world, [0.0; 3]);
+    level.world.insert(sea, SeaHere(0.0));
+    let in_the_sea = DVec3::new(-3000.0, -2.0, 500.0);
+    let known = Liquids::of(&level.world).at(in_the_sea);
+    assert_eq!(
+        known.map(|wet| wet.depth),
+        Some(2.0),
+        "before play it is as it was placed"
+    );
+
+    level.play(0.5);
+    let waters = Liquids::of(&level.world);
+    assert!(waters.still.is_empty() && waters.live.len() == 1, "it was taken over");
+    assert_eq!(waters.at(in_the_sea).map(|wet| wet.depth), Some(2.0));
+    assert!(waters.is_near(DVec3::new(0.0, 0.5, 0.0), 1.0) && !waters.is_near(DVec3::new(0.0, 5.0, 0.0), 1.0));
+    let stats = level.fluid(|world| world.stats());
+    assert_eq!((stats.tiles, stats.squares_at_rest), (0, 0), "nothing came to it");
+
+    // A pit inland is dry, though it is deeper than the sea is high.
+    level.ground.dig(52.0);
+    level.play(1.0);
+    let at = |level: &Level, x: f64| Liquids::of(&level.world).at(DVec3::new(x, -2.0, 16.0));
+    assert_eq!(at(&level, 52.0), None);
+
+    // A canal fills.
+    for metre in 21..=40 {
+        level.ground.dig(f64::from(metre));
+        level.play(0.1);
+    }
+    level.play(20.0);
+    let depth = at(&level, 38.0).expect("the sea came in").depth;
+    assert!((depth - 2.0).abs() < 0.4, "{depth}");
+    assert_eq!(at(&level, 45.0), None, "past its end");
+    level.assert_exact();
+}
+
+#[test]
+fn a_boat_makes_waves_in_the_sea_and_a_sea_that_goes_leaves_nothing() {
+    let mut level = Level::on(coast);
+    let sea = level_object(&mut level.world, [0.0; 3]);
+    level.world.insert(sea, SeaHere(0.0));
+    level.play(0.5);
+    for step in 0..60 {
+        let part = SolidPart {
+            centre: DVec3::new(-40.0 + f64::from(step) * 0.1, 0.0, 0.0),
+            half: DVec3::new(3.0, 0.8, 1.2),
+            volume: 6.0 * 1.6 * 2.4,
+        };
+        let waters = Liquids::of(&level.world);
+        waters.live[0].make_room(vec![vec![part]]);
+        level.play(1.0 / 60.0);
+    }
+    let stats = level.fluid(|world| world.stats());
+    assert!((1..40).contains(&stats.awake), "{stats:?}");
+    level.assert_exact();
+
+    level.world.despawn(sea);
+    level.play(0.1);
+    assert!(level.session().is_none(), "nothing is left to simulate");
+    assert!(Liquids::of(&level.world).is_empty());
 }

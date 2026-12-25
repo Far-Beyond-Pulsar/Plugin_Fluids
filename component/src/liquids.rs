@@ -3,9 +3,9 @@
 
 use std::sync::Arc;
 
-use fluids_sim::{Footprint, Sample, Spot, World as FluidWorld};
+use fluids_sim::{BallId, Footprint, Sample, Spot, World as FluidWorld};
 use glam::DVec3;
-use pulsar_liquids::{Liquid, Liquids, LiveLiquid, Solid, Wet};
+use pulsar_liquids::{Liquid, Liquids, LiveLiquid, Pool, Solid, Wet};
 use pulsar_scene_model::attachments::ComponentOwner;
 use pulsar_scenedb::{Entity, World};
 
@@ -18,19 +18,38 @@ use crate::simulation::Shared;
 #[derive(Default)]
 pub(crate) struct Squares {
     wet: Option<Footprint>,
+    seas: Vec<Sea>,
     /// Which world they are of, and its revision then.
     seen: Option<(u32, u64)>,
 }
 
+/// A sea of the fluid world: it is under its level wherever that is.
+pub(crate) struct Sea {
+    /// Whose it is.
+    pub object: Entity,
+    pub ball: Option<BallId>,
+    pub level: f64,
+}
+
 impl Squares {
-    /// The squares of `world`, which was made `made` times, if fluid may have
-    /// moved since these.
-    pub fn since(&self, made: u32, world: &FluidWorld) -> Option<Self> {
+    /// The squares of `world`, which was made `made` times and has these seas,
+    /// if fluid may have moved since these.
+    pub fn since(&self, made: u32, world: &FluidWorld, seas: impl Iterator<Item = Sea>) -> Option<Self> {
         let now = (made, world.revision());
         (self.seen != Some(now)).then(|| Self {
             wet: Some(world.footprint()),
+            seas: seas.collect(),
             seen: Some(now),
         })
+    }
+
+    /// Whether any may be within `reach` of a point.
+    fn is_near(&self, p: DVec3, reach: f64, globes: &Globes) -> bool {
+        let is_in = |wet: &Footprint| wet.is_in(&globes.around(p, reach));
+        let spot = globes.spot(p);
+        let ball = spot.land.on_ball().map(|(ball, _)| ball);
+        let mut seas = self.seas.iter();
+        seas.any(|sea| sea.ball == ball && spot.at[2] - reach < sea.level) || self.wet.as_ref().is_some_and(is_in)
     }
 }
 
@@ -61,10 +80,10 @@ struct Live {
 
 impl LiveLiquid for Live {
     fn is_near(&self, p: DVec3, reach: f64) -> bool {
+        let globes = self.shared.globes();
         // A point is somewhere too.
-        let area = self.shared.globes().around(p, reach.max(0.01));
         self.shared
-            .squares(|squares| squares.wet.as_ref().is_some_and(|wet| wet.is_in(&area)))
+            .squares(|squares| squares.is_near(p, reach.max(0.01), &globes))
     }
 
     fn read(&self, points: &[DVec3], out: &mut [Option<Wet>]) {
@@ -80,19 +99,24 @@ impl LiveLiquid for Live {
         });
     }
 
+    fn has(&self, pool: &Pool) -> bool {
+        let is_it = |sea: &Sea| pool.basin.is_none() && sea.object == pool.object;
+        self.shared.squares(|squares| squares.seas.iter().any(is_it))
+    }
+
     fn make_room(&self, solids: Vec<Solid>) {
         self.shared.set_solids(solids);
     }
 }
 
 /// The fluid worlds in play in `world`: one, known by the first object with a
-/// fluid component.
+/// fluid component or a sea.
 pub fn liquids(world: &World, liquids: &mut Liquids) {
-    let links = world.query::<(&FluidLink, &ComponentOwner)>();
-    let first = links.min_by_key(|(instance, _)| instance.bits());
-    if let Some((_, (link, owner))) = first {
+    let links = world.query::<&FluidLink>();
+    let first = links.min_by_key(|(on, _)| on.bits());
+    if let Some((on, link)) = first {
         liquids.live.push(Arc::new(Live {
-            object: owner.entity(),
+            object: world.get::<ComponentOwner>(on).map_or(on, ComponentOwner::entity),
             shared: link.shared().clone(),
         }));
     }

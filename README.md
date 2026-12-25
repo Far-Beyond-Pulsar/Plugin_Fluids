@@ -37,6 +37,24 @@ there flows and what it weighs, caves included. It is
 told in turn what stands in the fluid and makes room for it (`World::displace`):
 the level rises by what a crate pushes aside, and a boat makes waves.
 
+## Seas
+
+A level's sea is whatever `pulsar_liquids` says is there without end: a water
+volume that is not bounded, on the plane or round a planet. The session takes it
+over by itself, with no component of this plugin in the level
+(`fluids_component::seas`). It costs nothing until something comes to it, however
+large it is (`sim/KERNEL.md`). From then on:
+
+- a canal dug to it fills, and so does a pit once something joins them;
+- a mine under it, or inland and deeper than it is high, stays dry until it is
+  opened;
+- a boat, or anything that falls in, makes waves that run out into it;
+- a port or a bucket takes from it, and its level stays.
+
+Ground that is hollow below its level when the level begins is full of it: nothing
+says whether a cave of the terrain is open to the sea. A level with a sea and no
+ground at all has no waves in it, and things float in it as before.
+
 ## On planets
 
 A planet is anything that pulls toward its own middle (`pulsar_gravity`) and says
@@ -61,7 +79,7 @@ flood that starts there runs up to an eighth less far.
 
 ## Running beside the game
 
-A play session has one fluid world while any fluid component is in play, on a
+A play session has one fluid world while any fluid component or sea is in play, on a
 thread of its own at 30 steps a second. The game thread hands over what changed
 each frame and never waits for a step, except when a script moves fluid: that
 waits for the step under way, at most. So does a body in fluid or right over it, on

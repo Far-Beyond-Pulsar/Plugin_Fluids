@@ -1,7 +1,7 @@
 //! A pond, a lake, a flooded room: fluid at rest over the ground.
 
 use engine_class_derive::{engine_class, world_component};
-use fluids_sim::{Area, BodySpec};
+use fluids_sim::{Area, BodySpec, Supply};
 use glam::{DMat4, DVec3};
 
 use crate::fluids;
@@ -91,7 +91,7 @@ impl FluidBodyComponent {
             area,
             bottom: level - f64::from(self.depth.max(0.0)),
             level,
-            endless: self.endless,
+            supply: if self.endless { Supply::Endless } else { Supply::Own },
         })
     }
 }

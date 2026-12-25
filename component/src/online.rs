@@ -20,7 +20,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use fluids_sim::{
-    Amount, BallId, BodyId, BodySpec, Contents, FluidId, SavedSquare, Settings, Standing, Terrain, TileKey,
+    Amount, BallId, BodyId, BodySpec, Contents, FluidId, SavedSquare, Settings, Standing, Supply, Terrain, TileKey,
     World as Fluid,
 };
 use pulsar_scene_model::attachments;
@@ -630,7 +630,7 @@ mod tests {
             },
             bottom: -10.0,
             level: 4.0,
-            endless: false,
+            supply: Supply::Own,
         };
         world.add_body(spec, ground);
         world
