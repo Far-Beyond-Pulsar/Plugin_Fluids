@@ -116,6 +116,37 @@ fn a_solid_at_rest_lets_the_fluid_sleep_and_dry_ones_cost_nothing() {
     assert!(world.stats().awake > 0, "ten centimetres do");
 }
 
+/// The columns under a solid look ahead at how they fill, and in deep water a
+/// step carries only part of that.
+#[test]
+fn a_solid_at_rest_leaves_deep_water_calm() {
+    for deep in [2.0, 4.0, 5.7, 6.0, 10.0, 60.0] {
+        let inside = |v: f64| (-32.0..32.0).contains(&v);
+        let ground = HeightField(move |x, y| if inside(x) && inside(y) { -deep } else { 2.0 });
+        let mut world = world(Settings::default());
+        world.add_body(pool(WATER, [-32.0, -32.0], [32.0, 32.0], 0.0), &ground);
+        let hull = [crate_at(&world, [-3.0, -1.5], [6.0, 2.5], -0.6, 1.0)];
+        let (mut most, mut late) = (0.0_f64, 0.0_f64);
+        for step in 0..600 {
+            world.displace(&hull, &ground);
+            world.step(&ground);
+            for x in -40..40 {
+                let off = surface(&world, f64::from(x) / 4.0, 0.25, -1.0).abs();
+                most = most.max(off);
+                if step >= 500 {
+                    late = late.max(off);
+                }
+            }
+        }
+        println!("{deep} m deep: {most} m at most, {late} m at the end");
+        // It came down all at once: waves as high as it is deep, and where two
+        // of them meet twice that.
+        assert!(most <= 1.2, "{most} m of waves in {deep} m");
+        assert!(late < 0.02, "{late} m of waves are left in {deep} m");
+        assert_exact(&world);
+    }
+}
+
 fn world_of() -> World {
     world(Settings::default())
 }

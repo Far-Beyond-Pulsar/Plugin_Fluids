@@ -120,10 +120,12 @@ that a long ship on a swell is as deep at the bow as at the stern.
 
 So a solid follows the waves it makes itself, a step late, which would feed
 them. The columns under it therefore push with the surface they are about to
-have: a step of their last change ahead (`kernel::raise`). That holds back only
-how fast they fill and empty, not a current that passes. What floats reads the
-pressure that is really under it (`World::sample`), so it gets the push the
-water gives, and a crate and its waves come to rest.
+have: a step of their last change ahead (`kernel::raise`), and less of it the
+deeper the water is, from 0.4 of `reach` on. From two thirds of it a step could
+not carry all of that, and water under a solid at rest would churn. It holds
+back only how fast they fill and empty, not a current that passes. What floats
+reads the pressure that is really under it (`World::sample`), so it gets the
+push the water gives, and a crate and its waves come to rest.
 
 It is not a wall: fluid flows through the columns a solid fills to the bottom
 as soon as they hold any. A gate or a dam belongs to the ground.

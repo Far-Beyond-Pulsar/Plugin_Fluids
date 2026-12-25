@@ -401,21 +401,34 @@ pub fn surfaces(step: &Step, floor: &Ints, ceiling: &Ints, depth: &Ints, roofed:
 }
 }
 
+/// The share of the last change that a solid's columns look ahead in water as
+/// deep as [`Step::reach`]: half would be the most.
+const AHEAD: f32 = 0.4;
+
 /// Adds how deep solids stand in the columns to their surfaces.
 ///
 /// A solid stands as deep as the fluid around it, which is the fluid it just
 /// pushed away: a step late, that would feed its own waves for ever. So its
 /// columns push with the surface they are about to have, a step of the last
 /// change ahead. That slows only how fast a column fills and empties, and lets
-/// a current through as it is. As a viscosity it is `g D dt`, a quarter of
-/// `cell^2 / dt` at most by [`Step::reach`], which is what a step carries.
-pub fn raise(sunk: &Ints, flow: &mut Flow) {
-    let Flow { surface, qx, qy, .. } = flow;
+/// a current through as it is.
+///
+/// As a viscosity it is `g D dt`. With `a = 8 g D (dt / cell)^2`, the most a
+/// wave of two cells turns in a step, squared, the step carries both while
+/// `a + 2 a s < 4`, `s` the share of the change it looks ahead. [`Step::reach`]
+/// holds `a` to 2, so all of the change would be too much from two thirds of
+/// that depth on. `a s` is held to 2 [`AHEAD`] instead.
+pub fn raise(step: &Step, sunk: &Ints, flow: &mut Flow) {
+    let Flow {
+        surface, reach, qx, qy, ..
+    } = flow;
     for j in 1..=N {
         for k in at(1, j)..at(1, j) + N {
             if sunk[k] > 0 {
                 let filled = qx[k] - qx[k + 1] + qy[k] - qy[k + STRIDE];
-                surface[k] = surface[k].saturating_add(sunk[k] + filled);
+                let deep = (reach[k] + sunk[k] as f32).max(1.0);
+                let ahead = filled as f32 * (AHEAD * step.reach / deep).min(1.0);
+                surface[k] = surface[k].saturating_add(sunk[k] + ahead as i32);
             }
         }
     }

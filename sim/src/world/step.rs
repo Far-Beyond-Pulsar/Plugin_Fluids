@@ -128,7 +128,7 @@ impl World {
             let flow = sheet.flow.as_mut().expect("awake");
             kernel::surfaces(&step, &sheet.floor, &sheet.ceiling, &sheet.depth, sheet.roofed, flow);
             if let Some(sunk) = &sheet.sunk {
-                kernel::raise(sunk, flow);
+                kernel::raise(&step, sunk, flow);
             }
         }
     }
