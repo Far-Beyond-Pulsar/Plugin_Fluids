@@ -57,6 +57,38 @@ does not pull on it.
   the rate or the cell size to raise it.
 - Speeds are held to half a cell a step: 7.5 m/s at the defaults.
 
+## Ground that goes round
+
+A world has the plane and any number of balls (`src/grid.rs`). The columns of
+a ball run out from its middle and are laid out on the six faces of a cube
+around it, each cut by equal angles. The rows are the same as on the plane, so
+the row loops are too. What differs is told in three places:
+
+- **Which square is beside which** (`Grid::beyond`). The faces are turned so
+  that a right or far side always meets a left or near one, as on the plane, so
+  every face between two squares has one owner. Where two sides of one kind
+  meet, the rows run the other way (a `Joint`). A cube's corner has three
+  squares instead of four, and its quad of the surface is a triangle.
+- **How wide a column is** (`Grid::stretch`). Columns near a face's side are up
+  to 1.4 times narrower one way. The step has its constants for each axis and
+  square, so waves keep their speed.
+- **How strongly it pulls**, a ball each.
+
+What is left out, and what that costs:
+
+- The same depth over any column is the same amount, though columns at a face's
+  side cover less ground. A lake that runs from a side to a middle would stand
+  up to 1.4 times lower there than its volume says. No fluid is made or lost.
+- Columns do not get wider with height. That is 1% for each hundredth of the
+  radius.
+- Every angle between two rows is taken for a right one. It is one in the
+  middle of a face and along its middle lines, and 120 degrees at a cube's
+  corner. A flood that starts on a corner is 14 to 20 m out where it is 16 m
+  everywhere else (`tests/ball.rs`). Still water is level everywhere.
+
+An area of a ball is given by its middle and the way its first side runs
+(`Area::Round`), so whoever makes a body needs to know nothing of faces.
+
 ## Ceilings
 
 A full column has no free surface. Its head rises by `K` for each unit above
@@ -178,7 +210,9 @@ with two fluids in every column 13 us to write, as 8.7 kB (25 December 2026).
 To take one in that another world tells of takes 0.11 ms, most of it to read the
 ground again; 0.15 ms over a flooded cave.
 
-Other work on the machine slows single runs by up to a third.
+Other work on the machine slows single runs by up to a third. Ground that goes
+round costs the plane nothing: four runs before and after it, taking turns, are
+both from 83 to 87 for a dam break (25 December 2026).
 
 Dam break against the exact solution after 4 s, area of the error in m^2
 (`tests/dam_break.rs`):
