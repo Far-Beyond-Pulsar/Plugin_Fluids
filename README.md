@@ -168,7 +168,7 @@ its whole box, and the ground hides what lies under it (`fluids_component::at_re
 
 Phase F1 (pond and bucket) is built and was tried in the editor on an RTX 3060, in a
 mesh and in a voxel level. Phase F2 (looks right) is built. Phase F3 (whole world) is in progress: fluids are
-saved with a game, players see the server's, and planets have them. Not yet: seas, and anything that is not a liquid.
+saved with a game, players see the server's, and planets have them. Seas and lakes are part of it too. Not yet: anything that is not a liquid.
 
 | Crate | Path | What |
 |---|---|---|
