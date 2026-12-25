@@ -614,7 +614,7 @@ impl Follower {
 mod tests {
     use std::cell::Cell;
 
-    use fluids_sim::{Area, CellSize, HeightField, Land};
+    use fluids_sim::{Area, CellSize, HeightField, Land, Supply};
 
     use super::*;
 

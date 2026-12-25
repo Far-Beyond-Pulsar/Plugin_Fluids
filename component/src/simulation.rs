@@ -964,4 +964,33 @@ mod tests {
             assert!(!is_same(&sea, &higher, |_| Some(&ball)));
         }
     }
+
+    /// A player who joins after its shore was dug away finds it open.
+    #[test]
+    fn a_lake_that_the_server_has_is_here_too() {
+        let lake = BodySpec {
+            fluid: FluidId(0),
+            area: Area::Flat {
+                min: [-10.0; 2],
+                max: [10.0; 2],
+            },
+            bottom: -5.0,
+            level: 0.0,
+            supply: Supply::Sea,
+        };
+        let mut simulation = Simulation::default();
+        let object = pulsar_scenedb::World::new().spawn();
+        simulation.change(object, Some(Thing::Body(lake.clone())));
+        for _ in 0..30 {
+            simulation.step(1.0 / 30.0);
+        }
+        assert_eq!(simulation.seas().count(), 0, "no ground holds it");
+
+        let mut server = new_world();
+        let id = server.add_body(lake, &Ground::default());
+        let standing = server.stands(id);
+        simulation.hear(vec![Heard::Fluid, Heard::Body(id, standing)]);
+        assert_eq!(simulation.seas().count(), 1);
+        assert_eq!(simulation.world.bodies().count(), 1);
+    }
 }
