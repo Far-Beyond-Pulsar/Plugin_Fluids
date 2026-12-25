@@ -1,24 +1,22 @@
 //! What is at rest, and how it comes to move and to rest again: bodies,
 //! tiles made and folded away, and edits of the ground.
 
-use std::collections::HashSet;
-
 use super::World;
-use crate::body::{Body, BodyId, BodySpec, Rest, no_floors};
+use crate::body::{Body, BodyId, BodySpec, NOT_WET, Rest, no_floors};
 use crate::contents::Contents;
 use crate::fluid::FluidId;
-use crate::kernel::{N, STRIDE, at};
+use crate::kernel::{Ints, N, STRIDE, at};
 use crate::terrain::{CellRect, Columns, Span, Terrain};
 use crate::tile::{Around, Edge, Tile, TileKey};
 use crate::units::{Amount, SOLID, depth};
 
 /// What a body fills in one square.
-struct Filled {
-    rest: Rest,
+pub(super) struct Filled {
+    pub rest: Rest,
     /// Depth units the body holds in the square.
-    units: i64,
+    pub units: i64,
     /// The square cannot rest: it would spill, or a wet column has a ceiling.
-    live: bool,
+    pub live: bool,
 }
 
 impl World {
@@ -86,17 +84,23 @@ impl World {
         }
     }
 
-    fn squares_of(&self, spec: &BodySpec) -> Vec<TileKey> {
+    /// The first and the last square of a body's box.
+    pub(super) fn square_range(&self, spec: &BodySpec) -> Option<(TileKey, TileKey)> {
         let cell = self.settings.cell.metres();
         let index = |metres: f64| (metres / cell).round() as i32;
         let (min, max) = (spec.min.map(index), spec.max.map(index));
-        if min[0] >= max[0] || min[1] >= max[1] {
+        (min[0] < max[0] && min[1] < max[1]).then(|| {
+            (
+                TileKey::of_cell(min[0], min[1]),
+                TileKey::of_cell(max[0] - 1, max[1] - 1),
+            )
+        })
+    }
+
+    pub(super) fn squares_of(&self, spec: &BodySpec) -> Vec<TileKey> {
+        let Some((first, last)) = self.square_range(spec) else {
             return Vec::new();
-        }
-        let (first, last) = (
-            TileKey::of_cell(min[0], min[1]),
-            TileKey::of_cell(max[0] - 1, max[1] - 1),
-        );
+        };
         (first.y..=last.y)
             .flat_map(|y| (first.x..=last.x).map(move |x| TileKey { x, y }))
             .collect()
@@ -104,7 +108,7 @@ impl World {
 
     /// Finds the columns of one square that a body fills, or `None` while the
     /// ground is unknown.
-    fn fill(&self, id: BodyId, spec: &BodySpec, key: TileKey, terrain: &dyn Terrain) -> Option<Filled> {
+    pub(super) fn fill(&self, id: BodyId, spec: &BodySpec, key: TileKey, terrain: &dyn Terrain) -> Option<Filled> {
         let mut columns = Columns::default();
         if !terrain.columns(key.ringed(), self.settings.cell, &mut columns) {
             return None;
@@ -166,6 +170,10 @@ impl World {
             let Some(slot) = self.tile_for(key, fluid, terrain) else {
                 return;
             };
+            self.changed.insert(key);
+            if let Some(body) = self.body_mut(id) {
+                body.as_made = None;
+            }
             self.tile_mut(slot).home.get_or_insert(id);
             self.raise(slot, fluid, bottom, level, &square.rest);
             self.wake(slot);
@@ -173,12 +181,14 @@ impl World {
         }
         let units = square.units;
         let per_depth = self.limits.amount_per_depth;
-        self.rest_square(key, square.rest);
+        self.changed.remove(&key);
+        self.rest_square(key, square.rest.made_so());
         if !endless {
             let amount = Amount(units * per_depth);
             self.ledger.given.add(fluid, amount);
             if let Some(body) = self.body_mut(id) {
                 body.contents.add(fluid, amount);
+                body.as_made = body.as_made.map(|made| made + amount);
                 body.keep_level();
             }
         }
@@ -263,6 +273,9 @@ impl World {
             .map_or(fluid, |body| body.contents.main().unwrap_or(body.spec.fluid));
         let mut tile = Tile::on(terrain, self.settings.cell, key, own)?;
         let rest = self.rests.remove(&key).expect("found above");
+        if rest.as_made {
+            self.changed.insert(key);
+        }
         self.touch();
         self.meet(own);
         let per_depth = self.limits.amount_per_depth;
@@ -293,7 +306,7 @@ impl World {
         } else {
             (body.contents.total().0 / per_depth).max(0)
         };
-        let last = body.squares.is_empty() && !body.spec.endless;
+        let last = body.is_bare() && !body.spec.endless;
         let give = if last { held } else { asked.min(held) };
         if !wet.is_empty() {
             let mut off = give - asked;
@@ -347,7 +360,7 @@ impl World {
     }
 
     /// Puts a tile in a slot and joins it to what is around it.
-    fn insert(&mut self, mut tile: Tile) -> u32 {
+    pub(super) fn insert(&mut self, mut tile: Tile) -> u32 {
         let slot = self.free.pop().unwrap_or(self.tiles.len() as u32);
         // No tile before it at this square had this revision.
         tile.revision = self.touch() << 32;
@@ -374,7 +387,7 @@ impl World {
     }
 
     /// Takes a tile out, and leaves its neighbours at the ground's edge.
-    fn remove(&mut self, slot: u32) -> Box<Tile> {
+    pub(super) fn remove(&mut self, slot: u32) -> Box<Tile> {
         let tile = self.tiles[slot as usize].take().expect("a slot in use");
         self.touch();
         self.by_key.remove(&tile.key);
@@ -395,7 +408,7 @@ impl World {
             let per_depth = self.limits.amount_per_depth;
             let wake = self.limits.wake;
             let Some(body) = &mut self.bodies[index] else { continue };
-            if body.found && body.squares.is_empty() && body.contents.is_empty() {
+            if body.found && body.is_bare() && body.contents.is_empty() {
                 self.forget(BodyId(index as u32));
                 continue;
             }
@@ -436,7 +449,7 @@ impl World {
 
     /// Rests the tiles that stopped moving: one that stands level becomes part
     /// of a body, one that ran dry goes, and any other sleeps.
-    pub(super) fn rest_quiet_tiles(&mut self) {
+    pub(super) fn rest_quiet_tiles(&mut self, terrain: &dyn Terrain) {
         let after = self.limits.sleep_after.max(1);
         for slot in self.awake.clone() {
             if self.tile(slot).quiet < after {
@@ -445,7 +458,7 @@ impl World {
             if self.limits.soak > 0 {
                 self.soak(slot, i32::MAX);
             }
-            if self.fold(slot) {
+            if self.fold(slot, terrain) {
                 continue;
             }
             if self.tile(slot).is_dry() {
@@ -469,7 +482,7 @@ impl World {
 
     /// Makes a tile part of a body at rest, if its fluid stands at one level,
     /// open to the sky, and nothing would run out.
-    fn fold(&mut self, slot: u32) -> bool {
+    fn fold(&mut self, slot: u32, terrain: &dyn Terrain) -> bool {
         let tile = self.tile(slot);
         if !tile.links.is_empty() || tile.sheets[1..].iter().any(|sheet| !sheet.is_dry()) {
             return false;
@@ -513,16 +526,22 @@ impl World {
         let id = self.body_for(slot, level);
         let tile = self.remove(slot);
         let per_depth = self.limits.amount_per_depth;
-        let mut rest = Rest::new(id, &floor, brim);
+        let mut rest = match self.as_made(id, tile.key, &floor, level, terrain) {
+            Some(rest) => {
+                self.changed.remove(&tile.key);
+                rest
+            }
+            None => Rest::new(id, &floor, brim),
+        };
         rest.made = self.touch();
         let body = self.bodies[id.0 as usize].as_mut().expect("found by `body_for`");
-        if body.squares.is_empty() || !body.suits(&rest, level) {
+        if body.is_bare() || !body.suits(&rest, level) {
             let squares = body.squares.iter().filter_map(|key| self.rests.get(key));
             // Borrowed apart: the squares are read while the body is written.
             let squares: Vec<&Rest> = squares.collect();
             body.measure(squares.into_iter(), rest.lowest, level);
         }
-        if body.squares.is_empty() {
+        if body.is_bare() {
             (body.level, body.checked) = (level, level);
         }
         tile.for_each_fluid(|fluid, units| body.contents.add(fluid, Amount(units * per_depth)));
@@ -530,6 +549,27 @@ impl World {
         body.settle(per_depth);
         self.rests.insert(tile.key, rest);
         true
+    }
+
+    /// A square as its body made it, when that says as much about `floor`, the
+    /// wet columns there: then nothing of the square has to be saved.
+    fn as_made(&self, id: BodyId, key: TileKey, floor: &Ints, level: i32, terrain: &dyn Terrain) -> Option<Rest> {
+        let spec = &self.body(id).filter(|body| !body.found)?.spec;
+        if !self.changed.contains(&key) {
+            return None;
+        }
+        let made = self.fill(id, spec, key, terrain).filter(|made| !made.live)?.rest;
+        let near = made.precision().max(self.limits.wake);
+        let same = (1..=N).flat_map(|j| (1..=N).map(move |i| (i, j))).all(|(i, j)| {
+            match (floor[at(i, j)], made.floor(i, j)) {
+                (NOT_WET, None) => true,
+                // Its shore, that a lower level left dry.
+                (NOT_WET, Some(shore)) => shore.saturating_add(near) >= level,
+                (_, None) => false,
+                (now, Some(then)) => now.abs_diff(then) <= near as u32,
+            }
+        });
+        same.then(|| made.made_so())
     }
 
     /// The body a tile standing at `level` belongs to: the one it came from
@@ -543,12 +583,12 @@ impl World {
             .filter_map(|&edge| self.rests.get(&tile.key.neighbour(edge)).map(|rest| rest.body));
         let stands = |id: &BodyId| {
             self.body(*id)
-                .is_some_and(|body| !body.squares.is_empty() && body.level.abs_diff(level) <= near)
+                .is_some_and(|body| !body.is_bare() && body.level.abs_diff(level) <= near)
         };
         if let Some(id) = home.into_iter().chain(beside).find(stands) {
             return id;
         }
-        if let Some(id) = home.filter(|id| self.body(*id).is_some_and(|body| body.squares.is_empty())) {
+        if let Some(id) = home.filter(|id| self.body(*id).is_some_and(Body::is_bare)) {
             return id;
         }
         let spec = BodySpec {
@@ -564,7 +604,7 @@ impl World {
         self.put_body(body)
     }
 
-    fn put_body(&mut self, body: Body) -> BodyId {
+    pub(super) fn put_body(&mut self, body: Body) -> BodyId {
         let id = self
             .bodies
             .iter()
@@ -584,7 +624,7 @@ impl World {
         // What waits is filled first: a square at rest looks at the ones
         // beside it.
         let (first, last) = ring_of(area);
-        let mut filled = HashSet::new();
+        let mut filled = self.come_back(Some((first, last)), terrain);
         for index in 0..self.bodies.len() {
             let Some(body) = &mut self.bodies[index] else { continue };
             let (id, spec) = (BodyId(index as u32), body.spec.clone());
@@ -684,7 +724,10 @@ impl World {
                         other.floor(wrap(i), wrap(j)).is_some()
                     };
                     let inner = rest.floor(i.clamp(1, N), j.clamp(1, N));
-                    let waits = || self.body(rest.body).is_some_and(|body| body.waiting.contains(&beyond));
+                    let waits = || {
+                        self.body(rest.body)
+                            .is_some_and(|body| body.waiting.contains(&beyond) || body.coming_back.contains(&beyond))
+                    };
                     !corner
                         && !self.by_key.contains_key(&beyond)
                         && !self.rests.get(&beyond).is_some_and(wet_beyond)
@@ -723,19 +766,15 @@ impl World {
                 if depth == 0 {
                     continue;
                 }
-                let room = find_room(&new, i, j, floor, floor.saturating_add(depth));
                 let mut moved: Vec<(FluidId, i32)> = Vec::new();
                 sheet.draw(cell, depth, |fluid, units| moved.push((fluid, units)));
-                let Some((to, place)) = room else {
+                let Some((to, place)) = house(&mut new, cell, floor, &moved) else {
                     for (fluid, units) in moved {
                         buried.add(fluid, Amount(i64::from(units) * per_depth));
                     }
                     continue;
                 };
                 let target = &mut new.sheets[to];
-                for (fluid, units) in moved {
-                    target.pour(place, fluid, units);
-                }
                 let stayed = place == cell && target.floor[cell] == floor;
                 if let (Some(from), Some(flow), true) = (&sheet.flow, &mut target.flow, stayed) {
                     flow.vx[cell] = from.vx[cell];
@@ -752,6 +791,17 @@ impl World {
         let slot = self.insert(new);
         self.awake.push(slot);
     }
+}
+
+/// Pours fluids that stood in a cell from `floor` up where a tile has room for
+/// them. Returns the sheet and the cell.
+pub(super) fn house(tile: &mut Tile, cell: usize, floor: i32, parts: &[(FluidId, i32)]) -> Option<(usize, usize)> {
+    let depth = parts.iter().map(|part| part.1).sum();
+    let (sheet, place) = find_room(tile, cell % STRIDE, cell / STRIDE, floor, floor.saturating_add(depth))?;
+    for &(fluid, units) in parts {
+        tile.sheets[sheet].pour(place, fluid, units);
+    }
+    Some((sheet, place))
 }
 
 /// The sheet and column that takes fluid standing from `floor` to `top` in
@@ -822,7 +872,7 @@ fn withdraw(body: &mut Body, units: i64, per_depth: i64) -> Vec<(FluidId, i64)> 
 
 /// The first and the last square that read an area's ground: a square also
 /// reads the columns around it.
-fn ring_of(area: CellRect) -> (TileKey, TileKey) {
+pub(super) fn ring_of(area: CellRect) -> (TileKey, TileKey) {
     let [x, y] = area.min;
     let [w, h] = area.size.map(|size| size as i32);
     (TileKey::of_cell(x - 1, y - 1), TileKey::of_cell(x + w, y + h))

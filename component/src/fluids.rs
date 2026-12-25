@@ -39,6 +39,18 @@ pub fn name(id: FluidId) -> String {
     ALL.get(id).map_or_else(String::new, |fluid| fluid.name.to_string())
 }
 
+/// The names of all of them, by their ids.
+pub fn names() -> Vec<String> {
+    let ids = (0..=u16::MAX).map(FluidId);
+    ids.map_while(|id| Some(ALL.get(id)?.name.to_string())).collect()
+}
+
+/// The fluid that was called `name` when it was saved. One there no longer is
+/// comes back as water, so that its amount is not lost.
+pub fn known(name: &str) -> FluidId {
+    named(name).unwrap_or(FluidId(0))
+}
+
 /// What a fluid looks like.
 pub fn look(id: FluidId) -> SurfaceLook {
     let look = |color, extinction| SurfaceLook {

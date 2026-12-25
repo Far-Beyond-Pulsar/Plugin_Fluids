@@ -26,6 +26,8 @@ editor_task_queue = { workspace = true }
 profiling = { workspace = true }
 parking_lot = { workspace = true }
 glam = { workspace = true }
+# A saved game is text; the fluid in it is bytes.
+base64 = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 tracing = { workspace = true }

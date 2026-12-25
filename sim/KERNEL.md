@@ -127,6 +127,21 @@ as far.
   byte a column. A body exchanges fluid with the moving tiles beside it, and a
   drop of `disturb` makes a tile of its next square.
 
+## Saving
+
+`World::saved` gives what is not as the bodies were made, a square at a time;
+`World::changed_squares` tells which those are and when each last changed.
+`World::restore` puts it in an empty world.
+
+- Amounts come back to the last unit, and the balance with them.
+- Speeds are kept in steps of 1/256 m/s, and floors in steps of 8 mm: a floor
+  only says which span of a column the fluid is in. The ground must be there
+  before the fluid is, so a square over ground that is not known waits.
+- A square that is again as its body made it is not saved.
+- A dam break goes on from a save at most 7 mm from the one that was not saved,
+  0.16 mm on average, and ends within 0.02 mm of it (`tests/save.rs`).
+- Bytes that are not a saved world are refused (`None`), and never a panic.
+
 ## Measured
 
 `cargo run --release --example throughput`, one thread of a 2.3 GHz Xeon cloud
@@ -139,6 +154,9 @@ before (foam in every step, and mixed fluxes split column by column):
 | Still water, before it sleeps | 86 | 3.5% | 3.9% |
 | A third of it over flooded caves | 63 | 4.8% | 5.2% |
 | Two fluids in every column | 67 | 4.5% | 5.5% |
+
+For a saved game a moving square takes 11 us to copy and 9 us to write, as 5.4 kB;
+with two fluids in every column 13 us to write, as 8.7 kB (25 December 2026).
 
 Other work on the machine slows single runs by up to a third.
 

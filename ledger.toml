@@ -19,6 +19,17 @@ test = "plugins/vendor/fluids/tests/pond.rs; plugins/installed/tests/fluids.rs; 
 status = "verified"
 
 [[class]]
+name = "FluidStateComponent"
+category = "Fluids"
+world_registered = true
+own_gpu_columns = false
+owner = "fluids_component::kept"
+disposition = "saved state, no GPU row. The session makes these on objects of its own before a save, and begins with what they say after a load; nobody adds one (Presentation::Internal)"
+target_contract = "Pulsar-Native#2446; plugins/vendor/fluids/README.md"
+test = "plugins/vendor/fluids/tests/pond.rs; plugins/installed/tests/fluids_saved.rs"
+status = "verified"
+
+[[class]]
 name = "FluidPortComponent"
 category = "Fluids"
 world_registered = true

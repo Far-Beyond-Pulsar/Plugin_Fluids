@@ -21,6 +21,7 @@ use pulsar_world_registry::SystemContext;
 
 use crate::events::Ids;
 use crate::ground::{self, Source, to_sim};
+use crate::kept;
 use crate::picture::Picture;
 use crate::simulation::{Point, Shared, Thing};
 use crate::{FluidBodyComponent, FluidContainerComponent, FluidPortComponent, FluidSensorComponent};
@@ -133,6 +134,11 @@ pub struct FluidSession {
     members: BTreeMap<u64, Member>,
     names: Names,
     sources: Vec<Source>,
+    /// The scene's [`kept`] objects are of this session's world.
+    keeps: bool,
+    /// It began with a saved world, and not every component has had its turn
+    /// to claim what is its own.
+    came_back: bool,
     events: Option<Ids>,
     /// The objects that hold each fluid's surface, by the fluid.
     drawn: BTreeMap<u16, Entity>,
@@ -159,6 +165,8 @@ impl FluidSession {
             members: BTreeMap::new(),
             names: Names::default(),
             sources: Vec::new(),
+            keeps: false,
+            came_back: false,
             events: None,
             drawn: BTreeMap::new(),
             drawn_at: None,
@@ -169,6 +177,35 @@ impl FluidSession {
 
     pub fn shared(&self) -> &Arc<Shared> {
         &self.shared
+    }
+
+    /// Begins with the fluid of a saved game, if the scene has one.
+    fn come_back(&mut self, world: &World) {
+        if self.keeps || !kept::is_here(world) {
+            return;
+        }
+        self.keeps = true;
+        let cell = fluids_sim::Settings::default().cell.metres();
+        if let Some(saved) = kept::found(world, cell) {
+            self.shared.restore(saved);
+            self.came_back = true;
+        }
+    }
+
+    /// Writes what containers hold in their components.
+    fn settle(&mut self, world: &mut World) {
+        for (instance, contents) in self.shared.poured() {
+            let Some(mut container) = world.get_mut::<FluidContainerComponent>(instance) else {
+                continue;
+            };
+            container.hold(&contents);
+            // The fluid world told this, so it is not told back.
+            if let Some(member) = self.members.get_mut(&instance.bits())
+                && let Some(Ok(Thing::Container { holds, .. })) = &mut member.told
+            {
+                *holds = contents;
+            }
+        }
     }
 
     /// Moves the surface on to where it is at `now`, in game time.
@@ -272,6 +309,7 @@ fn begin<T: InFluid>(world: &mut World, cx: &mut ActorCx<'_>, instance: Entity) 
         describe: describe::<T>,
         told: None,
     };
+    session.come_back(world);
     // A script may use it in this same frame.
     member.tell(world, &mut session.names, &session.shared);
     session.members.insert(instance.bits(), member);
@@ -292,6 +330,7 @@ fn end(world: &mut World, cx: &mut ActorCx<'_>) {
         for (_, object) in std::mem::take(&mut session.drawn) {
             world.despawn_tree(object);
         }
+        kept::forget(world);
         scope.remove_resource::<FluidSession>();
     }
 }
@@ -327,6 +366,7 @@ pub fn step(ctx: &mut SystemContext<'_>) {
     let Some(session) = ctx.runtime.scope_mut().resource_mut::<FluidSession>() else {
         return;
     };
+    session.settle(ctx.world);
     let world: &World = ctx.world;
     let sources = pulsar_solids::sources(world);
     if !ground::same(&sources, &session.sources) {
@@ -336,6 +376,9 @@ pub fn step(ctx: &mut SystemContext<'_>) {
     session.names.frame += 1;
     for member in session.members.values_mut() {
         member.tell(world, &mut session.names, &session.shared);
+    }
+    if std::mem::take(&mut session.came_back) {
+        session.shared.all_placed();
     }
     let now = session.shared.frame(f64::from(ctx.delta_seconds));
     if let Some(picture) = session.shared.picture() {
@@ -353,11 +396,29 @@ pub fn step(ctx: &mut SystemContext<'_>) {
     }
 }
 
+/// The game is about to be saved: what of the fluid is not as the level made
+/// it goes into the scene, where the save finds it.
+pub fn before_save(world: &mut World, scope: &mut SessionScope) {
+    profiling::profile_scope!("Fluids::BeforeSave");
+    let Some(session) = scope.resource_mut::<FluidSession>() else {
+        return;
+    };
+    // The components of a level that was just loaded have not begun.
+    if !session.keeps && kept::is_here(world) {
+        return;
+    }
+    session.keeps = true;
+    let shared = session.shared.clone();
+    kept::keep(world, |before| shared.with(|simulation| simulation.parts(before)));
+    session.settle(world);
+}
+
 /// The game left a level: its water goes. What outlives the level, such as a
 /// player's bucket, keeps what it holds.
 pub fn level_ended(_world: &mut World, scope: &mut SessionScope) {
     if let Some(session) = scope.resource_mut::<FluidSession>() {
         session.sources.clear();
+        session.keeps = false;
         session.names = Names::default();
         session.shared.level_ended();
     }

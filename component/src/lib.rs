@@ -12,6 +12,7 @@
 //! - [`liquids`]: the fluid as whatever floats or swims asks for it.
 //! - [`hulls`]: what floats or stands in it, by the columns it covers.
 //! - [`picture`]: its surface as triangles, which the water plugin draws.
+//! - [`kept`]: what of it a saved game keeps.
 //! - [`at_rest`]: what a body looks like while its level is edited.
 //! - [`events`]: what a sensor tells scripts.
 //!
@@ -24,6 +25,7 @@ pub mod events;
 pub mod fluids;
 pub mod ground;
 pub mod hulls;
+pub mod kept;
 pub mod liquids;
 pub mod picture;
 pub mod port;
@@ -33,5 +35,6 @@ pub mod simulation;
 
 pub use body::FluidBodyComponent;
 pub use container::FluidContainerComponent;
+pub use kept::FluidStateComponent;
 pub use port::{FluidPortComponent, FluidPortKind};
 pub use sensor::FluidSensorComponent;

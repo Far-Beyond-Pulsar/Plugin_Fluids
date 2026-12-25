@@ -172,6 +172,24 @@ impl Level {
         }
     }
 
+    /// Digs the channel from the pond to the valley, 20 m in 2 s.
+    fn dig_the_channel(&mut self) {
+        for metre in 21..=40 {
+            self.ground.dig(f64::from(metre));
+            self.play(0.1);
+        }
+    }
+
+    fn play_until_still(&mut self) {
+        let mut seconds = 0;
+        while self.fluid(|world| world.stats().awake) > 0 {
+            self.play(10.0);
+            seconds += 10;
+            let stats = self.fluid(|world| world.stats());
+            assert!(seconds < 600, "it never comes to rest: {stats:?}");
+        }
+    }
+
     fn session(&self) -> Option<&FluidSession> {
         self.state.scope().resource::<FluidSession>()
     }
@@ -216,21 +234,9 @@ fn a_dug_channel_drains_the_pond() {
     level.play(0.5);
     assert_eq!(level.surface([16.0, -1.0, 16.0]), Some(-0.5));
     assert_eq!(level.fluid(|world| world.stats().tiles), 0, "still water costs nothing");
-    for metre in 21..=40 {
-        level.ground.dig(f64::from(metre));
-        level.play(0.2);
-    }
+    level.dig_the_channel();
     level.assert_exact();
-    let mut seconds = 0;
-    while level.fluid(|world| world.stats().awake) > 0 {
-        level.play(10.0);
-        seconds += 10;
-        assert!(
-            seconds < 600,
-            "it never comes to rest: {:?}",
-            level.fluid(|world| world.stats())
-        );
-    }
+    level.play_until_still();
     level.assert_exact();
     // The pond's bed is at -2 m and the channel's under it.
     let left = level.surface([12.0, -1.5, 12.0]).unwrap_or(-2.0);
@@ -415,6 +421,150 @@ fn the_next_level_keeps_the_bucket_and_not_the_water() {
     level.world.despawn(bucket);
     level.play(0.1);
     assert!(level.session().is_none());
+}
+
+/// The level again as a saved game brings it: with the components the saved
+/// one had, as they were written.
+fn loaded(saved: &mut Level) -> Level {
+    session::before_save(&mut saved.world, saved.state.scope_mut());
+    let mut level = Level::new();
+    level.ground.dig(saved.ground.state.lock().unwrap().0.unwrap());
+    fn copy<T: Component + Clone + serde::Serialize + serde::de::DeserializeOwned>(from: &World, to: &mut Level) {
+        let mut all: Vec<_> = from
+            .query::<&T>()
+            .map(|(instance, it)| (instance, it.clone()))
+            .collect();
+        all.sort_by_key(|(instance, _)| instance.bits());
+        for (instance, component) in all {
+            let owner = attachments::owner_of(from, instance).unwrap();
+            let name = from.get::<Name>(owner).unwrap().0.clone();
+            let position = from.get::<Transform>(owner).unwrap().load().position;
+            let written = serde_json::to_string(&component).unwrap();
+            let object = to.object(&name, position);
+            to.attach::<T>(object, serde_json::from_str(&written).unwrap());
+        }
+    }
+    copy::<FluidBodyComponent>(&saved.world, &mut level);
+    copy::<FluidContainerComponent>(&saved.world, &mut level);
+    copy::<FluidStateComponent>(&saved.world, &mut level);
+    level
+}
+
+fn states(level: &Level) -> usize {
+    level.world.query::<&FluidStateComponent>().count()
+}
+
+/// The channel is dug, and the pond is on its way down to the valley when the
+/// game is saved. Loaded, it is where it was, and it ends as the other does.
+#[test]
+fn a_saved_game_has_the_water_where_it_was() {
+    let mut level = Level::new();
+    level.pond();
+    let bucket = level.bucket(10.0);
+    level.play(0.2);
+    let water: Vec<Box<dyn Any>> = vec![Box::new(Vec3::new(16.0, -0.6, 16.0)), Box::new(7.0f64)];
+    level
+        .call::<FluidContainerComponent, f64>(bucket, "fill_from", water)
+        .unwrap();
+    level.dig_the_channel();
+    level.play(6.0);
+    let held = level.litres(bucket);
+
+    let mut again = loaded(&mut level);
+    assert_eq!(states(&level), 3, "the pond, and the regions it is in");
+    again.play(1.0 / 60.0);
+    level.play(1.0 / 60.0);
+    let total = |level: &Level| level.fluid(|world| world.in_tiles());
+    assert!(total(&level).litres() > 100_000.0);
+    let pond = again.surface([12.0, -1.0, 12.0]).unwrap();
+    assert!(pond < -0.55, "it is not full again: {pond}");
+    for x in 0..72 {
+        let point = [f64::from(x), 1.0, 16.0];
+        let [now, then] = [&again, &level].map(|level| level.surface(point));
+        assert_eq!(now.is_some(), then.is_some(), "at {x} m: {now:?}, {then:?}");
+        if let (Some(now), Some(then)) = (now, then) {
+            assert!((now - then).abs() < 0.03, "at {x} m: {now} and {then}");
+        }
+    }
+    let bucket = again.world.query::<&FluidContainerComponent>().next().unwrap().0;
+    assert_eq!(again.litres(bucket), held);
+    again.assert_exact();
+    for level in [&mut level, &mut again] {
+        level.play_until_still();
+    }
+    let end = [&again, &level].map(|level| level.surface([50.0, 1.0, 16.0]).unwrap());
+    assert!((end[0] - end[1]).abs() < 0.01, "{end:?}");
+    again.assert_exact();
+}
+
+/// A game is saved often: only what changed since is written again, and what
+/// is as the level made it is not written at all.
+#[test]
+fn a_save_writes_what_changed() {
+    let mut level = Level::new();
+    level.pond();
+    level.play(0.5);
+    let save = |level: &mut Level| {
+        session::before_save(&mut level.world, level.state.scope_mut());
+        let mut all: Vec<_> = level
+            .world
+            .query::<&FluidStateComponent>()
+            .map(|(instance, state)| (instance.bits(), serde_json::to_string(state).unwrap()))
+            .collect();
+        all.sort();
+        all
+    };
+    assert!(save(&mut level).is_empty(), "a pond nobody touched");
+
+    level.dig_the_channel();
+    let flowing = save(&mut level);
+    assert!(!flowing.is_empty());
+    assert!(save(&mut level) == flowing, "nothing moved since");
+    level.play_until_still();
+    let still = save(&mut level);
+    assert!(still != flowing);
+    level.play(1.0);
+    assert!(save(&mut level) == still, "still water is as it was");
+
+    // The last component goes, and with it what was kept.
+    let pond = level.world.query::<&FluidBodyComponent>().next().unwrap().0;
+    level.world.despawn(pond);
+    level.play(0.1);
+    assert_eq!(states(&level), 0);
+}
+
+/// A lake that the level's next version has elsewhere is where that has it.
+#[test]
+fn a_body_the_level_moved_is_made_anew() {
+    let mut level = Level::new();
+    let pond = level.pond();
+    level.play(0.1);
+    level.dig_the_channel();
+    level.play(15.0);
+    level.world.get_mut::<FluidBodyComponent>(pond).unwrap().depth = 9.0;
+    let mut again = loaded(&mut level);
+    again.play(0.1);
+    again.assert_exact();
+    let [there, before] = [&again, &level].map(|level| level.surface([16.0, -1.0, 16.0]).unwrap());
+    assert!(there > before + 0.1, "it is full again: {there}, {before}");
+}
+
+/// Text that is not fluid is no fluid, and no failure.
+#[test]
+fn a_damaged_save_is_as_the_level() {
+    let mut level = Level::new();
+    level.pond();
+    level.play(0.1);
+    for data in ["?", "AQ==", "AQEAAAD/////////////"] {
+        let state = serde_json::json!({ "state": { "part": null, "cell": 0.5, "fluids": ["mud"], "data": data } });
+        let state: FluidStateComponent = serde_json::from_value(state).unwrap();
+        let mut again = Level::new();
+        again.pond();
+        let object = again.object("state", [0.0; 3]);
+        again.attach(object, state);
+        again.play(0.1);
+        assert_eq!(again.surface([16.0, -1.0, 16.0]), level.surface([16.0, -1.0, 16.0]));
+    }
 }
 
 #[test]
