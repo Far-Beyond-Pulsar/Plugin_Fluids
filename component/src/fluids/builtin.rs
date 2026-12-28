@@ -21,11 +21,13 @@ fn liquid(density: f32, viscosity: f32, glide: f32, color: [f32; 3], extinction:
     }
 }
 
-fn gas(density: f32, warmth: f32, extinction: f32, color: [f32; 3]) -> FluidFile {
+fn gas(density: f32, warmth: f32, extinction: f32, color: [f32; 3], wisps: f32) -> FluidFile {
+    let like = liquid(density, 1.5e-5, 40.0, color, [extinction; 3]);
     FluidFile {
         gas: true,
         warmth,
-        ..liquid(density, 1.5e-5, 40.0, color, [extinction; 3])
+        look: Look { wisps, ..like.look },
+        ..like
     }
 }
 
@@ -64,10 +66,10 @@ pub fn all() -> [(&'static str, FluidFile); 9] {
             tagged("hot", liquid(2700.0, 1.0, 30.0, [0.9, 0.16, 0.02], [40.0; 3])),
         ),
         // Soot swallows most of the light.
-        ("smoke", gas(1.2, 300.0, 8.0, [0.32, 0.3, 0.28])),
-        ("steam", tagged("hot", gas(0.8, 60.0, 4.0, [0.99; 3]))),
+        ("smoke", gas(1.2, 300.0, 8.0, [0.32, 0.3, 0.28], 0.9)),
+        ("steam", tagged("hot", gas(0.8, 60.0, 4.0, [0.99; 3], 0.8))),
         // Heavier than air: it fills a cellar from the floor up.
-        ("poison", tagged("toxic", gas(3.0, 0.0, 2.0, [0.42, 0.72, 0.2]))),
+        ("poison", tagged("toxic", gas(3.0, 0.0, 2.0, [0.42, 0.72, 0.2], 0.6))),
         (
             "methane",
             FluidFile {
@@ -78,10 +80,10 @@ pub fn all() -> [(&'static str, FluidFile); 9] {
                     ..Burns::default()
                 }),
                 // As clear as air.
-                ..tagged("flammable", gas(0.67, 0.0, 0.0, [1.0; 3]))
+                ..tagged("flammable", gas(0.67, 0.0, 0.0, [1.0; 3], 0.6))
             },
         ),
-        // A little cooler than the air it lies in.
-        ("fog", gas(1.22, -2.0, 1.5, [0.99; 3])),
+        // A little cooler than the air it lies in, and even.
+        ("fog", gas(1.22, -2.0, 1.5, [0.99; 3], 0.3)),
     ]
 }
