@@ -56,6 +56,9 @@ scene (`pulsar_air`) blows it along outside and through open rooms.
 Oil and methane burn, and turn into smoke. A fire warms the air, so its smoke rises,
 and it goes out where its smoke leaves it nothing to breathe.
 
+How a gas looks is finer than the half metre it is worked out at: wisps tear it apart, go
+where it goes and take nothing from it. A fluid file says how much (`look.wisps`, 0 to 1).
+
 None of it needs a GPU: a server without one has the same smoke.
 
 What it does not do:

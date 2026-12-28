@@ -134,16 +134,12 @@ impl Puffs {
             let [red, green, blue] = look.glow;
             let seen = extinction + (red + green + blue) / 3.0;
             let torn = look.wisps * seen;
-            [
-                r, g, b, extinction, red, green, blue, seen, 0.0, 0.0, 0.0, torn,
-            ]
+            [r, g, b, extinction, red, green, blue, seen, 0.0, 0.0, 0.0, torn]
         };
         let flame = |fuel| {
             let [red, green, blue] = fluids::flame(fuel);
             let seen = (red + green + blue) / 3.0;
-            [
-                0.0, 0.0, 0.0, 0.0, red, green, blue, seen, 0.0, 0.0, 0.0, seen,
-            ]
+            [0.0, 0.0, 0.0, 0.0, red, green, blue, seen, 0.0, 0.0, 0.0, seen]
         };
         let moves = |[x, y, up]: [f32; 3]| [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, x, up, y, 0.0];
         let values = world.air_values(look, flame, moves);

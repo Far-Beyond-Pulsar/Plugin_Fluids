@@ -47,8 +47,9 @@ impl World {
         moves: impl Fn([f32; 3]) -> [f32; V],
     ) -> HashMap<BrickKey, AirValues<V>> {
         let keys = self.air.views().map(|brick| brick.key());
-        let mut values: HashMap<BrickKey, AirValues<V>> =
-            keys.filter_map(|key| Some((key, self.air.values(key, &of, &moves)?))).collect();
+        let mut values: HashMap<BrickKey, AirValues<V>> = keys
+            .filter_map(|key| Some((key, self.air.values(key, &of, &moves)?)))
+            .collect();
         for (place, fire) in self.fires() {
             let [x, y, _] = place.middle().at;
             let at = [x, y, fire.height + 0.01];
