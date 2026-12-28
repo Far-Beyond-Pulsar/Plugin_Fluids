@@ -128,6 +128,39 @@ inventory::submit! {
     }
 }
 
+/// The clouds of a level, all in one place: m³ they hold and have room for, and
+/// what they rain.
+#[derive(Clone, Copy)]
+struct SkyHere {
+    held: f64,
+    room: f64,
+    rain: f64,
+}
+
+fn sky(world: &World) -> Option<(Entity, SkyHere)> {
+    world.query::<&SkyHere>().map(|(entity, sky)| (entity, *sky)).next()
+}
+
+inventory::submit! {
+    pulsar_air::clouds::CloudsRegistration {
+        origin: env!("CARGO_PKG_NAME"),
+        name: "test.clouds",
+        over: |world, _, _| {
+            let (_, SkyHere { held, room, .. }) = sky(world)?;
+            Some(pulsar_air::clouds::Clouds { cover: 1.0, held, room })
+        },
+        change: |world, _, _, amount| {
+            let Some((entity, mut sky)) = sky(world) else { return 0.0 };
+            let moves = amount.clamp(-sky.held, sky.room);
+            sky.held += moves;
+            sky.room -= moves;
+            world.insert(entity, sky);
+            moves
+        },
+        rain: |world, _| sky(world).map_or(0.0, |(_, sky)| sky.rain),
+    }
+}
+
 /// A sea bed at -6 m and land at 1 m from x = 20, with a channel in it at -3 m
 /// or, when that is dug at 52, a pit.
 fn coast(x: f64, z: f64, dug: f64) -> f64 {
@@ -990,4 +1023,96 @@ fn a_lake_that_no_ground_holds_stays_as_it_was_placed() {
     level.ground.dig(20.0);
     level.play(1.0);
     assert_eq!(lake_level(&level), Some(-0.5));
+}
+
+#[test]
+fn a_bucket_collects_a_cloud_and_makes_one() {
+    let mut level = Level::new();
+    let bucket = level.bucket(1000.0);
+    level.play(0.1);
+    let over = Vec3::new(5.0, 0.0, 5.0);
+    let call = |level: &mut Level, method, litres: f64| {
+        level.call::<FluidContainerComponent, f64>(
+            bucket,
+            method,
+            vec![Box::new(over), Box::new(300.0f32), Box::new(litres)],
+        )
+    };
+    assert_eq!(call(&mut level, "fill_from_clouds", 100.0), Ok(0.0), "no sky");
+
+    let home = level.world.spawn();
+    let sky_here = SkyHere {
+        held: 1.2,
+        room: 0.5,
+        rain: 0.0,
+    };
+    level.world.insert(home, sky_here);
+    let all = |level: &mut Level| sky(&level.world).unwrap().1.held * 1000.0 + level.litres(bucket);
+    // As much as is asked for, then as much as there is room for.
+    let got = call(&mut level, "fill_from_clouds", 300.0).unwrap();
+    assert!((got - 300.0).abs() < 1e-3, "{got}");
+    let got = call(&mut level, "fill_from_clouds", 5000.0).unwrap();
+    assert!((got - 700.0).abs() < 1e-3, "{got}");
+    assert!((level.litres(bucket) - 1000.0).abs() < 1e-3);
+    assert!((all(&mut level) - 1200.0).abs() < 1e-3);
+    // The sky takes what it has room for.
+    let gave = call(&mut level, "pour_into_clouds", 400.0).unwrap();
+    assert!((gave - 400.0).abs() < 1e-3, "{gave}");
+    let gave = call(&mut level, "pour_into_clouds", 5000.0).unwrap();
+    assert!((gave - 600.0).abs() < 1e-3, "{gave}");
+    assert!((all(&mut level) - 1200.0).abs() < 1e-3);
+    level.assert_exact();
+
+    let oil = level.attach(
+        home,
+        FluidContainerComponent {
+            start_litres: 5.0,
+            fluid: "oil".into(),
+            ..Default::default()
+        },
+    );
+    level.play(0.1);
+    let args: Vec<Box<dyn Any>> = vec![Box::new(over), Box::new(300.0f32), Box::new(1.0f64)];
+    let wrong = level.call::<FluidContainerComponent, f64>(oil, "pour_into_clouds", args);
+    assert!(wrong.is_err(), "oil does not rise");
+}
+
+#[test]
+fn rain_fills_a_dry_pond_while_it_falls() {
+    let mut level = Level::new();
+    let object = level.object("Pond", [16.0, -1.5, 16.0]);
+    level.attach(
+        object,
+        FluidPortComponent {
+            kind: FluidPortKind::Rain,
+            catchment_m2: 10_000.0,
+            radius: 3.0,
+            ..Default::default()
+        },
+    );
+    let home = level.world.spawn();
+    // A shower of 36 mm an hour: 0.1 m³ a second on the whole catchment.
+    let shower = SkyHere {
+        held: 0.0,
+        room: 0.0,
+        rain: 1e-5,
+    };
+    level.world.insert(home, SkyHere { rain: 0.0, ..shower });
+    level.play(2.0);
+    assert_eq!(level.surface([16.0, 0.0, 16.0]), None, "dry");
+
+    level.world.insert(home, shower);
+    level.play(61.0);
+    let volume = level.fluid(|world| world.in_tiles().m3());
+    assert!((volume - 6.0).abs() < 0.2, "{volume} m³ in a minute");
+    let level_now = level.surface([16.0, 0.0, 16.0]).expect("wet");
+    assert!(level_now > -2.0 && level_now < -1.9, "{level_now}");
+
+    // It stops, within a second.
+    level.world.insert(home, SkyHere { rain: 0.0, ..shower });
+    level.play(1.1);
+    let stopped = level.fluid(|world| world.in_tiles().m3());
+    level.play(5.0);
+    assert_eq!(level.fluid(|world| world.in_tiles().m3()), stopped);
+    level.assert_exact();
 }

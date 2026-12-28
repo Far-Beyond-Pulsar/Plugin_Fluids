@@ -35,6 +35,9 @@ pub const BLOCKS_SETTING: &str = "fluids_as_blocks";
 
 /// Frames between looks for an object that is not there.
 const LOOK_AGAIN: u64 = 30;
+/// Frames until an object is told again how much it rains there: the clouds
+/// over it do not go by faster.
+const RAIN_AGAIN: u64 = 60;
 
 /// A component that puts something in the fluid world.
 pub(crate) trait InFluid: Component {
@@ -95,12 +98,20 @@ impl Scene<'_> {
     pub fn object(&mut self, name: &str) -> Option<Entity> {
         self.names.find(self.world, name)
     }
+
+    /// What rains on the component's object: metres of water a second.
+    pub fn rain(&mut self) -> Result<f64, Not> {
+        let at = self.object_at(self.owner)?.w_axis.truncate();
+        Ok(self.names.rain(self.world, self.owner, at))
+    }
 }
 
-/// Objects by name, found once.
+/// Objects by name, found once, and how much it rained on them, each with
+/// when that was looked up.
 #[derive(Default)]
 struct Names {
     found: HashMap<String, (Option<Entity>, u64)>,
+    rain: HashMap<Entity, (f64, u64)>,
     frame: u64,
 }
 
@@ -118,6 +129,17 @@ impl Names {
             .map(|(entity, _)| entity);
         self.found.insert(name.to_string(), (found, self.frame));
         found
+    }
+
+    fn rain(&mut self, world: &World, object: Entity, at: DVec3) -> f64 {
+        match self.rain.get(&object) {
+            Some((rain, looked)) if self.frame < looked + RAIN_AGAIN => *rain,
+            _ => {
+                let rain = pulsar_air::clouds::rain(world, at);
+                self.rain.insert(object, (rain, self.frame));
+                rain
+            }
+        }
     }
 }
 

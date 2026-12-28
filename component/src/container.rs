@@ -5,6 +5,8 @@ use std::collections::BTreeMap;
 use engine_class_derive::{engine_class, world_component};
 use fluids_sim::{Amount, Contents, Place};
 use glam::Vec3;
+use pulsar_air::clouds;
+use pulsar_class::replication::has_authority;
 use pulsar_scenedb::{Entity, World, component_methods};
 
 use crate::fluids;
@@ -100,6 +102,27 @@ fn at(world: &World, container: Entity, point: Vec3) -> Result<Point, String> {
     }))
 }
 
+/// The room in the container for what clouds have, or what of that it holds:
+/// both in litres.
+fn cloud_water(world: &World, container: Entity, point: Vec3) -> Result<(f64, f64), String> {
+    if !has_authority(world) {
+        return Err("only the server moves fluid: do it in an event that runs on the server".into());
+    }
+    if !point.is_finite() {
+        return Err("the point is not a place".into());
+    }
+    let (capacity, contents) = held(world, container)?;
+    let water = fluids::named(fluids::DEFAULT)?;
+    if contents
+        .parts()
+        .any(|(fluid, amount)| fluid != water && !amount.is_zero())
+    {
+        return Err("only water comes from clouds and makes them".into());
+    }
+    let holds = contents.total();
+    Ok(((capacity - holds).litres().max(0.0), holds.litres()))
+}
+
 fn moved(contents: Contents) -> f64 {
     contents.total().litres()
 }
@@ -131,6 +154,53 @@ impl FluidContainerComponent {
         FluidLink::of(world, entity)?
             .transfer(Point::Container(entity), to, Amount::from_litres(litres))
             .map(moved)
+    }
+
+    /// Collects up to `litres` of water from the clouds `radius` metres around
+    /// the place over `point`: they thin. Returns the litres that moved.
+    #[world_method(category = "Fluids")]
+    fn fill_from_clouds(
+        world: &mut World,
+        entity: Entity,
+        point: Vec3,
+        radius: f32,
+        litres: f64,
+    ) -> Result<f64, String> {
+        let (room, _) = cloud_water(world, entity, point)?;
+        let (over, radius) = (point.as_dvec3(), f64::from(radius));
+        let took = clouds::take(world, over, radius, litres.min(room) / 1000.0) * 1000.0;
+        let came = FluidLink::of(world, entity)?.transfer(
+            Point::Outside(fluids::named(fluids::DEFAULT)?),
+            Point::Container(entity),
+            Amount::from_litres(took),
+        );
+        let got = came.as_ref().map_or(0.0, |came| came.total().litres());
+        // What did not fit stays up there.
+        clouds::give(world, over, radius, (took - got) / 1000.0);
+        came.map(moved)
+    }
+
+    /// Lets up to `litres` of water rise to the clouds `radius` metres around
+    /// the place over `point`: they grow. Returns the litres that moved.
+    #[world_method(category = "Fluids")]
+    fn pour_into_clouds(
+        world: &mut World,
+        entity: Entity,
+        point: Vec3,
+        radius: f32,
+        litres: f64,
+    ) -> Result<f64, String> {
+        let (_, holds) = cloud_water(world, entity, point)?;
+        let (over, radius) = (point.as_dvec3(), f64::from(radius));
+        let rose = clouds::give(world, over, radius, litres.min(holds) / 1000.0) * 1000.0;
+        let went = FluidLink::of(world, entity)?.transfer(
+            Point::Container(entity),
+            Point::Outside(fluids::named(fluids::DEFAULT)?),
+            Amount::from_litres(rose),
+        );
+        let gave = went.as_ref().map_or(0.0, |went| went.total().litres());
+        clouds::take(world, over, radius, (rose - gave) / 1000.0);
+        went.map(moved)
     }
 
     /// Pours up to `litres` into the container on another object. Returns the
