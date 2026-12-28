@@ -30,7 +30,7 @@ use crate::kept;
 use crate::picture::{Part, Picture, Shown, Site};
 use crate::rules::Rules;
 use crate::seas;
-use crate::simulation::{Point, Shared, Thing};
+use crate::simulation::{Point, Sensed, Shared, Thing};
 use crate::{
     FluidBodyComponent, FluidContainerComponent, FluidFireComponent, FluidPortComponent, FluidSensorComponent,
 };
@@ -630,12 +630,14 @@ pub fn step(ctx: &mut SystemContext<'_>) {
     }
     if let Some(ids) = &session.events {
         for crossing in session.shared.crossings() {
-            let event = if crossing.submerged {
-                events::SUBMERGED
-            } else {
-                events::SURFACED
+            let gas = |gas| vec![DynValue::Str(fluids::name(gas))];
+            let (event, says) = match crossing.what {
+                Sensed::Submerged => (events::SUBMERGED, Vec::new()),
+                Sensed::Surfaced => (events::SURFACED, Vec::new()),
+                Sensed::GasCame(which) => (events::GAS_CAME, gas(which)),
+                Sensed::GasLeft(which) => (events::GAS_LEFT, gas(which)),
             };
-            ids.publish(event, crossing.owner, crossing.sensor, &[]);
+            ids.publish(event, crossing.owner, crossing.sensor, &says);
         }
     }
 }

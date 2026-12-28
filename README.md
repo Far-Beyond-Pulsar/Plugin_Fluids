@@ -25,7 +25,7 @@ exact amount between two ends and return what really moved.
 | Fluid Body | A pond, a lake, a sea: fluid standing at the object's height over whatever ground is in a box under it. With a gas, the open air in the box is full of it |
 | Fluid Port | A spring, a drain, or a pump to the object it names, at a steady rate: also a chimney, a leak, or a fan that airs a room; or the rain that falls around, while the clouds over it rain |
 | Fluid Container | A bucket or a tank. Scripts call `fill_from`, `fill_from_air`, `pour_at`, `pour_into`, `fill_from_clouds`, `pour_into_clouds`, `litres`, `litres_of`, `room`, `contents`, `fluid_number`, `fluid_text`. Raises `filled`, `poured`, `full` and `empty` on its object |
-| Fluid Sensor | Raises `submerged` and `surfaced` on its object. Scripts call `is_submerged`, `metres_under`, `fluid`, `flow`, and for the air there `gas`, `gas_share`, `warmth`; for either `share_of`, `fluid_number`, `fluid_text` |
+| Fluid Sensor | Raises `submerged` and `surfaced` on its object, and `gas_came` and `gas_left` with the gas's name. Scripts call `is_submerged`, `metres_under`, `fluid`, `flow`, and for the air there `gas`, `gas_share`, `warmth`; for either `share_of`, `fluid_number`, `fluid_text` |
 | Fluid Fire | Keeps what burns around it alight: oil on the ground, methane in the air. Scripts call `ignite_at`, `put_out_at` |
 
 A port on an object with a container, or aimed at one, uses the container and
@@ -68,8 +68,6 @@ What it does not do:
 - A door holds gas, not water.
 - Water that fills a room does not push the gas out of it: what has no room left is lost, and accounted as `buried`.
 - The wind does not reach gas on a planet.
-- Lava lights nothing by itself; put a Fluid Fire on it.
-- Nothing tells an object that gas came to it: its script asks its Fluid Sensor.
 - A thin wall that leans more than 20 degrees may leak.
 - There are at most 96 blocks of 8 m with gas at a time. Past them it goes with the wind.
 
@@ -237,8 +235,7 @@ Where the ground drops away the surface leaves the lip at the speed of the flow
 and falls in an arc, with a front, a back and an end. Foam comes from where a
 fall lands and where flows meet, and fades. A wall under water steeper than
 about 56 degrees counts as a drop. The surface itself is drawn from above only,
-as the water plugin's rivers are. There is no spray in the air. Lava does not
-glow.
+as the water plugin's rivers are. There is no spray in the air.
 
 Smoke, steam and flames go to the fog plugin in the same way, as `LiveMedium`s
 (`helio_fog_api`): what the air is at points half a metre apart, in blocks of 8 m,
@@ -255,6 +252,12 @@ one a block, as bright as what glows in it less what the smoke around it keeps, 
 the middle of that and as wide. Flames near each other are one where there would be
 more than 32.
 
+A liquid gives light by itself where its file says so (`look.glow`): lava does, and a slime
+or a potion of the game's own may. The water plugin draws it brighter the deeper it is.
+`look.crust` is how much of that light dark plates keep that cool on it: they drift with it and
+break up where it flows. What is left lights the scene as discs that lie in the surface and shine up
+(`fluids_component::lights`), one a block or fewer, 32 at most.
+
 The level setting "Show Fluids As Blocks" (World Settings, Fluids) shows the
 same fluid as blocks: flat tops at eighths of a cell and upright sides. Nothing
 in the simulation changes.
@@ -267,8 +270,12 @@ its whole box, and the ground hides what lies under it (`fluids_component::at_re
 Phase F1 (pond and bucket) is built and was tried in the editor on an RTX 3060, in a
 mesh and in a voxel level. Phase F2 (looks right) is built. Phase F3 (whole world) is built: fluids are
 saved with a game, players see the server's, and planets, seas and lakes have them. Phase F4 (air and weather)
-is built: one wind, and clouds that are collected, made and rained out. Phase F5 (gas and fire) is built. Of
-what makes a game's fluids its own the fluids themselves are built; its rules and its events are not.
+is built: one wind, and clouds that are collected, made and rained out. Phase F5 (gas and fire) is built.
+Phase F6 (a game's own) is built: its fluids, the rules of a level and the events.
+
+How to use it, and how it works, is on the website: the
+[guide](https://pulsarnative.com/docs/guides/game-dev/fluids) and the
+[developer page](https://pulsarnative.com/docs/engine-dev/gameplay/fluids).
 
 | Crate | Path | What |
 |---|---|---|

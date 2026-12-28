@@ -77,6 +77,8 @@ pub enum Thing {
     Sensor {
         owner: Entity,
         at: Spot,
+        /// The part of the air a gas is that is told of.
+        gas_from: f32,
     },
     /// Gas that is there when play begins, between two heights.
     Gas {
@@ -115,7 +117,14 @@ impl Thing {
                     rate: other,
                 },
             ) => same_end(from, a) && same_end(to, b) && rate == other,
-            (Self::Sensor { owner, at }, Self::Sensor { owner: other, at: b }) => owner == other && near(*at, *b),
+            (
+                Self::Sensor { owner, at, gas_from },
+                Self::Sensor {
+                    owner: other,
+                    at: b,
+                    gas_from: from,
+                },
+            ) => owner == other && near(*at, *b) && gas_from == from,
             (Self::Flame { at, radius }, Self::Flame { at: b, radius: other }) => near(*at, *b) && radius == other,
             _ => self == other,
         }
@@ -147,6 +156,8 @@ enum Placed {
     Container(ContainerId),
     Sensor {
         under: bool,
+        /// The gases there it told of.
+        gases: Vec<FluidId>,
     },
     Gas {
         /// It is not in the air yet.
@@ -177,12 +188,20 @@ pub struct Felt {
     pub flow: Vec3,
 }
 
-/// A sensor went under, or surfaced.
+/// What came to a sensor or left it.
 #[derive(Clone, Copy, Debug)]
 pub struct Crossing {
     pub owner: Entity,
     pub sensor: Entity,
-    pub submerged: bool,
+    pub what: Sensed,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Sensed {
+    Submerged,
+    Surfaced,
+    GasCame(FluidId),
+    GasLeft(FluidId),
 }
 
 pub struct Simulation {
@@ -444,7 +463,10 @@ impl Simulation {
                 self.world.set_takes(container, fluids::those(takes));
                 Placed::Container(container)
             }
-            Thing::Sensor { .. } => Placed::Sensor { under: false },
+            Thing::Sensor { .. } => Placed::Sensor {
+                under: false,
+                gases: Vec::new(),
+            },
             Thing::Gas { .. } => Placed::Gas { due: !self.came_back },
             Thing::Flame { .. } => Placed::Flame,
         };
@@ -725,7 +747,14 @@ impl Simulation {
                         contents,
                     }
                 }
-                (Thing::Sensor { owner, at }, Placed::Sensor { under }) => {
+                (Thing::Sensor { owner, at, gas_from }, Placed::Sensor { under, gases }) => {
+                    let mut crossed = |what| {
+                        crossed(Crossing {
+                            owner: *owner,
+                            sensor: *id,
+                            what,
+                        });
+                    };
                     let globes = self.ground.globes();
                     let felt = self.world.sample(*at).map(|sample| Felt {
                         fluid: sample.fluid,
@@ -736,13 +765,27 @@ impl Simulation {
                     let now = depth > if *under { -SURFACED } else { 0.0 };
                     if now != *under {
                         *under = now;
-                        crossed(Crossing {
-                            owner: *owner,
-                            sensor: *id,
-                            submerged: now,
-                        });
+                        crossed(if now { Sensed::Submerged } else { Sensed::Surfaced });
                     }
-                    Reading::Sensor(felt, self.world.air_at(*at))
+                    let air = self.world.air_at(*at);
+                    let part_of = |gas: FluidId| {
+                        let mut parts = air.iter().flat_map(|air| &air.parts);
+                        parts.find(|(other, _)| *other == gas).map_or(0.0, |(_, part)| *part)
+                    };
+                    gases.retain(|gas| {
+                        let stays = part_of(*gas) >= 0.5 * *gas_from;
+                        if !stays {
+                            crossed(Sensed::GasLeft(*gas));
+                        }
+                        stays
+                    });
+                    for (gas, part) in air.iter().flat_map(|air| &air.parts) {
+                        if part >= gas_from && !gases.contains(gas) {
+                            gases.push(*gas);
+                            crossed(Sensed::GasCame(*gas));
+                        }
+                    }
+                    Reading::Sensor(felt, air)
                 }
                 _ => continue,
             };

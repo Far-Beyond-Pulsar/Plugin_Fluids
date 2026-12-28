@@ -60,10 +60,21 @@ pub fn all() -> [(&'static str, FluidFile); 9] {
             "honey",
             liquid(1400.0, 1.0e-2, 40.0, [0.35, 0.14, 0.01], [0.6, 2.2, 9.0]),
         ),
-        // It does not glow yet: the water plugin's surfaces give no light.
         (
             "lava",
-            tagged("hot", liquid(2700.0, 1.0, 30.0, [0.9, 0.16, 0.02], [40.0; 3])),
+            FluidFile {
+                look: Look {
+                    // As rock is, and brighter than a flame in its cracks.
+                    color: [0.05, 0.03, 0.025],
+                    extinction: [40.0; 3],
+                    glow: [1600.0, 280.0, 16.0],
+                    crust: 0.98,
+                    foam: 0.0,
+                    ripples: 0.0,
+                    ..Look::default()
+                },
+                ..tagged("hot", liquid(2700.0, 1.0, 30.0, [0.0; 3], [0.0; 3]))
+            },
         ),
         // Soot swallows most of the light.
         ("smoke", gas(1.2, 300.0, 8.0, [0.32, 0.3, 0.28], 0.9)),

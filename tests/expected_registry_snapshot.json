@@ -731,6 +731,12 @@
           "type": "bool"
         },
         {
+          "name": "gas_from",
+          "display_name": "Gas From",
+          "category": "Sensor",
+          "type": "f32"
+        },
+        {
           "name": "offset",
           "display_name": "Offset",
           "category": "Sensor",
@@ -744,6 +750,17 @@
           "category": "Sensor",
           "params": [],
           "return_type": "bool",
+          "flags": {
+            "side_effect_free": true,
+            "deterministic": false
+          }
+        },
+        {
+          "name": "get_gas_from",
+          "display_name": "Get Gas_from",
+          "category": "Sensor",
+          "params": [],
+          "return_type": "f32",
           "flags": {
             "side_effect_free": true,
             "deterministic": false
@@ -768,6 +785,22 @@
             {
               "name": "value",
               "type": "bool"
+            }
+          ],
+          "return_type": null,
+          "flags": {
+            "side_effect_free": false,
+            "deterministic": false
+          }
+        },
+        {
+          "name": "set_gas_from",
+          "display_name": "Set Gas_from",
+          "category": "Sensor",
+          "params": [
+            {
+              "name": "value",
+              "type": "f32"
             }
           ],
           "return_type": null,

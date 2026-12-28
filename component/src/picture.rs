@@ -4,7 +4,8 @@ use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
 use fluids_sim::{
-    Ball, BallId, BodyId, FluidId, Frame, Land, Patch, SeaChange, SeaPoint, Spot, Stamp, Style, TileKey, Vertex, World,
+    Ball, BallId, BodyId, BrickKey, FluidId, Frame, Land, Patch, SeaChange, SeaPoint, Spot, Stamp, Style, TileKey,
+    Vertex, World,
 };
 use glam::{DMat3, DMat4, DQuat, DVec3};
 use helio_fog_api::LiveMedium;
@@ -18,6 +19,7 @@ use pulsar_solids::Placement;
 use crate::fluids;
 use crate::globes::Globes;
 use crate::ground::to_world;
+use crate::lights::{Pool, Shines, in_few, pools};
 use crate::smoke::{Cube, Puffs};
 
 /// Metres between the squares of one mesh at most: farther out, places in it
@@ -34,8 +36,9 @@ pub enum Of {
     /// The bits of the sea's object.
     Sea(u64),
     Air(Cube),
-    /// What glows in it.
+    /// What glows in it: flames, and what is in it of glowing liquids.
     Light(Cube),
+    Pool(Cube),
 }
 
 /// What is to be seen of a part.
@@ -46,7 +49,7 @@ pub enum Shown {
     Change(SurfaceChange),
     /// Smoke, and what glows in it.
     Medium(LiveMedium),
-    /// What a flame gives its surroundings.
+    /// What flames and glowing liquids give their surroundings.
     Light(LiveLight),
 }
 
@@ -77,13 +80,15 @@ impl Site {
     }
 
     /// A place along its ground's axes and up. It has no way round.
-    pub(crate) fn at(ball: Option<&Ball>, land: Land, at: [f64; 3]) -> Self {
-        let position = ball.map_or_else(|| to_world(at), |ball| ball.point(Spot { land, at }));
+    fn at(ball: Option<&Ball>, spot: Spot) -> Self {
+        let position = ball.map_or_else(|| to_world(spot.at), |ball| ball.point(spot));
+        let position = DVec3::from_array(position);
+        let up = ball.map_or(DVec3::Y, |_| position.normalize_or(DVec3::Y));
         let place = Placement {
-            position: DVec3::from_array(position),
-            ..Placement::IDENTITY
+            position,
+            rotation: DQuat::from_rotation_arc(DVec3::Y, up),
         };
-        let ball = land.on_ball().map(|(ball, _)| ball);
+        let ball = spot.land.on_ball().map(|(ball, _)| ball);
         Self { ball, place }
     }
 
@@ -129,6 +134,8 @@ struct Square {
     stamp: Stamp,
     patches: Vec<Patch>,
     change: Option<(BodyId, ChangedSquare)>,
+    /// What of it glows.
+    pools: Vec<(BrickKey, Pool)>,
 }
 
 /// Keeps what of the surface did not change.
@@ -143,6 +150,7 @@ pub(crate) struct Painter {
     puffs: Puffs,
     regions: BTreeMap<u32, Region>,
     squares: HashMap<TileKey, Square>,
+    pools: BTreeMap<BrickKey, Pool>,
 }
 
 impl Painter {
@@ -206,8 +214,12 @@ impl Painter {
         for (cube, site, medium) in self.puffs.media(world) {
             picture.parts.insert((0, Of::Air(cube)), (site, Shown::Medium(medium)));
         }
-        for (cube, site, light) in self.puffs.lights(world) {
-            picture.parts.insert((0, Of::Light(cube)), (site, Shown::Light(light)));
+        let flames = self.puffs.lights().map(|light| (Of::Light(light.0), light));
+        let liquids = in_few(&self.pools).map(|light| (Of::Pool(light.0), light));
+        for (of, (_, spot, light)) in flames.chain(liquids) {
+            let ball = spot.land.on_ball().and_then(|(ball, _)| world.ball(ball));
+            let site = Site::at(ball, spot);
+            picture.parts.insert((0, of), (site, Shown::Light(light)));
         }
         Some(picture)
     }
@@ -231,12 +243,14 @@ impl Painter {
                 Some(square) if !is_new => square,
                 known => {
                     let region = known.map_or_else(|| self.region_for(world, key), |square| square.region);
-                    let frame = &self.regions[&region].frame;
-                    let change = world.changes(key, frame);
+                    let at = &self.regions[&region];
+                    let change = world.changes(key, &at.frame);
+                    let patches = world.patches(key, &at.frame, self.style);
                     Square {
                         region,
                         stamp,
-                        patches: world.patches(key, frame, self.style),
+                        pools: pools(&patches, &at.frame, at.id.zip(at.ball.as_ref())),
+                        patches,
                         change: change.map(|change| (change.sea, square_of(&change))),
                     }
                 }
@@ -250,6 +264,10 @@ impl Painter {
             if let Some((_, changed)) = regions.get_mut(&gone.region) {
                 *changed = true;
             }
+        }
+        self.pools.clear();
+        for (key, pool) in self.squares.values().flat_map(|square| &square.pools) {
+            self.pools.entry(*key).or_default().add(pool);
         }
         self.regions.retain(|number, _| regions.contains_key(number));
         for (number, region) in &mut self.regions {

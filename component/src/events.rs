@@ -21,6 +21,8 @@ pub struct Told {
 
 const SENSOR: &str = "FluidSensorComponent";
 const CONTAINER: &str = "FluidContainerComponent";
+/// The gas it is about, by its name.
+const WHICH: &[(&str, FieldType)] = &[("gas", FieldType::Str)];
 /// The fluid that moved, by its name, and how many litres of it.
 const MOVED: &[(&str, FieldType)] = &[("fluid", FieldType::Str), ("litres", FieldType::F64)];
 
@@ -32,6 +34,10 @@ const fn told(class: &'static str, name: &'static str, says: &'static [(&'static
 pub const SUBMERGED: Told = told(SENSOR, "submerged", &[]);
 /// Fluid fell below the sensor.
 pub const SURFACED: Told = told(SENSOR, "surfaced", &[]);
+/// A gas is as much of the air at the sensor as it tells of.
+pub const GAS_CAME: Told = told(SENSOR, "gas_came", WHICH);
+/// It is less than half of that again.
+pub const GAS_LEFT: Told = told(SENSOR, "gas_left", WHICH);
 /// A container got more of a fluid. While one runs into it that is told once a
 /// frame, with all that came in it.
 pub const FILLED: Told = told(CONTAINER, "filled", MOVED);
@@ -42,7 +48,7 @@ pub const FULL: Told = told(CONTAINER, "full", &[]);
 /// The last of what a container held is gone.
 pub const EMPTY: Told = told(CONTAINER, "empty", &[]);
 
-const ALL: [Told; 6] = [SUBMERGED, SURFACED, FILLED, POURED, FULL, EMPTY];
+const ALL: [Told; 8] = [SUBMERGED, SURFACED, GAS_CAME, GAS_LEFT, FILLED, POURED, FULL, EMPTY];
 
 const NAMESPACE: &str = "fluids";
 const WHOSE: [&str; 2] = ["entity", "component"];

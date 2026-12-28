@@ -350,6 +350,8 @@ pub fn surface_look(id: FluidId) -> SurfaceLook {
         extinction,
         foam,
         ripples,
+        glow,
+        crust,
         ..
     } = look(id);
     SurfaceLook {
@@ -357,6 +359,8 @@ pub fn surface_look(id: FluidId) -> SurfaceLook {
         extinction,
         foam,
         ripples,
+        glow,
+        crust,
     }
 }
 

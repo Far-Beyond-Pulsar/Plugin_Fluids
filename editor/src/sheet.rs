@@ -49,6 +49,9 @@ pub struct FluidSheet {
     pub glow_color: [f32; 4],
     #[property(category = "Look", label = "Glow Brightness")]
     pub glow: f32,
+    /// How much of the glow dark plates keep.
+    #[property(category = "Look", label = "Crust")]
+    pub crust: f32,
 
     #[property(category = "Fire", label = "Burns")]
     pub burns: bool,
@@ -134,6 +137,7 @@ impl FluidSheet {
             foam: file.look.foam,
             ripples: file.look.ripples,
             wisps: file.look.wisps,
+            crust: file.look.crust,
             glow_color,
             glow,
             burns: file.burns.is_some(),
@@ -151,8 +155,8 @@ impl FluidSheet {
     /// Whether it has a property at all: a gas has no foam.
     pub fn shows(&self, property: &str) -> bool {
         match property {
-            "thickness" | "glide" | "dries" | "foam" | "ripples" => !self.gas,
-            "warmth" | "wisps" | "glow_color" | "glow" => self.gas,
+            "thickness" | "glide" | "dries" | "foam" | "ripples" | "crust" => !self.gas,
+            "warmth" | "wisps" => self.gas,
             "burned_depth" => self.burns && !self.gas,
             "burned_share" => self.burns && self.gas,
             "into" | "makes" | "spreads" | "flame_color" | "flame" => self.burns,
@@ -184,6 +188,7 @@ impl FluidSheet {
         file.look.foam = self.foam;
         file.look.ripples = self.ripples;
         file.look.wisps = self.wisps;
+        file.look.crust = self.crust;
         file.look.glow = lit(self.glow_color, self.glow);
         file.burns = self.burns.then(|| Burns {
             into: self.into.to_string(),
@@ -260,8 +265,9 @@ pub fn seen_through(file: &FluidFile, metres: f32) -> [f32; 3] {
         let mut gives = look.color[part];
         if file.gas {
             stops = look.extinction.iter().sum::<f32>() / 3.0;
-            gives += look.glow[part] / stops.max(1.0e-6);
-        } else {
+        }
+        gives += look.glow[part] / stops.max(1.0e-6);
+        if !file.gas {
             // In and out again.
             stops *= 2.0;
         }
