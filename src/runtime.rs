@@ -1,14 +1,16 @@
 //! What the fluids plugin registers for a game and the editor.
 
 use engine_backend::scene::class_spec::ActorTable;
-use engine_backend::scene::game_hooks::{BeforeSaveRegistration, LevelEndRegistration};
+use engine_backend::scene::game_hooks::{AssetChangedRegistration, BeforeSaveRegistration, LevelEndRegistration};
 use engine_backend::scene::{ClassSpec, ComponentsBuilder};
 use fluids_component::at_rest::BodiesAtRest;
+use fluids_component::fluids::{FluidFile, file};
 use fluids_component::{
     FluidBodyComponent, FluidContainerComponent, FluidFireComponent, FluidPortComponent, FluidSensorComponent,
     FluidStateComponent, events, online, session,
 };
 use pulsar_class::replication::ReplicatedStateRegistration;
+use pulsar_content::PathFileReader;
 use pulsar_world_registry::{
     ComponentEventRegistration, Presentation, SceneSubsystemRegistration, System, systems::COMPONENTS,
 };
@@ -91,6 +93,20 @@ pub(crate) fn build(p: &mut pulsar_plugins::PluginBuilder) {
         origin: p.origin(),
         name: "fluids.state",
         before_save: session::before_save,
+    });
+
+    // The game's own fluids ship with the levels that name them.
+    p.add(PathFileReader {
+        origin: p.origin(),
+        extension: file::EXTENSION,
+        needs: FluidFile::needs,
+    });
+
+    // An edited fluid flows and looks as its file says now.
+    p.add(AssetChangedRegistration {
+        origin: p.origin(),
+        name: "fluids.files",
+        on_changed: fluids_component::fluids::asset_changed,
     });
 
     // Players see the server's water.

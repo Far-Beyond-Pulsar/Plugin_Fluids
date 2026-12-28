@@ -1,6 +1,10 @@
 //! What the plugin adds to the editor (the `editor` feature).
 
+use std::sync::Arc;
+
 use fluids_component::session::BLOCKS_SETTING;
+use fluids_editor::{FluidFilesProvider, PROVIDER};
+use plugin_manager::PluginEditorProvider;
 use ui_level_editor::extend::{WorldSettingField, WorldSettingKind};
 
 pub(crate) fn build(p: &mut pulsar_plugins::PluginBuilder) {
@@ -9,6 +13,12 @@ pub(crate) fn build(p: &mut pulsar_plugins::PluginBuilder) {
         origin: p.origin(),
         format: pulsar_plugins::IconFormat::Png,
         bytes: include_bytes!("../icon.png"),
+    });
+    // `.fluid` files.
+    p.add(PluginEditorProvider {
+        origin: p.origin(),
+        id: PROVIDER,
+        create: || Arc::new(FluidFilesProvider),
     });
     p.add(WorldSettingField {
         origin: p.origin(),

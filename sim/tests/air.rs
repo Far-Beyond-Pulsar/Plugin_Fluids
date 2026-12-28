@@ -483,7 +483,7 @@ fn gas_let_out_beside_a_wall_stays_on_its_side() {
 /// What is to be seen at every point: the smoke, and the flame.
 fn seen(world: &World) -> Vec<([f64; 3], [f32; 2])> {
     let smoke = |fluid: FluidId| [f32::from(u8::from(fluid == SMOKE)), 0.0];
-    let values = world.air_values(smoke, [0.0, 1.0]);
+    let values = world.air_values(smoke, |_| [0.0, 1.0]);
     let side = BRICK_POINTS;
     let of_brick = |brick: BrickView<'_>| {
         let points = world.air_points(brick.key(), &values).expect("it is there");

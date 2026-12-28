@@ -14,11 +14,15 @@
 //!   what the server said last, or to how the level was made.
 //! - A brick of air with gas or fire in it is told of likewise, a second
 //!   apart at least and within [`AIR_BYTES_PER_S`].
+//! - Every program numbers its fluids by itself ([`crate::fluids`]), so the
+//!   server says what its numbers mean, and what names one that is not heard
+//!   of yet waits for that.
 //! - A bucket or a tank holds what the server says. A script there moves no
 //!   fluid: the server's does.
 //!
 //! It costs what moves. A lake nobody touched is never spoken of.
 
+use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use fluids_sim::{
@@ -31,6 +35,7 @@ use pulsar_scenedb::{Entity, World};
 use pulsar_world_registry::WorldComponentClass;
 
 use crate::FluidContainerComponent;
+use crate::fluids;
 use crate::globes::hash;
 use crate::session::FluidLink;
 use crate::simulation::{Shared, is_same};
@@ -62,7 +67,7 @@ const GRACE: u64 = 60;
 /// What a message is about, in the top bits of its key.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Subject {
-    /// The server tells of its fluid. It says so once.
+    /// The server tells of its fluid, and what the fluids are by their ids.
     Fluid,
     /// By a hash of its [`TileKey`], which its messages begin with. Two of a
     /// world have the same by a chance of one in 10^10, and then one of them
@@ -118,6 +123,8 @@ impl Subject {
 pub(crate) struct Teller {
     /// Nobody was told anything.
     anew: bool,
+    /// How many fluids there were when they were told of.
+    fluids: usize,
     /// Which world it was: after a failure it is another ([`crate::simulation`]).
     rebuilt: u32,
     /// The step each square was told at.
@@ -150,8 +157,10 @@ impl Teller {
     pub fn tell(&mut self, world: &mut Fluid, rebuilt: u32, say: &mut dyn FnMut(u64, Vec<u8>)) {
         let now = world.steps_taken();
         let stirred = world.stirred();
+        if std::mem::replace(&mut self.fluids, world.fluids().len()) != world.fluids().len() {
+            say(Subject::Fluid.key(), fluids::references().join("\n").into_bytes());
+        }
         if std::mem::take(&mut self.anew) {
-            say(Subject::Fluid.key(), vec![1]);
             self.rebuilt = rebuilt;
             self.due = world.changed_squares().map(|(key, _)| key).collect();
             self.counted = now;
@@ -447,8 +456,54 @@ impl Heard {
     }
 }
 
+/// The fluids of this program by the server's ids.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Ids(Vec<FluidId>);
+
+impl Ids {
+    fn read(piece: &[u8]) -> Option<Self> {
+        let names = std::str::from_utf8(piece).ok()?;
+        Some(Self(names.lines().map(fluids::known).collect()))
+    }
+
+    fn of(&self, id: FluidId) -> Option<FluidId> {
+        let known = self.0.get(usize::from(id.0)).copied();
+        // Those of every game have the same everywhere.
+        known.or((usize::from(id.0) < fluids::built_in()).then_some(id))
+    }
+}
+
 /// Reads a message. `Ok(None)`: what it is of is not here yet.
-fn read(scene: &World, key: u64, piece: &[u8]) -> Result<Option<Heard>, String> {
+fn read(scene: &World, ids: &Ids, key: u64, piece: &[u8]) -> Result<Option<Heard>, String> {
+    let is_known = Cell::new(true);
+    let name = |id| {
+        ids.of(id).unwrap_or_else(|| {
+            is_known.set(false);
+            id
+        })
+    };
+    let mut heard = read_as_told(scene, key, piece)?;
+    match &mut heard {
+        Some(Heard::Square(_, Some(told))) => {
+            told.square.rename(name);
+            if let Some((_, standing)) = &mut told.body {
+                standing.rename(name);
+            }
+        }
+        Some(Heard::Brick(_, Some(told))) => told.brick.rename(name),
+        Some(Heard::Body(_, Some(standing))) => standing.rename(name),
+        Some(Heard::Container(_, holds)) => {
+            let mut here = Contents::default();
+            holds.parts().for_each(|(fluid, amount)| here.add(name(fluid), amount));
+            *holds = here;
+        }
+        _ => {}
+    }
+    Ok(heard.filter(|_| is_known.get()))
+}
+
+/// Reads a message, with the server's ids.
+fn read_as_told(scene: &World, key: u64, piece: &[u8]) -> Result<Option<Heard>, String> {
     let unreadable = || "unreadable".to_string();
     Ok(Some(match Subject::of(key) {
         Subject::Fluid => Heard::Fluid,
@@ -505,7 +560,10 @@ pub fn hear(scene: &mut World, key: u64, piece: &[u8]) -> Result<bool, String> {
     let Some(shared) = shared(scene) else { return Ok(false) };
     // A container that is gone has nobody to tell.
     let gone = piece.is_empty() && matches!(Subject::of(key), Subject::Container(_));
-    match read(scene, key, piece)? {
+    if Subject::of(key) == Subject::Fluid {
+        shared.name_fluids(Ids::read(piece).ok_or("unreadable")?);
+    }
+    match read(scene, &shared.fluid_ids(), key, piece)? {
         Some(heard) => shared.hear(heard),
         None => return Ok(gone),
     }
@@ -766,7 +824,7 @@ mod tests {
     };
 
     fn lake(ground: &dyn Terrain) -> Fluid {
-        let mut world = Fluid::new(Settings::default(), crate::fluids::all());
+        let mut world = Fluid::new(Settings::default(), fluids::all());
         assert_eq!(world.settings().cell, CellSize::default());
         let spec = BodySpec {
             fluid: FluidId(0),
@@ -784,7 +842,7 @@ mod tests {
 
     /// Hands a message on as the network does.
     fn pass(key: u64, piece: &[u8]) -> Heard {
-        read(&World::new(), key, piece)
+        read(&World::new(), &Ids::default(), key, piece)
             .expect("readable")
             .expect("of the fluid")
     }
@@ -874,6 +932,43 @@ mod tests {
         println!("{most} m apart after 20 seconds");
         assert!(most < 0.1, "{most}");
         assert!(player.balance().is_empty());
+    }
+
+    /// Its server read the game's fluids in another order, or more of them.
+    #[test]
+    fn what_a_server_calls_a_fluid_is_what_it_is_here() {
+        let name = Name {
+            object: "Bucket".into(),
+            nth: 0,
+        };
+        let (key, piece) = (Subject::Container(1).key(), |id| {
+            name.with(&Contents::of(FluidId(id), Amount(5)))
+        });
+        let standing = |id| {
+            let ground = HeightField(|x, y| plain(x, y, false));
+            let mut standing = lake(&ground).stands(BodyId(0)).expect("the lake");
+            standing.rename(|_| FluidId(id));
+            standing
+        };
+        let told = |ids: &Ids, id| {
+            let mut piece = Vec::new();
+            standing(id).write(&mut piece);
+            read(&World::new(), ids, Subject::Body(BodyId(0)).key(), &piece).expect("readable")
+        };
+        let ids = Ids::read(b"oil\nwater\nlava").expect("names");
+        for (id, here) in [(0, 1), (1, 0), (2, 3)] {
+            let Some(Heard::Body(_, Some(heard))) = told(&ids, id) else {
+                panic!("{id} is not known");
+            };
+            assert_eq!(heard, standing(here));
+        }
+        // It says more of them than were heard of: that waits.
+        assert!(told(&ids, 200).is_none());
+        assert!(told(&Ids::default(), 3).is_some(), "every game has it");
+        assert_eq!(
+            read(&World::new(), &ids, key, &piece(0)).map(|heard| heard.is_none()),
+            Ok(true)
+        );
     }
 
     #[test]

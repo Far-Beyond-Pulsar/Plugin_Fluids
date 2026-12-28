@@ -33,6 +33,8 @@ pub mod hulls;
 pub mod kept;
 pub mod liquids;
 pub mod online;
+#[cfg(feature = "editor")]
+mod picker;
 pub mod picture;
 pub mod port;
 mod seas;

@@ -265,6 +265,25 @@ impl World {
         &self.fluids
     }
 
+    /// From now on there are these fluids: those it had, each under its id and
+    /// maybe flowing or burning another way, and more after them.
+    ///
+    /// # Panics
+    /// With fewer fluids, or a gas that is none any more: what is in the world
+    /// would be of nothing.
+    pub fn set_fluids(&mut self, fluids: Fluids) {
+        for (id, old) in self.fluids.iter() {
+            let now = fluids.get(id).map(|fluid| fluid.is_gas);
+            assert_eq!(now, Some(old.is_gas), "{} is another fluid now", old.name);
+        }
+        self.fluids = fluids;
+        self.steps.plane = steps(&self.settings, &self.fluids, GRAVITY);
+        for (id, ball) in &self.grid.balls {
+            let steps = steps(&self.settings, &self.fluids, ball.gravity);
+            self.steps.balls.insert(*id, steps);
+        }
+    }
+
     /// Gives the world a ball to have fluid on, or changes how strongly one
     /// pulls. The plane is always there. One of another size is another ball:
     /// whatever is on it goes ([`Self::remove_ball`]).

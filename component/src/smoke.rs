@@ -10,7 +10,7 @@ use glam::{DMat3, DQuat, DVec3};
 use helio_fog_api::{LiveMedium, MediumBlock, MediumPoint};
 use pulsar_solids::Placement;
 
-use crate::fluids::{self, GasLook};
+use crate::fluids;
 use crate::ground::to_world;
 use crate::picture::Site;
 
@@ -18,9 +18,6 @@ use crate::picture::Site;
 type Seen = [f32; 8];
 type Points = Arc<[MediumPoint]>;
 
-/// The light a flame gives a metre of it: across one it is as bright as a
-/// white wall in the sun.
-const FLAME: Seen = [0.0, 0.0, 0.0, 0.0, 14.0, 4.5, 0.8, 0.0];
 /// Less than this a metre is not seen at all.
 const LEAST: f32 = 1.0e-4;
 /// Metres the ground of a planet may bend away under one cube of blocks, which
@@ -129,11 +126,17 @@ impl Puffs {
         }
         profiling::profile_scope!("Fluids::Smoke");
         let look = |gas| {
-            let GasLook { extinction, albedo } = fluids::gas_look(gas);
-            let [r, g, b] = albedo.map(|part| part * extinction);
-            [r, g, b, extinction, 0.0, 0.0, 0.0, 0.0]
+            let look = fluids::look(gas);
+            let extinction = look.extinction.iter().sum::<f32>() / 3.0;
+            let [r, g, b] = look.color.map(|part| part * extinction);
+            let [red, green, blue] = look.glow;
+            [r, g, b, extinction, red, green, blue, 0.0]
         };
-        let values = world.air_values(look, FLAME);
+        let flame = |fuel| {
+            let [red, green, blue] = fluids::flame(fuel);
+            [0.0, 0.0, 0.0, 0.0, red, green, blue, 0.0]
+        };
+        let values = world.air_values(look, flame);
         let revisions: BTreeMap<BrickKey, u64> = world.air().map(|brick| (brick.key(), brick.revision())).collect();
         let is_same = |key: &BrickKey| {
             let old = self.bricks.get(key);
@@ -375,9 +378,9 @@ mod tests {
             all.extend(points(&site, &medium));
         }
         let held: f64 = all.iter().map(|(_, point)| f64::from(point[3]) / 8.0).sum();
-        let look = fluids::gas_look(gas("smoke"));
-        println!("{} points, {held} of {}", all.len(), 20.0 * look.extinction);
-        assert!((held / f64::from(20.0 * look.extinction) - 1.0).abs() < 0.01);
+        let extinction = fluids::look(gas("smoke")).extinction[0];
+        println!("{} points, {held} of {}", all.len(), 20.0 * extinction);
+        assert!((held / f64::from(20.0 * extinction) - 1.0).abs() < 0.01);
         let off = middle(&all).distance(DVec3::from_array(to_world(at.at)));
         assert!(off < 0.01, "{off} m off");
     }

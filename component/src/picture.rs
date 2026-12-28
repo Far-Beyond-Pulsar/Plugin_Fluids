@@ -121,6 +121,8 @@ pub(crate) struct Painter {
     pub style: Style,
     /// The revisions of the world and of its air when it was last looked at.
     seen: Option<[u64; 2]>,
+    /// The fluids looked like this ([`fluids::looks`]).
+    looks: u64,
     until: f64,
     puffs: Puffs,
     regions: BTreeMap<u32, Region>,
@@ -131,6 +133,7 @@ impl Painter {
     pub fn new(style: Style) -> Self {
         Self {
             style,
+            looks: fluids::looks(),
             ..Self::default()
         }
     }
@@ -159,6 +162,9 @@ impl Painter {
     /// The world as it is `now`, in game time, if that is not as it was. `seas`
     /// are the objects of its seas.
     pub fn paint(&mut self, world: &World, seas: &HashMap<BodyId, Entity>, now: f64) -> Option<Picture> {
+        if self.looks != fluids::looks() {
+            *self = Self::new(self.style);
+        }
         let revisions = [world.revision(), world.air_revision()];
         let seen = self.seen.replace(revisions);
         if seen == Some(revisions) {
@@ -254,7 +260,7 @@ fn surfaces<'a>(patches: impl Iterator<Item = &'a Patch>) -> impl Iterator<Item 
         let surface = LiveSurface {
             vertices: Arc::from(vertices),
             indices: Arc::from(indices),
-            look: fluids::look(FluidId(fluid)),
+            look: fluids::surface_look(FluidId(fluid)),
             behind: 0.0,
         };
         (Of::Fluid(fluid), Shown::Surface(surface))

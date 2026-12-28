@@ -121,7 +121,7 @@ impl From<State> for Packed {
             part: kept.part,
             cell: kept.cell,
             balls: balls.map(|(id, ball)| (id.0, ball.radius, ball.gravity)).collect(),
-            fluids: fluids::names(),
+            fluids: fluids::references(),
             data: BASE64_STANDARD.encode(data),
         }
     }
@@ -177,7 +177,7 @@ impl Packed {
         for _ in 0..bricks {
             let key = BrickKey::read(from)?;
             let mut brick = SavedBrick::read(key, from)?;
-            brick.rename(|gas| Some(now(gas)));
+            brick.rename(now);
             kept.bricks.insert(key, (0, Arc::new(brick)));
         }
         Some(kept)

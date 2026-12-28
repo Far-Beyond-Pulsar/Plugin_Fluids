@@ -5,7 +5,7 @@ use engine_class_derive::{engine_class, world_component};
 use fluids_sim::{Area, BodySpec, Supply};
 use glam::{DMat4, DVec3};
 
-use crate::fluids;
+use crate::fluids::{self, FluidName};
 use crate::globes::{Globe, Globes};
 use crate::ground::to_sim;
 use crate::session::{InFluid, Not, Scene};
@@ -27,10 +27,10 @@ use crate::simulation::Thing;
 pub struct FluidBodyComponent {
     #[property(category = "Fluid")]
     pub enabled: bool,
-    /// The fluid's name: water, oil, honey, lava, or a gas: smoke, steam,
-    /// poison, methane or fog.
+    /// Which fluid: water, oil, honey, lava, a gas (smoke, steam, poison,
+    /// methane, fog), or a `.fluid` file of the game's own.
     #[property(category = "Fluid")]
-    pub fluid: String,
+    pub fluid: FluidName,
     /// Metres along X and Z, around the object. The ground decides the shore.
     #[property(min = 1.0, max = 100000.0, step = 1.0, category = "Fluid")]
     pub size: [f32; 2],

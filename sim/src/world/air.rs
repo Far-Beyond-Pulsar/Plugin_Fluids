@@ -38,11 +38,12 @@ impl World {
     }
 
     /// `V` numbers of what is to be seen in each brick of air, whatever they
-    /// mean: `of` a gas where the air is all that, and of a `flame`.
+    /// mean: `of` a gas where the air is all that, and of the `flame` of what
+    /// burns.
     pub fn air_values<const V: usize>(
         &self,
         of: impl Fn(FluidId) -> [f32; V],
-        flame: [f32; V],
+        flame: impl Fn(FluidId) -> [f32; V],
     ) -> HashMap<BrickKey, AirValues<V>> {
         let keys = self.air.views().map(|brick| brick.key());
         let mut values: HashMap<BrickKey, AirValues<V>> =
@@ -50,6 +51,7 @@ impl World {
         for (place, fire) in self.fires() {
             let [x, y, _] = place.middle().at;
             let at = [x, y, fire.height + 0.01];
+            let flame = flame(fire.fuel);
             for (key, pocket, part) in self.air.flame(Spot { at, land: place.land }) {
                 if let Some(values) = values.get_mut(&key) {
                     values.add(pocket, &flame, part * fire.strength);
@@ -128,7 +130,7 @@ impl World {
             return;
         }
         let fluids = self.fluids.clone();
-        saved.rename(|fluid| fluids.is_gas(fluid).then_some(fluid));
+        saved.keep(|fluid| fluids.is_gas(fluid).then_some(fluid));
         self.fires.burning.retain(|place, _| place.brick() != key);
         let burn = |(_, fire): &(_, Fire)| fluids.get(fire.fuel).is_some_and(|fuel| fuel.burns.is_some());
         self.fires.burning.extend(saved.fires.drain(..).filter(burn));

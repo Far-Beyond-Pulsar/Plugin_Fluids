@@ -9,7 +9,7 @@ use pulsar_air::clouds;
 use pulsar_class::replication::has_authority;
 use pulsar_scenedb::{Entity, World, component_methods};
 
-use crate::fluids;
+use crate::fluids::{self, FluidName};
 use crate::session::{FluidLink, InFluid, Not, Scene};
 use crate::simulation::{Point, Reading, Thing};
 
@@ -31,7 +31,7 @@ pub struct FluidContainerComponent {
     /// steam, poison, methane or fog. A litre of gas is one at the pressure
     /// of the air.
     #[property(category = "Container")]
-    pub fluid: String,
+    pub fluid: FluidName,
     /// Metres around a point it scoops from and pours over.
     #[property(min = 0.0, max = 50.0, step = 0.1, category = "Container")]
     pub mouth_radius: f32,
@@ -65,7 +65,11 @@ impl FluidContainerComponent {}
 impl FluidContainerComponent {
     pub(crate) fn hold(&mut self, contents: &Contents) {
         let parts = contents.parts();
-        self.holds = Some(parts.map(|(fluid, amount)| (fluids::name(fluid), amount.0)).collect());
+        self.holds = Some(
+            parts
+                .map(|(fluid, amount)| (fluids::reference(fluid), amount.0))
+                .collect(),
+        );
     }
 
     fn holds(&self) -> Result<Contents, String> {
@@ -255,5 +259,28 @@ impl FluidContainerComponent {
     fn contents(world: &World, entity: Entity) -> Result<String, String> {
         let (_, contents) = held(world, entity)?;
         Ok(contents.main().map_or_else(String::new, fluids::name))
+    }
+
+    /// The litres it holds of this fluid, or of any fluid with this tag:
+    /// "water", "drinkable".
+    #[world_method(pure, category = "Fluids")]
+    fn litres_of(world: &World, entity: Entity, fluid_or_tag: String) -> Result<f64, String> {
+        let (_, contents) = held(world, entity)?;
+        let parts = contents.parts().filter(|(fluid, _)| fluids::is(*fluid, &fluid_or_tag));
+        Ok(parts.map(|(_, amount)| amount.litres()).sum())
+    }
+
+    /// The number the fluid it holds most of has under this name in its file,
+    /// or 0.
+    #[world_method(pure, category = "Fluids")]
+    fn fluid_number(world: &World, entity: Entity, name: String) -> Result<f64, String> {
+        Ok(fluids::number(held(world, entity)?.1.main(), &name))
+    }
+
+    /// The text the fluid it holds most of has under this name in its file, or
+    /// nothing.
+    #[world_method(pure, category = "Fluids")]
+    fn fluid_text(world: &World, entity: Entity, name: String) -> Result<String, String> {
+        Ok(fluids::text(held(world, entity)?.1.main(), &name))
     }
 }

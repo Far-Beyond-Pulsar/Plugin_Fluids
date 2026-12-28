@@ -9,12 +9,14 @@ description = "Fluids (`pulsar.fluids`): the plugin's root crate, the one place 
 # The plugin as a library of its own, loaded by the editor from plugins/editor:
 # cargo build -p <this package> --release --features dll
 dll = ["editor", "dep:plugin_editor_api", "plugin_editor_api/editor", "plugin_editor_api/shared-dylibs"]
-editor = ["dep:ui_level_editor", "dep:rust-i18n"]
+editor = ["fluids_component/editor", "dep:fluids_editor", "dep:plugin_manager", "dep:ui_level_editor", "dep:rust-i18n"]
 
 [dependencies]
 # The plugin library's editor plugin entry point (feature `dll`).
 plugin_editor_api = { workspace = true, optional = true }
-# The editor's extension points.
+# The editor's extension points, and the editor of `.fluid` files.
+fluids_editor = { workspace = true, optional = true }
+plugin_manager = { workspace = true, optional = true }
 ui_level_editor = { workspace = true, optional = true }
 # The editor's text in the current language.
 rust-i18n = { workspace = true, optional = true }
@@ -24,6 +26,7 @@ fluids_component = { workspace = true }
 # The engine seams the plugin registers into.
 engine_backend = { path = "../../../crates/core/engine_backend", default-features = false }
 pulsar_class = { workspace = true }
+pulsar_content = { workspace = true }
 pulsar_world_registry = { workspace = true }
 pulsar_liquids = { workspace = true }
 inventory = { workspace = true }

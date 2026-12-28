@@ -22,12 +22,13 @@ use parking_lot::{Condvar, Mutex, MutexGuard, RwLock};
 use pulsar_liquids::Solid;
 use pulsar_scenedb::Entity;
 
+use crate::fluids;
 use crate::globes::Globes;
 use crate::ground::{Change, Ground, Source};
 use crate::hulls::hull;
 use crate::kept::{self, Part, State};
 use crate::liquids::{Sea, Squares};
-use crate::online::{Follower, Heard, Teller};
+use crate::online::{Follower, Heard, Ids, Teller};
 use crate::picture::{Painter, Picture};
 use crate::seas::Shores;
 
@@ -183,6 +184,8 @@ pub struct Crossing {
 
 pub struct Simulation {
     world: World,
+    /// The fluids the world knows are those as of this ([`fluids::changes`]).
+    fluids: u64,
     ground: Ground,
     /// By the component's bits, so that every run places them in one order.
     things: BTreeMap<u64, (Entity, Thing, Placed)>,
@@ -211,6 +214,7 @@ pub struct Simulation {
 impl Default for Simulation {
     fn default() -> Self {
         Self {
+            fluids: fluids::changes(),
             world: new_world(),
             ground: Ground::default(),
             things: BTreeMap::new(),
@@ -229,7 +233,7 @@ impl Default for Simulation {
 }
 
 fn new_world() -> World {
-    World::new(Settings::default(), crate::fluids::all())
+    World::new(Settings::default(), fluids::all())
 }
 
 fn is_near(a: f64, b: f64) -> bool {
@@ -273,6 +277,14 @@ pub(crate) fn is_same<'a>(a: &BodySpec, b: &BodySpec, ball: impl FnOnce(BallId) 
 impl Simulation {
     pub fn world(&self) -> &World {
         &self.world
+    }
+
+    /// Tells the world of fluids that are new, or flow another way now.
+    fn learn_fluids(&mut self) {
+        let changes = fluids::changes();
+        if std::mem::replace(&mut self.fluids, changes) != changes {
+            self.world.set_fluids(fluids::all());
+        }
     }
 
     fn take_in(
@@ -438,7 +450,7 @@ impl Simulation {
                     *due = false;
                     tracing::warn!(
                         "a body of {} is too large to be one: gas is for rooms and streets",
-                        crate::fluids::name(*gas)
+                        fluids::name(*gas)
                     );
                 }
             }
@@ -756,6 +768,8 @@ pub struct Shared {
     teller: Mutex<Teller>,
     /// Another machine decides where fluid goes, and this one shows it.
     follows: AtomicBool,
+    /// The fluids here by the ids that machine has.
+    ids: RwLock<Ids>,
 }
 
 impl Shared {
@@ -855,6 +869,7 @@ impl Shared {
             if simulation.broken || saved.is_some() {
                 simulation.rebuild(saved);
             }
+            simulation.learn_fluids();
             simulation.take_in(changes, sources, globes);
             if all_placed {
                 simulation.all_placed();
@@ -928,6 +943,14 @@ impl Shared {
     /// Takes in what the server said, before the next step.
     pub(crate) fn hear(&self, heard: Heard) {
         self.inbox.lock().heard.push(heard);
+    }
+
+    pub(crate) fn name_fluids(&self, ids: Ids) {
+        *self.ids.write() = ids;
+    }
+
+    pub(crate) fn fluid_ids(&self) -> Ids {
+        self.ids.read().clone()
     }
 
     /// Says whether this machine only shows what a server decides: scripts
