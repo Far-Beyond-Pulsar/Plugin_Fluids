@@ -22,7 +22,10 @@ mod tile;
 mod units;
 mod world;
 
-pub use air::{AirSample, AirSettings, AirStats, AirValues, BRICK_CELLS, BRICK_POINTS, BrickKey, BrickView, Door, Filled, SavedBrick};
+pub use air::{
+    AirSample, AirSettings, AirStats, AirValues, BRICK_CELLS, BRICK_POINTS, BrickKey, BrickView, Door, Filled,
+    SavedBrick,
+};
 pub use area::Area;
 pub use body::{BodyId, BodySpec, Supply};
 pub use contents::Contents;
@@ -34,6 +37,6 @@ pub use terrain::{Block, CellRect, Columns, HeightField, Pane, Span, Terrain, fo
 pub use tile::TileKey;
 pub use units::{Amount, CellSize, SOLID, depth, metres};
 pub use world::{
-    ContainerId, End, Fire, FirePlace, Footprint, Hull, HullColumn, Ledger, Patch, Place, PortId, Sample, SeaChange,
-    SeaPoint, Settings, Side, Stamp, Stats, Style, TileView, Vertex, WetColumn, World,
+    ContainerId, End, Fire, FirePlace, Footprint, Hull, HullColumn, LARGEST_LAKE, Ledger, Patch, Place, PortId, Sample,
+    SeaChange, SeaPoint, Settings, Side, Stamp, Stats, Style, TileView, Vertex, WetColumn, World,
 };
