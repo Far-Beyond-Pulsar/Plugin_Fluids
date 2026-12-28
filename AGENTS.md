@@ -36,7 +36,11 @@ rather than copying rules here.
 |---|---|
 | `README.md` | The design in short, and what is built |
 | `sim/KERNEL.md` | What a step computes, why amounts are exact, limits, measurements |
-| Pulsar-Native `AGENTS.md`, `.agents/PLUGIN_SYSTEM.md`, `.agents/CRATES.md` | Plugin descriptors, the installed set, submodule pins |
+| Pulsar-Native `AGENTS.md`, `docs/public/docs/engine-dev/foundations/plugin-system.md`, `docs/public/docs/engine-dev/foundations/crates.md` | Plugin descriptors, the installed set, submodule pins |
+
+The engine documentation is the [docs repository](https://github.com/Far-Beyond-Pulsar/docs), which Pulsar-Native
+mounts at `docs` and the website shows. When a change makes a page wrong or adds something that a page should say,
+change the page with it: open a pull request there and merge it with the change.
 
 ## Rules of `fluids_sim`
 
