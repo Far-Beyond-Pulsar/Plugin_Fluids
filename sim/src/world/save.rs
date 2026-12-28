@@ -32,10 +32,16 @@ impl World {
                 .changed_squares()
                 .filter_map(|(key, _)| Some((key, self.saved_square(key)?)))
                 .collect(),
+            bricks: self
+                .changed_bricks()
+                .into_keys()
+                .map(|key| (key, self.saved_brick(key)))
+                .collect(),
         };
         let lands = saved.squares.keys().filter_map(|key| key.land.on_ball());
         let areas = saved.bodies.values().filter_map(|body| body.spec.area.ball());
-        let used: BTreeSet<BallId> = lands.map(|(ball, _)| ball).chain(areas).collect();
+        let air = saved.bricks.keys().filter_map(|key| key.square.land.on_ball());
+        let used: BTreeSet<BallId> = lands.chain(air).map(|(ball, _)| ball).chain(areas).collect();
         let balls = self.balls().filter(|(id, _)| used.contains(id));
         saved.balls = balls.map(|(id, ball)| (id, *ball)).collect();
         saved
@@ -154,6 +160,9 @@ impl World {
             self.stirred.insert(key);
         }
         self.ledger.given.add_all(&given);
+        for (key, brick) in saved.bricks {
+            self.put_brick(key, brick, terrain);
+        }
         self.come_back(None, terrain);
         ids
     }

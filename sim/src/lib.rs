@@ -8,6 +8,7 @@
 //!
 //! Start at [`World`]. `KERNEL.md` derives the step and its limits.
 
+mod air;
 mod area;
 mod body;
 mod contents;
@@ -21,17 +22,18 @@ mod tile;
 mod units;
 mod world;
 
+pub use air::{AirSample, AirSettings, AirStats, BRICK_CELLS, BrickKey, BrickView, Door, SavedBrick};
 pub use area::Area;
 pub use body::{BodyId, BodySpec, Supply};
 pub use contents::Contents;
-pub use fluid::{Fluid, FluidId, Fluids};
+pub use fluid::{Burning, Fluid, FluidId, Fluids};
 pub use grid::{Ball, BallId, Cell, Frame, Land, Spot};
 pub use kernel::N as TILE_CELLS;
 pub use saved::{Saved, SavedBody, SavedSquare, Standing};
-pub use terrain::{CellRect, Columns, HeightField, Span, Terrain, for_each_centre};
+pub use terrain::{Block, CellRect, Columns, HeightField, Pane, Span, Terrain, for_each_centre};
 pub use tile::TileKey;
 pub use units::{Amount, CellSize, SOLID, depth, metres};
 pub use world::{
-    ContainerId, End, Footprint, Hull, HullColumn, Ledger, Patch, Place, PortId, Sample, SeaChange, SeaPoint, Settings,
-    Side, Stamp, Stats, Style, TileView, Vertex, WetColumn, World,
+    ContainerId, End, Fire, FirePlace, Footprint, Hull, HullColumn, Ledger, Patch, Place, PortId, Sample, SeaChange,
+    SeaPoint, Settings, Side, Stamp, Stats, Style, TileView, Vertex, WetColumn, World,
 };

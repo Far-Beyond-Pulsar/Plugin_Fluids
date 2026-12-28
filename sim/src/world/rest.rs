@@ -681,6 +681,8 @@ impl World {
         // What waits is filled first: a square at rest looks at the ones
         // beside it.
         let mut filled = self.come_back(Some(area), terrain);
+        self.air.ground_changed(area, terrain);
+        self.note_air();
         for index in 0..self.bodies.len() {
             let Some(body) = &mut self.bodies[index] else { continue };
             let (id, spec) = (BodyId(index as u32), body.spec.clone());

@@ -59,6 +59,9 @@ fn error(cell: CellSize, low: f64) -> f64 {
         density: 1000.0,
         viscosity: 0.0,
         chezy: 1.0e6,
+        is_gas: false,
+        warmth: 0.0,
+        burns: None,
     };
     let settings = Settings {
         cell,

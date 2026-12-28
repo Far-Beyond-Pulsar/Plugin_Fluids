@@ -48,6 +48,9 @@ pub struct Place {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum End {
     Place(Place),
+    /// The air within a radius of a point: gas goes there and comes from
+    /// there, and nothing that lies on the ground does.
+    Air(Place),
     Container(ContainerId),
     /// Outside the world: a spring gives this fluid without end, and a drain
     /// takes any.
@@ -204,7 +207,7 @@ impl World {
                 Some(container) => container.capacity - container.contents.total(),
                 None => Amount::ZERO,
             },
-            End::Place(_) | End::Outside(_) => Amount::MAX,
+            End::Place(_) | End::Air(_) | End::Outside(_) => Amount::MAX,
         };
         let amount = amount.min(room);
         if amount <= Amount::ZERO {
@@ -212,11 +215,16 @@ impl World {
         }
         self.touch();
         let mut moved = self.take(from, amount, terrain);
-        let left = self.give(to, moved.clone(), terrain);
+        // What comes from outside comes as warm as its fluid says.
+        let warmth = match from {
+            End::Outside(fluid) => self.fluids.get(fluid).map_or(0.0, |fluid| fluid.warmth),
+            _ => 0.0,
+        };
+        let left = self.give(to, moved.clone(), warmth, terrain);
         for (fluid, amount) in left.parts() {
             moved.add(fluid, -amount);
         }
-        let lost = self.give(from, left, terrain);
+        let lost = self.give(from, left, 0.0, terrain);
         // Only ground that vanished in between refuses its own fluid back.
         self.ledger.buried.add_all(&lost);
         moved
@@ -233,11 +241,12 @@ impl World {
                 None => Contents::default(),
             },
             End::Place(place) => self.take_at(place, amount, terrain),
+            End::Air(place) => self.air.take(place.at, place.radius, None, amount),
         }
     }
 
     /// Gives fluid to an end, and returns what it did not take.
-    fn give(&mut self, to: End, mut contents: Contents, terrain: &dyn Terrain) -> Contents {
+    fn give(&mut self, to: End, mut contents: Contents, warmth: f32, terrain: &dyn Terrain) -> Contents {
         match to {
             _ if contents.is_empty() => contents,
             End::Outside(_) => {
@@ -253,8 +262,34 @@ impl World {
                 }
                 contents
             }
-            End::Place(place) => self.give_at(place, contents, terrain),
+            End::Place(place) => {
+                let gases = self.part_off(&mut contents, true);
+                let mut left = self.give_at(place, contents, terrain);
+                left.add_all(&gases);
+                left
+            }
+            End::Air(place) => {
+                let mut left = self.part_off(&mut contents, false);
+                let left_over = self.air.give(place.at, place.radius, contents, warmth, terrain);
+                self.note_air();
+                left.add_all(&left_over);
+                left
+            }
         }
+    }
+
+    /// Takes the gases, or what is none, out of a mixture.
+    fn part_off(&self, contents: &mut Contents, gases: bool) -> Contents {
+        let mut parted = Contents::default();
+        for (fluid, amount) in contents.parts() {
+            if self.fluids.is_gas(fluid) == gases {
+                parted.add(fluid, amount);
+            }
+        }
+        for (fluid, amount) in parted.parts() {
+            contents.add(fluid, -amount);
+        }
+        parted
     }
 
     fn columns(&self, place: Place) -> Vec<Column> {
@@ -320,7 +355,7 @@ impl World {
             .map(|(index, _)| index)
     }
 
-    fn take_at(&mut self, place: Place, amount: Amount, terrain: &dyn Terrain) -> Contents {
+    pub(super) fn take_at(&mut self, place: Place, amount: Amount, terrain: &dyn Terrain) -> Contents {
         let columns = self.columns(place);
         self.look_at(columns.iter().map(|column| column.key), terrain);
         let per_depth = self.limits.amount_per_depth;
@@ -373,7 +408,7 @@ impl World {
         taken
     }
 
-    fn give_at(&mut self, place: Place, mut contents: Contents, terrain: &dyn Terrain) -> Contents {
+    pub(super) fn give_at(&mut self, place: Place, mut contents: Contents, terrain: &dyn Terrain) -> Contents {
         let columns = self.columns(place);
         self.look_at(columns.iter().map(|column| column.key), terrain);
         let per_depth = self.limits.amount_per_depth;

@@ -12,6 +12,7 @@
 
 use std::collections::BTreeMap;
 
+use crate::air::{BrickKey, SavedBrick};
 use crate::area::Area;
 use crate::body::{BodyId, BodySpec, Rest, Stage, Supply};
 use crate::contents::Contents;
@@ -42,6 +43,8 @@ pub struct Saved {
     pub balls: BTreeMap<BallId, Ball>,
     pub bodies: BTreeMap<BodyId, SavedBody>,
     pub squares: BTreeMap<TileKey, SavedSquare>,
+    /// The air with gas or fire in it.
+    pub bricks: BTreeMap<BrickKey, SavedBrick>,
 }
 
 /// A body that is not as it was made. Its id is the one it had: squares name

@@ -6,8 +6,10 @@
 //! is buried by an edit. [`World::balance`] adds all of it up, per fluid, and
 //! is zero at all times.
 
+mod air;
 mod blocks;
 mod displace;
+mod fire;
 mod follow;
 mod moves;
 mod rest;
@@ -20,11 +22,13 @@ mod surface;
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 pub use displace::{Hull, HullColumn};
+pub use fire::{Fire, FirePlace};
 pub use moves::{ContainerId, End, Place, PortId, Sample};
 pub use sea::Side;
 pub use shown::{SeaChange, SeaPoint};
 pub use surface::{Footprint, Patch, Stamp, Style, Vertex};
 
+use crate::air::{Air, AirSettings};
 use crate::area::Area;
 use crate::body::{Body, BodyId, BodySpec, Rest};
 use crate::contents::Contents;
@@ -61,6 +65,7 @@ pub struct Settings {
     pub film: f64,
     /// Metres per second a film loses to the ground. Zero keeps films.
     pub soak: f64,
+    pub air: AirSettings,
 }
 
 impl Default for Settings {
@@ -77,6 +82,7 @@ impl Default for Settings {
             settle: 1.0,
             film: 0.005,
             soak: 0.0002,
+            air: AirSettings::default(),
         }
     }
 }
@@ -131,6 +137,11 @@ pub struct Ledger {
     pub soaked: Contents,
     /// Had nowhere to go when an edit filled its place.
     pub buried: Contents,
+    /// Gas that became too thin to matter and went with the wind.
+    pub thinned: Contents,
+    /// Burnt, and what that made.
+    pub burnt: Contents,
+    pub made: Contents,
 }
 
 pub struct World {
@@ -160,6 +171,8 @@ pub struct World {
     coming: BTreeMap<TileKey, SavedTile>,
     /// What of the seas was looked at.
     seas: sea::Seas,
+    air: Air,
+    fires: fire::Fires,
     ledger: Ledger,
     /// Whether any two fluids may meet. While not, nothing looks for mixtures.
     mixing: bool,
@@ -206,6 +219,7 @@ pub struct Stats {
 
 impl World {
     pub fn new(settings: Settings, fluids: Fluids) -> Self {
+        let air = Air::new(settings.air.clone());
         Self {
             limits: Limits::new(&settings),
             grid: Grid {
@@ -231,6 +245,8 @@ impl World {
             stirred: HashSet::new(),
             coming: BTreeMap::new(),
             seas: sea::Seas::default(),
+            air,
+            fires: fire::Fires::default(),
             ledger: Ledger::default(),
             mixing: false,
             only: None,
@@ -260,6 +276,7 @@ impl World {
             _ => {}
         }
         self.grid.balls.insert(id, ball);
+        self.air.set_ball(id, &ball);
         let steps = steps(&self.settings, &self.fluids, gravity);
         self.steps.balls.insert(id, steps);
     }
@@ -284,6 +301,10 @@ impl World {
         self.stirred.retain(|key| !on_it(key.land));
         self.displaced.retain(|key| !on_it(key.land));
         self.seas.retain(|key| !on_it(key.land));
+        for (fluid, amount) in self.air.remove_ball(id).parts() {
+            self.ledger.given.add(fluid, -amount);
+        }
+        self.fires.burning.retain(|place, _| !on_it(place.land));
         self.grid.balls.remove(&id);
         self.steps.balls.remove(&id);
     }
@@ -370,12 +391,30 @@ impl World {
         for container in self.containers.iter().flatten() {
             sum.add_all(&container.contents);
         }
+        sum.add_all(&self.air.contents());
+        sum.add_all(&self.ledger.thinned);
         sum.add_all(&self.ledger.soaked);
         sum.add_all(&self.ledger.buried);
-        for (fluid, amount) in self.ledger.given.parts() {
+        sum.add_all(&self.ledger.burnt);
+        for (fluid, amount) in self.ledger.given.parts().chain(self.ledger.made.parts()) {
             sum.add(fluid, -amount);
         }
         sum
+    }
+
+    /// All of a fluid that lies on the ground.
+    pub fn on_ground(&self, fluid: FluidId) -> Amount {
+        let mut units = 0;
+        for tile in self.tiles.iter().flatten() {
+            tile.for_each_fluid(|own, more| units += if own == fluid { more } else { 0 });
+        }
+        let at_rest = self
+            .bodies
+            .iter()
+            .flatten()
+            .map(|body| body.contents.amount(fluid))
+            .sum::<Amount>();
+        at_rest + Amount(units * self.limits.amount_per_depth)
     }
 
     /// What the tiles hold, in all.

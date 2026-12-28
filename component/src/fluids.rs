@@ -15,6 +15,9 @@ static ALL: LazyLock<Fluids> = LazyLock::new(|| {
         density,
         viscosity,
         chezy,
+        is_gas: false,
+        warmth: 0.0,
+        burns: None,
     };
     Fluids::new(vec![
         Fluid::water(),

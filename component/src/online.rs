@@ -12,6 +12,8 @@
 //! - A player's machine takes in what it is told where that shows
 //!   ([`Follower`]). What moved there and not on the server goes back to
 //!   what the server said last, or to how the level was made.
+//! - A brick of air with gas or fire in it is told of likewise, a second
+//!   apart at least and within [`AIR_BYTES_PER_S`].
 //! - A bucket or a tank holds what the server says. A script there moves no
 //!   fluid: the server's does.
 //!
@@ -20,8 +22,8 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use fluids_sim::{
-    Amount, BallId, BodyId, BodySpec, Contents, FluidId, SavedSquare, Settings, Standing, Terrain, TileKey,
-    World as Fluid,
+    Amount, BallId, BodyId, BodySpec, BrickKey, Contents, FluidId, SavedBrick, SavedSquare, Settings, Standing,
+    Terrain, TileKey, World as Fluid,
 };
 use pulsar_scene_model::attachments;
 use pulsar_scene_model::world_ext::SceneWorldExt;
@@ -35,6 +37,10 @@ use crate::simulation::{Shared, is_same};
 
 /// What squares that go on moving may take of every player's connection.
 const MOVING_BYTES_PER_S: f64 = 64.0 * 1024.0;
+/// What bricks of air may take of it.
+const AIR_BYTES_PER_S: f64 = 32.0 * 1024.0;
+/// Steps between two times the same brick of air is told.
+const AIR_AGAIN: u64 = 30;
 /// Steps between two times the same moving square is told, and a body whose
 /// level moves.
 const AGAIN: u64 = 15;
@@ -46,6 +52,8 @@ const LEVEL_STEP: f64 = 0.001;
 /// Metres a moving square may be off what it was told and stay as it is: its
 /// own motion is smoother than a correction nobody would see the need of.
 const NEAR_ENOUGH: f64 = 0.02;
+/// The part of a cubic metre that gas may be off likewise.
+const THIN_ENOUGH: f64 = 0.02;
 /// Steps between looks for what is not as the server has it, and how long it
 /// may be so: the server's word may be on its way.
 const LOOK_EVERY: u64 = 15;
@@ -60,12 +68,16 @@ enum Subject {
     /// world have the same by a chance of one in 10^10, and then one of them
     /// is told of.
     Square(u64),
+    /// By a hash of its [`BrickKey`], as a square is.
+    Brick(u64),
     Body(BodyId),
     /// The container of this place in the scene, by a hash of its name.
     Container(u64),
 }
 
 const HASH: u64 = u64::MAX >> 2;
+/// Set where no other subject has a bit.
+const BRICK: u64 = 1 << 61;
 
 impl Subject {
     fn square(key: TileKey) -> Self {
@@ -74,9 +86,16 @@ impl Subject {
         Self::Square(hash(bytes) & HASH)
     }
 
+    fn brick(key: BrickKey) -> Self {
+        let mut bytes = Vec::new();
+        key.write(&mut bytes);
+        Self::Brick(hash(bytes) & (BRICK - 1))
+    }
+
     fn key(self) -> u64 {
         match self {
             Self::Fluid => 0,
+            Self::Brick(brick) => BRICK | brick,
             Self::Square(square) => 1 << 62 | square,
             Self::Body(id) => 2 << 62 | u64::from(id.0),
             Self::Container(name) => 3 << 62 | name,
@@ -85,6 +104,7 @@ impl Subject {
 
     fn of(key: u64) -> Self {
         match key >> 62 {
+            0 if key & BRICK != 0 => Self::Brick(key & (BRICK - 1)),
             0 => Self::Fluid,
             1 => Self::Square(key & HASH),
             2 => Self::Body(BodyId(key as u32)),
@@ -107,9 +127,13 @@ pub(crate) struct Teller {
     /// Those told already that go on moving, by when they are told again.
     again: BTreeSet<(u64, TileKey)>,
     bodies: HashMap<BodyId, (u64, Standing)>,
+    /// Bricks of air: the step each was told at, and its number then and
+    /// whether something went on in it.
+    bricks: HashMap<BrickKey, (u64, (u64, bool))>,
     containers: HashMap<Entity, Poured>,
-    /// Bytes moving squares may take now, as of step `counted`.
+    /// Bytes moving squares may take now, as of step `counted`, and air.
     room: f64,
+    air_room: f64,
     counted: u64,
 }
 
@@ -137,6 +161,7 @@ impl Teller {
             self.due.extend(world.changed_squares().map(|(key, _)| key));
             self.again.clear();
             self.bodies.values_mut().for_each(|told| told.0 = 0);
+            self.bricks.values_mut().for_each(|told| *told = (0, (u64::MAX, false)));
             self.counted = now;
         }
         for key in stirred {
@@ -157,10 +182,11 @@ impl Teller {
         {
             left -= usize::from(self.tell_square(world, key, now, say) > 0);
         }
-        let rate = MOVING_BYTES_PER_S / f64::from(Settings::default().steps_per_second);
-        let since = now.saturating_sub(self.counted) as f64;
-        self.room = (self.room + since * rate).min(MOVING_BYTES_PER_S);
+        let seconds = now.saturating_sub(self.counted) as f64 / f64::from(Settings::default().steps_per_second);
+        self.room = (self.room + seconds * MOVING_BYTES_PER_S).min(MOVING_BYTES_PER_S);
+        self.air_room = (self.air_room + seconds * AIR_BYTES_PER_S).min(AIR_BYTES_PER_S);
         self.counted = now;
+        self.tell_bricks(world, now, &mut left, say);
         while left > 0
             && self.room > 0.0
             && let Some((when, key)) = self.again.first().copied()
@@ -200,6 +226,42 @@ impl Teller {
         say(Subject::square(key).key(), piece);
         self.squares.insert(key, now);
         bytes
+    }
+
+    /// Those it was not told of first, then the one that waited longest.
+    fn tell_bricks(&mut self, world: &Fluid, now: u64, left: &mut usize, say: &mut dyn FnMut(u64, Vec<u8>)) {
+        let there = world.changed_bricks();
+        self.bricks.retain(|key, _| {
+            let stays = there.contains_key(key);
+            if !stays {
+                let mut piece = Vec::new();
+                key.write(&mut piece);
+                say(Subject::brick(*key).key(), piece);
+            }
+            stays
+        });
+        let stirred = world.stirred_bricks();
+        let due = there.into_iter().filter_map(|(key, number)| {
+            let state = (number, stirred.contains(&key));
+            let told = self.bricks.get(&key).copied();
+            let is_due = told.is_none_or(|(when, was)| was != state && now >= when + AIR_AGAIN);
+            is_due.then_some((told.map(|(when, _)| when), key, state))
+        });
+        let mut due: Vec<_> = due.collect();
+        due.sort_unstable();
+        for (told, key, state) in due {
+            if *left == 0 || (told.is_some() && self.air_room <= 0.0) {
+                break;
+            }
+            let mut piece = Vec::new();
+            key.write(&mut piece);
+            piece.push(state.1.into());
+            world.saved_brick(key).write(&mut piece);
+            *left -= 1;
+            self.air_room -= piece.len() as f64;
+            say(Subject::brick(key).key(), piece);
+            self.bricks.insert(key, (now, state));
+        }
     }
 
     fn tell_bodies(&mut self, world: &Fluid, now: u64, say: &mut dyn FnMut(u64, Vec<u8>)) {
@@ -352,6 +414,14 @@ impl Square {
     }
 }
 
+/// A brick of air as the server told of it.
+#[derive(Clone, Debug)]
+pub(crate) struct Brick {
+    /// Something goes on in it: the server says more by itself.
+    moves: bool,
+    brick: SavedBrick,
+}
+
 /// Something the server said.
 #[derive(Debug)]
 pub(crate) enum Heard {
@@ -359,6 +429,8 @@ pub(crate) enum Heard {
     Fluid,
     /// `None`: it is as the level has it.
     Square(TileKey, Option<Box<Square>>),
+    /// `None`: there is nothing in it but air.
+    Brick(BrickKey, Option<Brick>),
     /// `None`: it is as the level has it, or gone.
     Body(BodyId, Option<Standing>),
     Container(Entity, Contents),
@@ -385,6 +457,21 @@ fn read(scene: &World, key: u64, piece: &[u8]) -> Result<Option<Heard>, String> 
             let key = TileKey::read(from).ok_or_else(unreadable)?;
             let square = (!from.is_empty()).then(|| Square::read(from).ok_or_else(unreadable));
             Heard::Square(key, square.transpose()?.map(Box::new))
+        }
+        Subject::Brick(_) => {
+            let from = &mut &*piece;
+            let key = BrickKey::read(from).ok_or_else(unreadable)?;
+            let brick = |from: &mut &[u8]| {
+                let (&moves, rest) = from.split_first()?;
+                *from = rest;
+                let brick = SavedBrick::read(key, from)?;
+                from.is_empty().then_some(Brick {
+                    moves: moves == 1,
+                    brick,
+                })
+            };
+            let brick = (!from.is_empty()).then(|| brick(from).ok_or_else(unreadable));
+            Heard::Brick(key, brick.transpose()?)
         }
         Subject::Body(id) if piece.is_empty() => Heard::Body(id, None),
         Subject::Body(id) => Heard::Body(id, Some(Standing::read(&mut &*piece).ok_or_else(unreadable)?)),
@@ -432,6 +519,8 @@ pub(crate) struct Follower {
     follows: bool,
     /// What it said last of each square that is not as the level has it.
     squares: HashMap<TileKey, Square>,
+    /// And of each brick of air with something in it.
+    bricks: HashMap<BrickKey, Brick>,
     /// The bodies here by the server's names.
     names: HashMap<BodyId, BodyId>,
     /// How the bodies here should stand, by their own names.
@@ -440,6 +529,7 @@ pub(crate) struct Follower {
     waiting: BTreeMap<BodyId, Standing>,
     /// Since when squares and bodies here may not be as the server has them.
     astray: HashMap<TileKey, u64>,
+    astray_air: HashMap<BrickKey, u64>,
     uneven: HashMap<BodyId, u64>,
 }
 
@@ -468,6 +558,14 @@ impl Follower {
                 Heard::Square(key, None) => {
                     self.squares.remove(&key);
                     squares.push(key);
+                }
+                Heard::Brick(key, brick) => {
+                    self.astray_air.remove(&key);
+                    match brick {
+                        Some(brick) => drop(self.bricks.insert(key, brick)),
+                        None => drop(self.bricks.remove(&key)),
+                    }
+                    self.put_brick(world, ground, key);
                 }
                 Heard::Body(id, Some(standing)) if !is_here(world, &standing.spec) => {
                     self.waiting.insert(id, standing);
@@ -505,6 +603,10 @@ impl Follower {
         self.uneven.clear();
         let squares = self.squares.keys().copied().collect();
         self.put(world, ground, squares);
+        self.astray_air.clear();
+        for key in self.bricks.keys() {
+            self.put_brick(world, ground, *key);
+        }
     }
 
     /// The world here has these balls now: what the server said of them is
@@ -522,6 +624,38 @@ impl Follower {
         let squares = self.squares.keys().copied();
         let squares = squares.filter(|key| on_one(key.land.on_ball().map(|(ball, _)| ball)));
         self.put(world, ground, squares.collect());
+        for key in self.bricks.keys() {
+            if on_one(key.square.land.on_ball().map(|(ball, _)| ball)) {
+                self.put_brick(world, ground, *key);
+            }
+        }
+    }
+
+    /// Makes a brick of air what the server said it is.
+    fn put_brick(&self, world: &mut Fluid, ground: &dyn Terrain, key: BrickKey) {
+        let brick = self.bricks.get(&key).map(|told| told.brick.clone());
+        world.put_brick(key, brick.unwrap_or_default(), ground);
+    }
+
+    /// Puts back the air that is not as the server has it, after a while: gas
+    /// where it has none, and what moves here or is gone and is at rest there.
+    fn look_at_air(&mut self, world: &mut Fluid, ground: &dyn Terrain, now: u64) {
+        let here = world.changed_bricks();
+        let stirred = world.stirred_bricks();
+        let strays = here.keys().filter(|key| !self.bricks.contains_key(key));
+        let at_rest = self.bricks.iter().filter(|(_, told)| !told.moves).map(|(key, _)| key);
+        let off = at_rest.filter(|key| stirred.contains(key) || !here.contains_key(key));
+        let off: BTreeSet<BrickKey> = strays.chain(off).copied().collect();
+        self.astray_air.retain(|key, _| off.contains(key));
+        for key in off {
+            if now >= *self.astray_air.entry(key).or_insert(now) + GRACE {
+                self.astray_air.remove(&key);
+                let told = self.bricks.get(&key).map(|told| &told.brick);
+                if told.is_none_or(|told| told.off(&world.saved_brick(key)) > THIN_ENOUGH) {
+                    self.put_brick(world, ground, key);
+                }
+            }
+        }
     }
 
     /// Makes squares what the server said they are.
@@ -607,6 +741,7 @@ impl Follower {
             }
         }
         self.uneven.retain(|id, _| world.stands(*id).is_some());
+        self.look_at_air(world, ground, now);
     }
 }
 

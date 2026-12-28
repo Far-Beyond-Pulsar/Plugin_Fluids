@@ -237,6 +237,17 @@ impl Ball {
         }
     }
 
+    /// The same ball with columns of another size, no wider than its own. Its
+    /// places are the same. A [`crate::Terrain`] is asked for either.
+    pub fn with_cell(&self, cell: CellSize) -> Self {
+        let cell = cell.metres();
+        Self {
+            cell,
+            squares: self.squares * (self.cell / cell) as i32,
+            ..*self
+        }
+    }
+
     /// Columns along a face's side.
     fn cells(&self) -> f64 {
         f64::from(self.squares) * N as f64

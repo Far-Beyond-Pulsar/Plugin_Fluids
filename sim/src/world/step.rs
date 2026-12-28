@@ -33,6 +33,7 @@ impl World {
     /// Advances the world by one step.
     pub fn step(&mut self, terrain: &dyn Terrain) {
         self.run_ports(terrain);
+        self.step_air(terrain);
         self.look_around(terrain);
         let foams = self.taken.is_multiple_of(u64::from(FOAM_EVERY));
         let mut scratch = std::mem::take(&mut self.scratch);

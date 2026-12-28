@@ -113,7 +113,46 @@ pub trait Terrain {
     /// ground there is not known yet. Fluid does not enter unknown ground;
     /// call `World::terrain_changed` once it is known.
     fn columns(&self, area: CellRect, cell: CellSize, out: &mut Columns) -> bool;
+
+    /// Fills `out` with what is solid in every column of `area`, as
+    /// [`Self::columns`] does with what is open: gas goes under a floor that
+    /// has nothing below it, where no liquid rests. Unless a ground says
+    /// otherwise, there is no such place.
+    fn solids(&self, area: CellRect, cell: CellSize, out: &mut Columns) -> bool {
+        let mut open = Columns::default();
+        if !self.columns(area, cell, &mut open) {
+            return false;
+        }
+        for index in 0..open.len() {
+            let spans = open.column(index);
+            let floors = spans.iter().map(|span| span.floor).chain([SOLID]);
+            let ceilings = [-HEIGHT_LIMIT].into_iter().chain(spans.iter().map(|span| span.ceiling));
+            let between = ceilings.zip(floors).map(|(floor, ceiling)| Span { floor, ceiling });
+            // Over open space there is nothing more.
+            out.push(between.filter(|solid| solid.floor != SOLID));
+        }
+        true
+    }
+
+    /// Adds what stands in a box of the ground, stays where it is and is
+    /// thinner than `width`: columns that far apart may miss it.
+    fn panes(&self, _around: &Block, _width: f64, _out: &mut Vec<Pane>) {}
 }
+
+/// A box over some ground: metres along its two axes and its height, as in a
+/// [`crate::Spot`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Block {
+    pub land: Land,
+    pub min: [f64; 3],
+    pub max: [f64; 3],
+}
+
+/// Something flat and solid: a window, a closed door, a fence. Its corners
+/// are in the order they come round it, where a [`Block`] has its own. A
+/// triangle has its last one twice.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Pane(pub [[f64; 3]; 4]);
 
 /// A terrain with one open span a column, from a height in metres at a
 /// position in metres.
