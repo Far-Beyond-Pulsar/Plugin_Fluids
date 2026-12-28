@@ -24,10 +24,16 @@ pub struct AirValues<const V: usize>(Vec<[f32; V]>);
 
 impl Air {
     /// What each gas there is adds up to in the open parts of a brick, by how
-    /// much of the air it is.
-    pub fn values<const V: usize>(&self, key: BrickKey, of: impl Fn(FluidId) -> [f32; V]) -> Option<AirValues<V>> {
+    /// much of the air it is, and what the way the air `moves` adds, in metres
+    /// a second.
+    pub fn values<const V: usize>(
+        &self,
+        key: BrickKey,
+        of: impl Fn(FluidId) -> [f32; V],
+        moves: impl Fn([f32; 3]) -> [f32; V],
+    ) -> Option<AirValues<V>> {
         let brick = self.bricks.get(&key)?;
-        let mut values = vec![[0.0; V]; brick.shape.pockets.len()];
+        let mut values: Vec<[f32; V]> = brick.speed.iter().map(|speed| moves(*speed)).collect();
         for (fluid, units) in &brick.gases {
             let own = of(*fluid);
             for ((value, units), pocket) in values.iter_mut().zip(units).zip(&brick.shape.pockets) {

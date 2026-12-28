@@ -14,8 +14,10 @@ use crate::fluids;
 use crate::ground::to_world;
 use crate::picture::Site;
 
-/// Of a point: what it scatters and stops a metre, and the light it gives.
-type Seen = [f32; 8];
+/// Of a point: what it scatters and stops a metre, the light it gives and how
+/// much there is of it to be seen, and how it moves and how much of that is
+/// torn into wisps.
+type Seen = [f32; 12];
 type Points = Arc<[MediumPoint]>;
 
 /// Less than this a metre is not seen at all.
@@ -104,10 +106,10 @@ impl Cube {
 /// A brick as it was last looked at.
 struct Puff {
     revision: u64,
-    values: AirValues<8>,
-    /// Its own points, in the engine's axes: what they scatter and stop, and
-    /// the light they give.
-    points: [Points; 2],
+    values: AirValues<12>,
+    /// Its own points, in the engine's axes: what they scatter and stop, the
+    /// light they give, and how they move and how torn they are.
+    points: [Points; 3],
     block: Option<MediumBlock>,
 }
 
@@ -130,13 +132,17 @@ impl Puffs {
             let extinction = look.extinction.iter().sum::<f32>() / 3.0;
             let [r, g, b] = look.color.map(|part| part * extinction);
             let [red, green, blue] = look.glow;
-            [r, g, b, extinction, red, green, blue, 0.0]
+            let seen = extinction + (red + green + blue) / 3.0;
+            let torn = look.wisps * seen;
+            [r, g, b, extinction, red, green, blue, seen, 0.0, 0.0, 0.0, torn]
         };
         let flame = |fuel| {
             let [red, green, blue] = fluids::flame(fuel);
-            [0.0, 0.0, 0.0, 0.0, red, green, blue, 0.0]
+            let seen = (red + green + blue) / 3.0;
+            [0.0, 0.0, 0.0, 0.0, red, green, blue, seen, 0.0, 0.0, 0.0, seen]
         };
-        let values = world.air_values(look, flame);
+        let moves = |[x, y, up]: [f32; 3]| [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, x, up, y, 0.0];
+        let values = world.air_values(look, flame, moves);
         let revisions: BTreeMap<BrickKey, u64> = world.air().map(|brick| (brick.key(), brick.revision())).collect();
         let is_same = |key: &BrickKey| {
             let old = self.bricks.get(key);
@@ -171,7 +177,7 @@ impl Puffs {
             let puff = Puff {
                 revision: *revision,
                 values: own.clone(),
-                points: halves(&points),
+                points: thirds(&points),
                 block: None,
             };
             self.bricks.insert(*key, puff);
@@ -214,6 +220,7 @@ impl Puffs {
             let medium = LiveMedium {
                 edges,
                 side: cube.side as u32,
+                offset: [cube.first.square.x, cube.first.floor, cube.first.square.y],
                 blocks: blocks.clone(),
             };
             (*cube, site, medium)
@@ -261,7 +268,8 @@ impl Puffs {
             (None, Some(_)) => vec![MediumPoint::default(); MediumBlock::POINTS].into(),
             (None, None) => return None,
         };
-        Some(MediumBlock { at, points, glow })
+        let flow = grid(2);
+        Some(MediumBlock { at, points, glow, flow })
     }
 }
 
@@ -283,21 +291,31 @@ fn around(key: BrickKey) -> impl Iterator<Item = (BrickKey, [i32; 3])> {
 }
 
 /// A brick's points in the engine's axes, none where all of them are nothing.
-fn halves(points: &[Seen]) -> [Points; 2] {
+fn thirds(points: &[Seen]) -> [Points; 3] {
     let side = BRICK_POINTS;
-    [0, 4].map(|first| {
-        let is_seen = |point: &Seen| point[first..first + 4].iter().any(|part| *part > LEAST);
-        if !points.iter().any(is_seen) {
-            return Points::from([]);
-        }
+    let in_order = |point: &dyn Fn(&Seen) -> MediumPoint| -> Points {
         let places = (0..side.pow(3)).map(|index| {
             let [x, up, z] = [index % side, index / side % side, index / side / side];
             &points[x + side * (z + side * up)]
         });
-        places
-            .map(|point| MediumPoint::new([point[first], point[first + 1], point[first + 2]], point[first + 3]))
-            .collect()
-    })
+        places.map(point).collect()
+    };
+    let part = |first: usize, is_seen: &dyn Fn(&Seen) -> bool| {
+        if !points.iter().any(is_seen) {
+            return Points::from([]);
+        }
+        in_order(&|point| MediumPoint::new([point[first], point[first + 1], point[first + 2]], point[first + 3]))
+    };
+    let stops = part(0, &|point| point[3] > LEAST);
+    let glows = part(4, &|point| point[4..7].iter().any(|light| *light > LEAST));
+    if stops.is_empty() && glows.is_empty() {
+        return [stops, glows, Points::from([])];
+    }
+    let flows = in_order(&|point| {
+        let [x, up, z, torn] = [point[8], point[9], point[10], point[11] / point[7].max(LEAST)];
+        MediumPoint::new([x, up, z], torn.min(1.0))
+    });
+    [stops, glows, flows]
 }
 
 #[cfg(test)]
@@ -414,6 +432,35 @@ mod tests {
                 world.set_ball(ID, radius, 9.81);
             }
         }
+    }
+
+    #[test]
+    fn a_block_says_how_its_gas_moves_and_how_torn_it_is() {
+        let mut world = world();
+        puff(&mut world, "smoke", Spot::from([4.0, 4.0, 3.0]), 1.5, 4.0);
+        for _ in 0..30 {
+            world.step(&Level);
+        }
+        let mut puffs = Puffs::default();
+        puffs.look(&world);
+        let (mut up, mut all) = (0.0, 0.0);
+        for (_, _, medium) in puffs.media(&world) {
+            for block in medium.blocks.iter() {
+                let flow = block.flow.as_ref().expect("it moves");
+                for (point, flow) in block.points.iter().zip(flow.iter()) {
+                    let much = point.0[3].to_f32();
+                    if much < 0.1 {
+                        continue;
+                    }
+                    let [_, rises, _, torn] = flow.0.map(|part| part.to_f32());
+                    assert!((torn - fluids::look(gas("smoke")).wisps).abs() < 0.01, "{torn}");
+                    up += rises * much;
+                    all += much;
+                }
+            }
+        }
+        println!("it rises at {} m/s", up / all);
+        assert!(up > 0.3 * all, "warm smoke rises");
     }
 
     #[test]

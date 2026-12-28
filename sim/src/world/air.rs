@@ -38,16 +38,18 @@ impl World {
     }
 
     /// `V` numbers of what is to be seen in each brick of air, whatever they
-    /// mean: `of` a gas where the air is all that, and of the `flame` of what
-    /// burns.
+    /// mean: `of` a gas where the air is all that, of the `flame` of what
+    /// burns, and of the way the air `moves`, in metres a second.
     pub fn air_values<const V: usize>(
         &self,
         of: impl Fn(FluidId) -> [f32; V],
         flame: impl Fn(FluidId) -> [f32; V],
+        moves: impl Fn([f32; 3]) -> [f32; V],
     ) -> HashMap<BrickKey, AirValues<V>> {
         let keys = self.air.views().map(|brick| brick.key());
-        let mut values: HashMap<BrickKey, AirValues<V>> =
-            keys.filter_map(|key| Some((key, self.air.values(key, &of)?))).collect();
+        let mut values: HashMap<BrickKey, AirValues<V>> = keys
+            .filter_map(|key| Some((key, self.air.values(key, &of, &moves)?)))
+            .collect();
         for (place, fire) in self.fires() {
             let [x, y, _] = place.middle().at;
             let at = [x, y, fire.height + 0.01];

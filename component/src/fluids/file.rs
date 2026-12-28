@@ -82,6 +82,8 @@ pub struct Look {
     pub ripples: f32,
     /// The light a gas gives by itself, in every metre of it.
     pub glow: [f32; 3],
+    /// How torn a gas is into wisps finer than it is worked out, 0 to 1.
+    pub wisps: f32,
 }
 
 /// One of the game's own.
@@ -104,6 +106,7 @@ impl Default for Look {
             foam: 1.0,
             ripples: 0.3,
             glow: [0.0; 3],
+            wisps: 0.7,
         }
     }
 }
@@ -166,6 +169,7 @@ impl FluidFile {
             foam,
             ripples,
             glow,
+            wisps,
         } = &mut self.look;
         let mut all = vec![
             ("density", &mut self.density, 0.01, 30_000.0),
@@ -175,6 +179,7 @@ impl FluidFile {
             ("warmth", &mut self.warmth, -200.0, 3_000.0),
             ("look.foam", foam, 0.0, 1.0),
             ("look.ripples", ripples, 0.0, 1.0),
+            ("look.wisps", wisps, 0.0, 1.0),
         ];
         all.extend(color.iter_mut().map(|part| ("look.color", part, 0.0, 1.0)));
         all.extend(extinction.iter_mut().map(|part| ("look.extinction", part, 0.0, 1.0e4)));

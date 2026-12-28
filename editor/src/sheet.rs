@@ -42,6 +42,9 @@ pub struct FluidSheet {
     pub foam: f32,
     #[property(category = "Look", label = "Ripples")]
     pub ripples: f32,
+    /// 0 is as even as fog.
+    #[property(category = "Look", label = "Wisps")]
+    pub wisps: f32,
     #[property(category = "Look", label = "Glow Color")]
     pub glow_color: [f32; 4],
     #[property(category = "Look", label = "Glow Brightness")]
@@ -130,6 +133,7 @@ impl FluidSheet {
             extinction: file.look.extinction,
             foam: file.look.foam,
             ripples: file.look.ripples,
+            wisps: file.look.wisps,
             glow_color,
             glow,
             burns: file.burns.is_some(),
@@ -148,7 +152,7 @@ impl FluidSheet {
     pub fn shows(&self, property: &str) -> bool {
         match property {
             "thickness" | "glide" | "dries" | "foam" | "ripples" => !self.gas,
-            "warmth" | "glow_color" | "glow" => self.gas,
+            "warmth" | "wisps" | "glow_color" | "glow" => self.gas,
             "burned_depth" => self.burns && !self.gas,
             "burned_share" => self.burns && self.gas,
             "into" | "makes" | "spreads" | "flame_color" | "flame" => self.burns,
@@ -179,6 +183,7 @@ impl FluidSheet {
         file.look.extinction = self.extinction;
         file.look.foam = self.foam;
         file.look.ripples = self.ripples;
+        file.look.wisps = self.wisps;
         file.look.glow = lit(self.glow_color, self.glow);
         file.burns = self.burns.then(|| Burns {
             into: self.into.to_string(),
