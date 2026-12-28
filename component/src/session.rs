@@ -324,6 +324,7 @@ impl FluidSession {
             match shown {
                 Shown::Surface(surface) => world.insert(*object, LiveSurface { behind, ..surface }),
                 Shown::Change(change) => world.insert(*object, SurfaceChange { behind, ..change }),
+                Shown::Medium(medium) => world.insert(*object, medium),
             };
         }
         self.glides_until = picture.until;

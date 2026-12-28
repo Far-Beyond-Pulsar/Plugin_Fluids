@@ -15,11 +15,13 @@
 mod flow;
 mod saved;
 mod shape;
+mod shown;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 pub use saved::SavedBrick;
 pub use shape::{BrickKey, CELLS as BRICK_CELLS, Door};
+pub use shown::{AirValues, POINTS as BRICK_POINTS};
 
 use crate::area::Area;
 use crate::contents::Contents;

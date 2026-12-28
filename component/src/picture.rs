@@ -1,4 +1,4 @@
-//! The fluid world's surface, made ready to draw on the fluid thread.
+//! What is to be seen of the fluid world, made ready to draw on the fluid thread.
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
@@ -7,6 +7,7 @@ use fluids_sim::{
     Ball, BallId, BodyId, FluidId, Frame, Patch, SeaChange, SeaPoint, Stamp, Style, TileKey, Vertex, World,
 };
 use glam::{DMat3, DMat4, DQuat, DVec3};
+use helio_fog_api::LiveMedium;
 use helio_water_api::{ChangePoint, ChangedSquare, LiveSurface, SurfaceChange, SurfaceVertex};
 use pulsar_scene_model::Transform;
 use pulsar_scene_model::hierarchy_transform::from_matrix;
@@ -16,6 +17,7 @@ use pulsar_solids::Placement;
 use crate::fluids;
 use crate::globes::Globes;
 use crate::ground::to_world;
+use crate::smoke::{Cube, Puffs};
 
 /// Metres between the squares of one mesh at most: farther out, places in it
 /// are not told finely enough. A world has few meshes, for one takes a place
@@ -30,6 +32,7 @@ pub enum Of {
     Fluid(u16),
     /// The bits of the sea's object.
     Sea(u64),
+    Air(Cube),
 }
 
 /// What is to be seen of a part.
@@ -38,9 +41,11 @@ pub enum Shown {
     Surface(LiveSurface),
     /// Whoever placed a sea draws it: this is what was done to it.
     Change(SurfaceChange),
+    /// Smoke, and what glows in it.
+    Medium(LiveMedium),
 }
 
-/// Where a part of the surface is.
+/// Where a part is.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Site {
     pub ball: Option<BallId>,
@@ -77,7 +82,7 @@ impl Site {
     }
 }
 
-/// Every fluid's surface, and what was done to the seas.
+/// Every fluid's surface, what was done to the seas, and the smoke.
 #[derive(Clone, Debug, Default)]
 pub struct Picture {
     pub parts: BTreeMap<Part, (Site, Shown)>,
@@ -114,8 +119,10 @@ struct Square {
 #[derive(Default)]
 pub(crate) struct Painter {
     pub style: Style,
-    /// The world's revision when it was last looked at.
-    seen: Option<u64>,
+    /// The revisions of the world and of its air when it was last looked at.
+    seen: Option<[u64; 2]>,
+    until: f64,
+    puffs: Puffs,
     regions: BTreeMap<u32, Region>,
     squares: HashMap<TileKey, Square>,
 }
@@ -152,11 +159,36 @@ impl Painter {
     /// The world as it is `now`, in game time, if that is not as it was. `seas`
     /// are the objects of its seas.
     pub fn paint(&mut self, world: &World, seas: &HashMap<BodyId, Entity>, now: f64) -> Option<Picture> {
-        if self.seen == Some(world.revision()) {
+        let revisions = [world.revision(), world.air_revision()];
+        let seen = self.seen.replace(revisions);
+        if seen == Some(revisions) {
             return None;
         }
+        self.puffs.look(world);
+        let is_still = seen.is_some_and(|[surface, _]| surface == revisions[0]);
+        if !is_still {
+            self.look_at_surface(world, seas);
+            self.until = now + world.until_next_step();
+        }
+        let mut picture = Picture {
+            until: self.until,
+            ..Picture::default()
+        };
+        for (number, region) in &self.regions {
+            let site = Site::of(region.id, &region.frame);
+            let parts = region.shown.iter();
+            picture
+                .parts
+                .extend(parts.map(|(of, shown)| ((*number, *of), (site, shown.clone()))));
+        }
+        for (cube, site, medium) in self.puffs.media(world) {
+            picture.parts.insert((0, Of::Air(cube)), (site, Shown::Medium(medium)));
+        }
+        Some(picture)
+    }
+
+    fn look_at_surface(&mut self, world: &World, seas: &HashMap<BodyId, Entity>) {
         profiling::profile_scope!("Fluids::Surface");
-        self.seen = Some(world.revision());
         let mut keys: Vec<TileKey> = world.squares_in_use().collect();
         keys.sort_unstable();
         // A ball of another size is another.
@@ -195,10 +227,6 @@ impl Painter {
             }
         }
         self.regions.retain(|number, _| regions.contains_key(number));
-        let mut picture = Picture {
-            until: now + world.until_next_step(),
-            ..Picture::default()
-        };
         for (number, region) in &mut self.regions {
             let (squares, changed) = &regions[number];
             if *changed {
@@ -207,13 +235,7 @@ impl Painter {
                 let changes = squares().filter_map(|square| square.change.as_ref());
                 region.shown.extend(changes_of(changes, seas));
             }
-            let site = Site::of(region.id, &region.frame);
-            let parts = region.shown.iter();
-            picture
-                .parts
-                .extend(parts.map(|(of, shown)| ((*number, *of), (site, shown.clone()))));
         }
-        Some(picture)
     }
 }
 

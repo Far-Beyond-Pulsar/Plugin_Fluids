@@ -1,0 +1,493 @@
+//! What is in the fluid world's air, made ready to draw on the fluid thread:
+//! smoke, steam and flames as media given at points
+//! ([`helio_fog_api::LiveMedium`]).
+
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::Arc;
+
+use fluids_sim::{AirValues, BRICK_POINTS, Ball, BrickKey, Spot, World};
+use glam::{DMat3, DQuat, DVec3};
+use helio_fog_api::{LiveMedium, MediumBlock, MediumPoint};
+use pulsar_solids::Placement;
+
+use crate::fluids::{self, GasLook};
+use crate::ground::to_world;
+use crate::picture::Site;
+
+/// Of a point: what it scatters and stops a metre, and the light it gives.
+type Seen = [f32; 8];
+type Points = Arc<[MediumPoint]>;
+
+/// The light a flame gives a metre of it: across one it is as bright as a
+/// white wall in the sun.
+const FLAME: Seen = [0.0, 0.0, 0.0, 0.0, 14.0, 4.5, 0.8, 0.0];
+/// Less than this a metre is not seen at all.
+const LEAST: f32 = 1.0e-4;
+/// Metres the ground of a planet may bend away under one cube of blocks, which
+/// is flat.
+const BENDS: f64 = 0.1;
+/// Metres of a brick, along its ground's axes and up.
+const BRICK: f64 = fluids_sim::BRICK_CELLS as f64;
+
+const _: () = assert!(BRICK_POINTS == MediumBlock::OWN);
+
+/// A cube of bricks: the first of them, and how many it is long.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Cube {
+    first: BrickKey,
+    side: i32,
+}
+
+impl Cube {
+    fn holding(key: BrickKey, ball: Option<&Ball>) -> Self {
+        let bends = |side: i32| ball.map_or(0.0, |ball| (f64::from(side) * BRICK).powi(2) / (8.0 * ball.radius));
+        let most = LiveMedium::SIDE as i32;
+        let side = [most, most / 2, most / 4]
+            .into_iter()
+            .find(|side| bends(*side) <= BENDS)
+            .unwrap_or(1);
+        let mut first = key;
+        for index in [&mut first.square.x, &mut first.square.y, &mut first.floor] {
+            *index -= index.rem_euclid(side);
+        }
+        Self { first, side }
+    }
+
+    /// The brick's place in it, in the engine's axes.
+    fn place(&self, key: BrickKey) -> [u32; 3] {
+        [
+            key.square.x - self.first.square.x,
+            key.floor - self.first.floor,
+            key.square.y - self.first.square.y,
+        ]
+        .map(|index| index as u32)
+    }
+
+    /// Where its middle is and how it is turned, and how long a brick of it is
+    /// that way.
+    fn site(&self, ball: Option<&Ball>) -> (Site, [[f32; 3]; 3]) {
+        let first = self.first;
+        let first = [first.square.x, first.square.y, first.floor].map(f64::from);
+        let half = 0.5 * f64::from(self.side);
+        // A point of it, in bricks along the ground and up.
+        let at = |off: [f64; 3]| [0, 1, 2].map(|k| (first[k] + half + off[k]) * BRICK);
+        let land = self.first.square.land;
+        let Some(ball) = ball else {
+            let place = Placement {
+                position: DVec3::from_array(to_world(at([0.0; 3]))),
+                ..Placement::IDENTITY
+            };
+            let edges = DMat3::from_diagonal(DVec3::splat(BRICK));
+            return (Site { ball: None, place }, edges.as_mat3().to_cols_array_2d());
+        };
+        let point = |off: [f64; 3]| DVec3::from_array(ball.point(Spot { land, at: at(off) }));
+        let middle = point([0.0; 3]);
+        // Bricks near a corner of a face are not square.
+        let edge = |axis: usize| {
+            let mut off = [0.0; 3];
+            off[axis] = half;
+            (point(off) - point(off.map(|along| -along))) / (2.0 * half)
+        };
+        let edges = [edge(0), edge(2), edge(1)];
+        let up = middle.normalize_or(DVec3::Y);
+        let along = edges[0]
+            .reject_from_normalized(up)
+            .normalize_or(up.any_orthonormal_vector());
+        let turned = DMat3::from_cols(along, up, along.cross(up));
+        let place = Placement {
+            position: middle,
+            rotation: DQuat::from_mat3(&turned).normalize(),
+        };
+        let edges = edges.map(|edge| (turned.transpose() * edge).as_vec3().to_array());
+        let ball = land.on_ball().map(|(ball, _)| ball);
+        (Site { ball, place }, edges)
+    }
+}
+
+/// A brick as it was last looked at.
+struct Puff {
+    revision: u64,
+    values: AirValues<8>,
+    /// Its own points, in the engine's axes: what they scatter and stop, and
+    /// the light they give.
+    points: [Points; 2],
+    block: Option<MediumBlock>,
+}
+
+/// Keeps what of the air did not change.
+#[derive(Default)]
+pub struct Puffs {
+    bricks: HashMap<BrickKey, Puff>,
+    cubes: BTreeMap<Cube, Arc<[MediumBlock]>>,
+}
+
+impl Puffs {
+    /// Looks at the air as it is now.
+    pub fn look(&mut self, world: &World) {
+        if self.bricks.is_empty() && world.air().next().is_none() {
+            return;
+        }
+        profiling::profile_scope!("Fluids::Smoke");
+        let look = |gas| {
+            let GasLook { extinction, albedo } = fluids::gas_look(gas);
+            let [r, g, b] = albedo.map(|part| part * extinction);
+            [r, g, b, extinction, 0.0, 0.0, 0.0, 0.0]
+        };
+        let values = world.air_values(look, FLAME);
+        let revisions: BTreeMap<BrickKey, u64> = world.air().map(|brick| (brick.key(), brick.revision())).collect();
+        let is_same = |key: &BrickKey| {
+            let old = self.bricks.get(key);
+            old.is_some_and(|old| Some(&old.revision) == revisions.get(key) && Some(&old.values) == values.get(key))
+        };
+        let gone = self.bricks.keys().filter(|key| !revisions.contains_key(key));
+        let changed: HashSet<BrickKey> = revisions
+            .keys()
+            .filter(|key| !is_same(key))
+            .chain(gone)
+            .copied()
+            .collect();
+        if changed.is_empty() {
+            return;
+        }
+        self.bricks.retain(|key, _| revisions.contains_key(key));
+
+        // What a point looks like comes from the brick and those beside it.
+        let beside = |key: &BrickKey| world.air_beside(*key).into_iter().chain([*key]);
+        let mut others: HashSet<BrickKey> = changed
+            .iter()
+            .filter(|key| !revisions.contains_key(key))
+            .copied()
+            .collect();
+        for (key, revision) in &revisions {
+            if !beside(key).any(|key| changed.contains(&key)) {
+                continue;
+            }
+            let (Some(points), Some(own)) = (world.air_points(*key, &values), values.get(key)) else {
+                continue;
+            };
+            let puff = Puff {
+                revision: *revision,
+                values: own.clone(),
+                points: halves(&points),
+                block: None,
+            };
+            self.bricks.insert(*key, puff);
+            others.insert(*key);
+        }
+
+        // Its border comes from all those around it.
+        let mut cubes: BTreeMap<Cube, (Vec<BrickKey>, bool)> = BTreeMap::new();
+        for key in revisions.keys() {
+            let cube = Cube::holding(*key, ball_of(world, *key));
+            let (bricks, changed) = cubes.entry(cube).or_default();
+            bricks.push(*key);
+            if around(*key).any(|(key, _)| others.contains(&key)) {
+                let block = self.block(*key, cube.place(*key));
+                if let Some(puff) = self.bricks.get_mut(key) {
+                    puff.block = block;
+                }
+                *changed = true;
+            }
+        }
+        self.cubes.retain(|cube, _| cubes.contains_key(cube));
+        for (cube, (bricks, changed)) in cubes {
+            let gone = || {
+                others
+                    .iter()
+                    .any(|key| Cube::holding(*key, ball_of(world, *key)) == cube)
+            };
+            if changed || gone() {
+                let blocks = bricks.iter().filter_map(|key| self.bricks[key].block.clone());
+                self.cubes.insert(cube, blocks.collect());
+            }
+        }
+    }
+
+    /// What there is to be seen, and where.
+    pub fn media(&self, world: &World) -> impl Iterator<Item = (Cube, Site, LiveMedium)> {
+        let seen = self.cubes.iter().filter(|(_, blocks)| !blocks.is_empty());
+        seen.map(|(cube, blocks)| {
+            let (site, edges) = cube.site(ball_of(world, cube.first));
+            let medium = LiveMedium {
+                edges,
+                side: cube.side as u32,
+                blocks: blocks.clone(),
+            };
+            (*cube, site, medium)
+        })
+    }
+
+    /// A brick with the points around it, if there is anything to be seen.
+    fn block(&self, key: BrickKey, at: [u32; 3]) -> Option<MediumBlock> {
+        let own = self.bricks.get(&key)?;
+        let sources: Vec<&Puff> = around(key)
+            // Where nothing is, it is as at its own edge: there is a wall, or
+            // it is too thin to be seen.
+            .map(|(key, _)| self.bricks.get(&key).unwrap_or(own))
+            .collect();
+        let is_there: Vec<bool> = around(key).map(|(key, _)| self.bricks.contains_key(&key)).collect();
+        let side = BRICK_POINTS as i32;
+        let across = MediumBlock::ACROSS as i32;
+        let grid = |of: usize| -> Option<Points> {
+            if sources.iter().all(|puff| puff.points[of].is_empty()) {
+                return None;
+            }
+            let mut points = Vec::with_capacity(MediumBlock::POINTS);
+            for index in 0..MediumBlock::POINTS as i32 {
+                let at = [index % across, index / across % across, index / across / across].map(|along| along - 1);
+                let step = at.map(|along| along.div_euclid(side));
+                let source = ((step[2] + 1) * 9 + (step[1] + 1) * 3 + step[0] + 1) as usize;
+                let place = if is_there[source] {
+                    at.map(|along| along.rem_euclid(side))
+                } else {
+                    at.map(|along| along.clamp(0, side - 1))
+                };
+                let place = place[0] + side * (place[1] + side * place[2]);
+                points.push(
+                    sources[source].points[of]
+                        .get(place as usize)
+                        .copied()
+                        .unwrap_or_default(),
+                );
+            }
+            Some(points.into())
+        };
+        let glow = grid(1);
+        let points = match (grid(0), &glow) {
+            (Some(points), _) => points,
+            (None, Some(_)) => vec![MediumPoint::default(); MediumBlock::POINTS].into(),
+            (None, None) => return None,
+        };
+        Some(MediumBlock { at, points, glow })
+    }
+}
+
+fn ball_of(world: &World, key: BrickKey) -> Option<&Ball> {
+    key.square.land.on_ball().and_then(|(ball, _)| world.ball(ball))
+}
+
+/// The bricks around one, itself in the middle, and the way to each, in the
+/// engine's axes, x fastest. Past the side of a planet's face there is none.
+fn around(key: BrickKey) -> impl Iterator<Item = (BrickKey, [i32; 3])> {
+    (0..27).map(move |index| {
+        let way @ [x, up, z] = [index % 3, index / 3 % 3, index / 9].map(|step| step - 1);
+        let mut other = key;
+        other.square.x += x;
+        other.square.y += z;
+        other.floor += up;
+        (other, way)
+    })
+}
+
+/// A brick's points in the engine's axes, none where all of them are nothing.
+fn halves(points: &[Seen]) -> [Points; 2] {
+    let side = BRICK_POINTS;
+    [0, 4].map(|first| {
+        let is_seen = |point: &Seen| point[first..first + 4].iter().any(|part| *part > LEAST);
+        if !points.iter().any(is_seen) {
+            return Points::from([]);
+        }
+        let places = (0..side.pow(3)).map(|index| {
+            let [x, up, z] = [index % side, index / side % side, index / side / side];
+            &points[x + side * (z + side * up)]
+        });
+        places
+            .map(|point| MediumPoint::new([point[first], point[first + 1], point[first + 2]], point[first + 3]))
+            .collect()
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use fluids_sim::{Amount, BallId, CellRect, CellSize, Columns, End, FluidId, Land, Place, Settings, Span, Terrain};
+    use glam::Mat3;
+
+    use super::*;
+
+    /// Level ground, on a plane or all the way round.
+    struct Level;
+
+    impl Terrain for Level {
+        fn columns(&self, area: CellRect, _: CellSize, out: &mut Columns) -> bool {
+            for _ in area.cells() {
+                out.push([Span::open(0)]);
+            }
+            true
+        }
+    }
+
+    fn gas(name: &str) -> FluidId {
+        fluids::named(name).unwrap()
+    }
+
+    fn world() -> World {
+        World::new(Settings::default(), fluids::all())
+    }
+
+    fn puff(world: &mut World, name: &str, at: Spot, radius: f64, amount: f64) {
+        let air = End::Air(Place { at, radius }, None);
+        world.transfer(End::Outside(gas(name)), air, Amount::from_m3(amount), &Level);
+    }
+
+    /// The points of a medium's own, where they are and what they are.
+    fn points(site: &Site, medium: &LiveMedium) -> Vec<(DVec3, [f32; 4])> {
+        let edges = Mat3::from_cols_array_2d(&medium.edges).as_dmat3();
+        let own = 1..=MediumBlock::OWN;
+        let mut all = Vec::new();
+        for block in medium.blocks.iter() {
+            for index in 0..MediumBlock::POINTS {
+                let across = MediumBlock::ACROSS;
+                let at = [index % across, index / across % across, index / across / across];
+                if !at.iter().all(|along| own.contains(along)) {
+                    continue;
+                }
+                let place = [0, 1, 2].map(|k| {
+                    f64::from(block.at[k]) + (at[k] as f64 - 0.5) / MediumBlock::OWN as f64
+                        - 0.5 * f64::from(medium.side)
+                });
+                let place = site.place.position + site.place.rotation * (edges * DVec3::from_array(place));
+                all.push((place, block.points[index].0.map(f32::from)));
+            }
+        }
+        all
+    }
+
+    fn middle(points: &[(DVec3, [f32; 4])]) -> DVec3 {
+        let all: f64 = points.iter().map(|(_, point)| f64::from(point[3])).sum();
+        points
+            .iter()
+            .map(|(at, point)| *at * f64::from(point[3]))
+            .sum::<DVec3>()
+            / all
+    }
+
+    #[test]
+    fn smoke_is_shown_where_it_is() {
+        let mut world = world();
+        // Over a corner of eight cubes.
+        let at = Spot::from([66.5, -3.5, 12.5]);
+        puff(&mut world, "smoke", at, 3.0, 20.0);
+        let mut puffs = Puffs::default();
+        puffs.look(&world);
+        let mut all = Vec::new();
+        for (_, site, medium) in puffs.media(&world) {
+            assert_eq!(medium.size(), [64.0; 3]);
+            all.extend(points(&site, &medium));
+        }
+        let held: f64 = all.iter().map(|(_, point)| f64::from(point[3]) / 8.0).sum();
+        let look = fluids::gas_look(gas("smoke"));
+        println!("{} points, {held} of {}", all.len(), 20.0 * look.extinction);
+        assert!((held / f64::from(20.0 * look.extinction) - 1.0).abs() < 0.01);
+        let off = middle(&all).distance(DVec3::from_array(to_world(at.at)));
+        assert!(off < 0.01, "{off} m off");
+    }
+
+    #[test]
+    fn smoke_on_a_planet_is_shown_where_it_is() {
+        const ID: BallId = BallId(3);
+        for radius in [120.0, 900.0, 6.0e6] {
+            let mut world = world();
+            world.set_ball(ID, radius, 9.81);
+            let ball = *world.ball(ID).unwrap();
+            // Near where three faces meet its cells are the least square.
+            for [x, y] in [[0.5, 0.5], [0.1, 0.12]] {
+                let far = radius * std::f64::consts::FRAC_PI_2;
+                let at = [x * far, y * far, 6.5].map(|along| along.floor() + 0.5);
+                let spot = Spot {
+                    land: Land::face(ID, 2),
+                    at,
+                };
+                puff(&mut world, "steam", spot, 3.0, 20.0);
+                let mut puffs = Puffs::default();
+                puffs.look(&world);
+                let mut all = Vec::new();
+                for (cube, site, medium) in puffs.media(&world) {
+                    println!("{radius} m: cubes of {}", cube.side);
+                    all.extend(points(&site, &medium));
+                }
+                let off = middle(&all).distance(DVec3::from_array(ball.point(spot)));
+                assert!(off < BENDS, "{radius} m: {off} m off");
+                world.remove_ball(ID);
+                world.set_ball(ID, radius, 9.81);
+            }
+        }
+    }
+
+    #[test]
+    fn only_what_changed_is_made_again() {
+        let mut world = world();
+        let left = Spot::from([4.5, 4.5, 4.5]);
+        puff(&mut world, "poison", left, 1.0, 4.0);
+        puff(&mut world, "poison", Spot::from([84.5, 4.5, 4.5]), 1.0, 4.0);
+        let mut puffs = Puffs::default();
+        let shown = |puffs: &Puffs, world: &World| -> Vec<Points> {
+            let media = puffs.media(world);
+            media
+                .flat_map(|(_, _, medium)| {
+                    medium
+                        .blocks
+                        .iter()
+                        .map(|block| block.points.clone())
+                        .collect::<Vec<_>>()
+                })
+                .collect()
+        };
+        puffs.look(&world);
+        let before = shown(&puffs, &world);
+        assert_eq!(before.len(), 2);
+        puffs.look(&world);
+        puff(&mut world, "poison", left, 1.0, 1.0);
+        puffs.look(&world);
+        let after = shown(&puffs, &world);
+        assert!(!Arc::ptr_eq(&before[0], &after[0]));
+        assert!(Arc::ptr_eq(&before[1], &after[1]));
+        // And all of it goes when the gas does.
+        let everywhere = End::Air(Place { at: left, radius: 8.0 }, None);
+        world.transfer(everywhere, End::Outside(gas("poison")), Amount::from_m3(100.0), &Level);
+        puffs.look(&world);
+        assert_eq!(shown(&puffs, &world).len(), 1);
+    }
+
+    #[test]
+    fn a_block_ends_as_the_next_one_begins() {
+        let mut world = world();
+        puff(&mut world, "smoke", Spot::from([8.5, 4.5, 4.5]), 3.0, 30.0);
+        let mut puffs = Puffs::default();
+        puffs.look(&world);
+        let media: Vec<_> = puffs.media(&world).collect();
+        let [(_, _, medium)] = &media[..] else {
+            panic!("one cube")
+        };
+        let block = |at: [u32; 3]| medium.blocks.iter().find(|block| block.at == at).expect("it is there");
+        let (left, right) = (block([0; 3]), block([1, 0, 0]));
+        let across = MediumBlock::ACROSS;
+        let mut seen = 0;
+        for index in (0..MediumBlock::POINTS).step_by(across) {
+            let own = [index / across % across, index / across / across];
+            if !own.iter().all(|along| (1..=MediumBlock::OWN).contains(along)) {
+                continue;
+            }
+            assert_eq!(left.points[index + across - 1], right.points[index + 1]);
+            assert_eq!(left.points[index + across - 2], right.points[index]);
+            seen += usize::from(right.points[index].0[3].to_f32() > 0.0);
+        }
+        assert!(seen > 20, "{seen}");
+    }
+
+    /// What it takes to show all the air there may be, all of it moving.
+    #[test]
+    fn a_street_of_smoke_is_shown_in_time() {
+        let mut world = world();
+        let most = Settings::default().air.most_bricks as i32;
+        for index in 0..most {
+            let [x, y] = [index % 12, index / 12].map(|along| f64::from(along) * 8.0 + 4.5);
+            puff(&mut world, "smoke", Spot::from([x, y, 4.5]), 4.0, 50.0);
+        }
+        let mut puffs = Puffs::default();
+        let start = std::time::Instant::now();
+        puffs.look(&world);
+        println!("{} bricks in {:?}", world.air_stats().bricks, start.elapsed());
+        let blocks: usize = puffs.media(&world).map(|(_, _, medium)| medium.blocks.len()).sum();
+        assert_eq!(blocks, world.air_stats().bricks);
+    }
+}

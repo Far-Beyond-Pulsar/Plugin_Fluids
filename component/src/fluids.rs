@@ -107,7 +107,29 @@ pub fn known(name: &str) -> FluidId {
     named(name).unwrap_or(FluidId(0))
 }
 
-/// What a fluid looks like.
+/// What a gas looks like where the air is all that: how much light it stops a
+/// metre, and what part of that goes on another way.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct GasLook {
+    pub extinction: f32,
+    pub albedo: [f32; 3],
+}
+
+/// What a gas looks like.
+pub fn gas_look(id: FluidId) -> GasLook {
+    let look = |extinction, albedo| GasLook { extinction, albedo };
+    match name(id).as_str() {
+        // Soot swallows most of it.
+        "smoke" => look(8.0, [0.32, 0.3, 0.28]),
+        "steam" => look(4.0, [0.99; 3]),
+        "poison" => look(2.0, [0.42, 0.72, 0.2]),
+        "fog" => look(1.5, [0.99; 3]),
+        // Methane is as clear as air.
+        _ => look(0.0, [1.0; 3]),
+    }
+}
+
+/// What a liquid looks like.
 pub fn look(id: FluidId) -> SurfaceLook {
     let look = |color, extinction| SurfaceLook {
         color,

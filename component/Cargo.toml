@@ -19,6 +19,8 @@ pulsar_liquids = { workspace = true }
 # The surface goes to whoever draws water (`helio_water_api::live`).
 # Without the frame contracts: a dedicated server simulates fluids and draws nothing.
 helio-water-api = { path = "../../water/api", default-features = false }
+# Smoke and flames go to whoever draws fog.
+helio-fog-api = { workspace = true }
 engine_class_derive = { workspace = true }
 pulsar_reflection = { workspace = true }
 pulsar_scenedb = { workspace = true }

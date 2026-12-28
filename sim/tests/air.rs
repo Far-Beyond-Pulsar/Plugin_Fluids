@@ -479,3 +479,113 @@ fn gas_let_out_beside_a_wall_stays_on_its_side() {
     let back = world.transfer(beside, End::Outside(POISON), Amount::from_m3(3.0), &house);
     assert_eq!(back.total(), Amount::from_m3(3.0));
 }
+
+/// What is to be seen at every point: the smoke, and the flame.
+fn seen(world: &World) -> Vec<([f64; 3], [f32; 2])> {
+    let smoke = |fluid: FluidId| [f32::from(u8::from(fluid == SMOKE)), 0.0];
+    let values = world.air_values(smoke, [0.0, 1.0]);
+    let side = BRICK_POINTS;
+    let of_brick = |brick: BrickView<'_>| {
+        let points = world.air_points(brick.key(), &values).expect("it is there");
+        let corner = brick.block().min;
+        let place = move |index: usize| {
+            let at = [index % side, index / side % side, index / side / side];
+            [0, 1, 2].map(|k| corner[k] + 0.25 + 0.5 * at[k] as f64)
+        };
+        points
+            .into_iter()
+            .enumerate()
+            .map(move |(index, value)| (place(index), value))
+    };
+    world.air().flat_map(of_brick).collect()
+}
+
+#[test]
+fn smoke_is_not_seen_through_a_wall() {
+    let house = House {
+        has_doors: false,
+        ..House::new(2)
+    };
+    let mut world = world(Settings::default());
+    world.add_port(End::Outside(SMOKE), air([2.0, 2.0, 0.5], 0.0), 0.25);
+    run(&mut world, &house, 60);
+    let points = seen(&world);
+    let within = |[x, y, z]: [f64; 3], from: f64, to: f64| {
+        (from..to).contains(&x) && (0.5..3.5).contains(&y) && (0.0..HIGH).contains(&z)
+    };
+    let most = |from: f64, to: f64| {
+        let inside = points.iter().filter(|(at, _)| within(*at, from, to));
+        inside.map(|(_, value)| value[0]).fold(0.0, f32::max)
+    };
+    let (near, beyond) = (most(0.5, 5.0), most(5.5, 10.0));
+    println!("{near} on this side of the wall, {beyond} on the other");
+    assert!(near > 0.2);
+    assert_eq!(beyond, 0.0);
+    // All of it is seen, and what is drawn into the walls too.
+    let all: f64 = points.iter().map(|(_, value)| f64::from(value[0]) / 8.0).sum();
+    let held = world.air_contents().amount(SMOKE).m3();
+    println!("{all} m3 seen of {held}");
+    assert!((1.0..1.5).contains(&(all / held)), "{all} of {held}");
+}
+
+#[test]
+fn smoke_is_even_from_one_brick_to_the_next() {
+    let ground = Ground(|_, _| open(0.0));
+    let mut world = world(Settings::default());
+    // Where eight bricks meet.
+    world.transfer(
+        End::Outside(SMOKE),
+        air([8.0, 8.0, 8.0], 3.0),
+        Amount::from_m3(60.0),
+        &ground,
+    );
+    run(&mut world, &ground, 4);
+    let points = seen(&world);
+    let key = |at: [f64; 3]| at.map(|along| (along * 4.0).round() as i64);
+    let by_place: std::collections::HashMap<_, _> = points.iter().map(|(at, value)| (key(*at), value[0])).collect();
+    let most = points.iter().map(|(_, value)| value[0]).fold(0.0, f32::max);
+    let (mut inside, mut across) = (0.0f32, 0.0f32);
+    for (at, value) in &points {
+        for axis in 0..3 {
+            let mut next = *at;
+            next[axis] += 0.5;
+            let Some(other) = by_place.get(&key(next)) else {
+                continue;
+            };
+            let steep = (value[0] - other).abs();
+            if at[axis].div_euclid(8.0) == next[axis].div_euclid(8.0) {
+                inside = inside.max(steep);
+            } else {
+                across = across.max(steep);
+            }
+        }
+    }
+    println!("{most} at most; from point to point {inside} within a brick, {across} between two");
+    assert!(across > 0.0 && across <= 1.2 * inside && inside < 0.3 * most);
+}
+
+#[test]
+fn a_flame_stands_on_what_burns_and_not_over_the_ceiling() {
+    let house = House::new(1);
+    let mut world = world(Settings::default());
+    world.transfer(
+        End::Outside(OIL),
+        End::Place(Place {
+            at: [2.5, 2.0, 0.1].into(),
+            radius: 0.5,
+        }),
+        Amount::from_m3(0.05),
+        &house,
+    );
+    assert!(world.ignite([2.5, 2.0, 0.1], 1.0, &house));
+    run(&mut world, &house, 3);
+    assert!(world.fires().count() > 0);
+    let points = seen(&world);
+    let at_height = |from: f64, to: f64| {
+        let of = points.iter().filter(|(at, _)| (from..to).contains(&at[2]));
+        of.map(|(_, value)| value[1]).fold(0.0, f32::max)
+    };
+    let heights = [(0.0, 1.0), (1.0, 2.0), (2.0, HIGH), (HIGH + 0.5, 8.0)].map(|(from, to)| at_height(from, to));
+    println!("the flame by height: {heights:?}");
+    assert!(heights.is_sorted_by(|low, high| low > high) && heights[2] > 0.0 && heights[3] == 0.0);
+}

@@ -12,6 +12,8 @@ provides = [
 requires = [
   # Whoever draws the surface. Without it the fluids are there, unseen.
   { id = "pulsar.water.api", optional = true },
+  # And who draws the smoke and the flames.
+  { id = "pulsar.fog.api", optional = true },
 ]
 
 # The plugin's root crate (the package in this directory): the one place it

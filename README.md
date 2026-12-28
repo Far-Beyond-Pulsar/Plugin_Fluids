@@ -67,7 +67,7 @@ What it does not do:
 - Nothing tells an object that gas came to it: its script asks its Fluid Sensor.
 - A thin wall that leans more than 20 degrees may leak.
 - There are at most 96 blocks of 8 m with gas at a time. Past them it goes with the wind.
-- It is not drawn yet.
+- Smoke throws no shadow on the ground, and a flame does not light the walls: put a light in it.
 
 ## Seas and lakes
 
@@ -174,7 +174,7 @@ water at rest and two a column where it moves, and only of the squares that
 changed. The session puts them in the scene as one `LiveSurface` a fluid
 (`helio_water_api::live`), and the water plugin draws those as it draws a
 river. The fluids know no renderer: without the water plugin they are there,
-unseen, and a headless session makes no triangles.
+unseen, and a headless session makes no picture.
 
 Every corner of the triangles carries what the solver knows there: the depth,
 the flow, how fast it rises, and its foam. The picture uses them so that it
@@ -188,6 +188,16 @@ fall lands and where flows meet, and fades. A wall under water steeper than
 about 56 degrees counts as a drop. The surface itself is drawn from above only,
 as the water plugin's rivers are. There is no spray in the air. Lava does not
 glow.
+
+Smoke, steam and flames go to the fog plugin in the same way, as `LiveMedium`s
+(`helio_fog_api`): what the air is at points half a metre apart, in blocks of 8 m,
+of which only those that changed are made again (`component/src/smoke.rs`). From
+one cubic metre to the next it is even, as far as the two are open to each other,
+so smoke is not seen through a wall. What a gas looks like is in
+`fluids::gas_look`. A flame stands over what burns, up to two metres and a half, and
+under a ceiling. Methane is as clear as air. A block takes a tenth of a
+millisecond on the fluid thread while its gas moves, ten times a second (one
+thread of a cloud Xeon, 28 December 2026), and nothing once it is still.
 
 The level setting "Show Fluids As Blocks" (World Settings, Fluids) shows the
 same fluid as blocks: flat tops at eighths of a cell and upright sides. Nothing

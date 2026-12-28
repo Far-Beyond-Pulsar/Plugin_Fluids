@@ -39,6 +39,7 @@ mod seas;
 pub mod sensor;
 pub mod session;
 pub mod simulation;
+pub mod smoke;
 
 pub use body::FluidBodyComponent;
 pub use container::FluidContainerComponent;

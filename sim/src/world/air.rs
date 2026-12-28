@@ -1,10 +1,10 @@
 //! The air of the world: what of its fluids are gases, and where they are.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use super::World;
 use super::fire::Fire;
-use crate::air::{AirSample, AirStats, BrickKey, BrickView, Door, Filled, SavedBrick};
+use crate::air::{AirSample, AirStats, AirValues, BrickKey, BrickView, Door, Filled, SavedBrick};
 use crate::area::Area;
 use crate::contents::Contents;
 use crate::fluid::FluidId;
@@ -35,6 +35,43 @@ impl World {
     /// Grows whenever gas may have moved.
     pub fn air_revision(&self) -> u64 {
         self.air.revision()
+    }
+
+    /// `V` numbers of what is to be seen in each brick of air, whatever they
+    /// mean: `of` a gas where the air is all that, and of a `flame`.
+    pub fn air_values<const V: usize>(
+        &self,
+        of: impl Fn(FluidId) -> [f32; V],
+        flame: [f32; V],
+    ) -> HashMap<BrickKey, AirValues<V>> {
+        let keys = self.air.views().map(|brick| brick.key());
+        let mut values: HashMap<BrickKey, AirValues<V>> =
+            keys.filter_map(|key| Some((key, self.air.values(key, &of)?))).collect();
+        for (place, fire) in self.fires() {
+            let [x, y, _] = place.middle().at;
+            let at = [x, y, fire.height + 0.01];
+            for (key, pocket, part) in self.air.flame(Spot { at, land: place.land }) {
+                if let Some(values) = values.get_mut(&key) {
+                    values.add(pocket, &flame, part * fire.strength);
+                }
+            }
+        }
+        values
+    }
+
+    /// Those values at the [`crate::BRICK_POINTS`] points along each side of a
+    /// brick, x fastest, then y.
+    pub fn air_points<const V: usize>(
+        &self,
+        key: BrickKey,
+        values: &HashMap<BrickKey, AirValues<V>>,
+    ) -> Option<Vec<[f32; V]>> {
+        self.air.points(key, values)
+    }
+
+    /// The bricks beside one: the four sides, then under and over it.
+    pub fn air_beside(&self, key: BrickKey) -> [BrickKey; 6] {
+        self.air.beside(key)
     }
 
     /// The wind in the open, metres a second along the plane's two axes.
