@@ -1,4 +1,5 @@
-//! A pond, a lake, a flooded room: fluid at rest over the ground.
+//! A pond, a lake, a flooded room: fluid at rest over the ground. Or gas that
+//! is there when play begins.
 
 use engine_class_derive::{engine_class, world_component};
 use fluids_sim::{Area, BodySpec, Supply};
@@ -16,13 +17,18 @@ use crate::simulation::Thing;
 /// planet it lies round it, along the object's own X as that is level there.
 /// Changing or moving the component makes the body again, full; moving the
 /// planet does not.
+///
+/// A gas fills the open air of the box when play begins, and then goes where
+/// it goes: a bank of fog, a room of poison. None comes again when the object
+/// moves.
 #[engine_class(category = "Fluids", clone, debug, serialize, deserialize)]
 #[category("Fluid", category_color = "#3BA7D9")]
 #[serde(default)]
 pub struct FluidBodyComponent {
     #[property(category = "Fluid")]
     pub enabled: bool,
-    /// The fluid's name: water, oil, honey or lava.
+    /// The fluid's name: water, oil, honey, lava, or a gas: smoke, steam,
+    /// poison, methane or fog.
     #[property(category = "Fluid")]
     pub fluid: String,
     /// Metres along X and Z, around the object. The ground decides the shore.
@@ -33,6 +39,7 @@ pub struct FluidBodyComponent {
     #[property(min = 0.1, max = 10000.0, step = 0.5, category = "Fluid")]
     pub depth: f32,
     /// Whether it keeps its level whatever is taken or added, as a sea does.
+    /// A gas does not.
     #[property(category = "Fluid")]
     pub endless: bool,
 }
@@ -107,6 +114,15 @@ pub(crate) fn around(
 impl InFluid for FluidBodyComponent {
     fn thing(&self, scene: &mut Scene<'_>) -> Result<Thing, Not> {
         let object = scene.object_at(scene.owner)?;
-        Ok(Thing::Body(self.spec(scene.globes, object)?))
+        let spec = self.spec(scene.globes, object)?;
+        Ok(if fluids::is_gas(spec.fluid) {
+            Thing::Gas {
+                gas: spec.fluid,
+                area: spec.area,
+                heights: [spec.bottom, spec.level],
+            }
+        } else {
+            Thing::Body(spec)
+        })
     }
 }

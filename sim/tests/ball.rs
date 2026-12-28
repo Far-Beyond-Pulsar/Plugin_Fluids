@@ -435,7 +435,7 @@ fn gas_spreads_over_the_sides_of_faces() {
         let (mut world, hills) = on(|_| 0.0);
         let ball = *world.ball(ID).expect("made");
         let spot = ball.spot(ID, place.map(|part| part * (RADIUS + 0.5)));
-        let to = End::Air(Place { at: spot, radius: 2.0 });
+        let to = End::Air(Place { at: spot, radius: 2.0 }, None);
         let given = Amount::from_m3(20.0);
         assert_eq!(world.transfer(End::Outside(POISON), to, given, &hills).total(), given);
         for _ in 0..240 {

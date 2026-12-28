@@ -4,9 +4,13 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use super::World;
 use super::fire::Fire;
-use crate::air::{AirSample, AirStats, BrickKey, BrickView, Door, SavedBrick};
+use crate::air::{AirSample, AirStats, BrickKey, BrickView, Door, Filled, SavedBrick};
+use crate::area::Area;
+use crate::contents::Contents;
+use crate::fluid::FluidId;
 use crate::grid::Spot;
 use crate::terrain::Terrain;
+use crate::units::Amount;
 
 impl World {
     /// What is in the air at a point. None where no gas is near: plain air.
@@ -17,6 +21,11 @@ impl World {
     /// The air that holds gas, a brick at a time.
     pub fn air(&self) -> impl Iterator<Item = BrickView<'_>> {
         self.air.views()
+    }
+
+    /// All the gas there is in the air.
+    pub fn air_contents(&self) -> Contents {
+        self.air.contents()
     }
 
     pub fn air_stats(&self) -> AirStats {
@@ -91,6 +100,20 @@ impl World {
             self.ledger.given.add(fluid, -amount);
         }
         self.note_air();
+    }
+
+    /// Fills the open air over an area, between two heights in metres, with a
+    /// gas given from outside: a bank of fog, a room of poison.
+    pub fn fill_air(&mut self, area: &Area, heights: [f64; 2], gas: FluidId, terrain: &dyn Terrain) -> Filled {
+        let Some(fluid) = self.fluids.get(gas).filter(|fluid| fluid.is_gas) else {
+            return Filled::With(Amount::ZERO);
+        };
+        let filled = self.air.fill(area, heights, gas, fluid.warmth, terrain);
+        if let Filled::With(amount) = filled {
+            self.ledger.given.add(gas, amount);
+            self.touch();
+        }
+        filled
     }
 
     pub(super) fn step_air(&mut self, terrain: &dyn Terrain) {

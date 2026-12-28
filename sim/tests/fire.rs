@@ -92,10 +92,13 @@ fn gas_in_a_room_goes_up_at_once() {
     let room = Ground(|x, y| if basin(x, y) < 0.1 { vec![(0.0, 2.5)] } else { open(3.0) });
     let mut world = world(Settings::default());
     let middle = |z: f64| {
-        End::Air(Place {
-            at: [4.0, 4.0, z].into(),
-            radius: 3.0,
-        })
+        End::Air(
+            Place {
+                at: [4.0, 4.0, z].into(),
+                radius: 3.0,
+            },
+            None,
+        )
     };
     world.transfer(End::Outside(METHANE), middle(1.2), Amount::from_m3(3.2), &room);
     run(&mut world, &room, 20);

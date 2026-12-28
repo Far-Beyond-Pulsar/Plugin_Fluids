@@ -10,8 +10,8 @@ use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
 use editor_task_queue::{ServiceDescription, ServiceHandle, ThreadRole};
-use fluids_sim::{BodySpec, Place, Spot, Style};
-use glam::{DMat4, DVec3};
+use fluids_sim::{BodySpec, FluidId, Place, Spot, Style};
+use glam::{DMat4, DVec3, Vec3};
 use helio_water_api::{LiveSurface, SurfaceChange};
 use pulsar_class::replication::has_authority;
 use pulsar_component_lifecycle::{ActorCx, SessionKind, SessionScope, WorldActor};
@@ -28,7 +28,9 @@ use crate::kept;
 use crate::picture::{Part, Picture, Shown, Site};
 use crate::seas;
 use crate::simulation::{Point, Shared, Thing};
-use crate::{FluidBodyComponent, FluidContainerComponent, FluidPortComponent, FluidSensorComponent};
+use crate::{
+    FluidBodyComponent, FluidContainerComponent, FluidFireComponent, FluidPortComponent, FluidSensorComponent,
+};
 
 /// The level's setting (World Settings) that shows its fluids as blocks.
 pub const BLOCKS_SETTING: &str = "fluids_as_blocks";
@@ -86,13 +88,14 @@ impl Scene<'_> {
         Ok(self.globes.spot(at.transform_point3(offset)))
     }
 
-    /// An object as the end of a port.
-    pub fn end_at(&self, object: Entity, radius: f32) -> Result<Point, Not> {
+    /// An object as the end of a port of what lies on the ground, or of one of
+    /// these gases.
+    pub fn end_at(&self, object: Entity, radius: f32, gas: Option<Option<FluidId>>) -> Result<Point, Not> {
         let place = Place {
             at: self.globes.spot(self.object_at(object)?.w_axis.truncate()),
             radius: f64::from(radius),
         };
-        Ok(Point::Object(object, place))
+        Ok(Point::Object(object, place, gas))
     }
 
     pub fn object(&mut self, name: &str) -> Option<Entity> {
@@ -199,6 +202,7 @@ pub struct FluidSession {
     names: Names,
     sources: Vec<Source>,
     globes: Arc<Globes>,
+    wind: Vec3,
     /// The scene's [`kept`] objects are of this session's world.
     keeps: bool,
     /// It began with a saved world, and not every component has had its turn
@@ -235,6 +239,7 @@ impl FluidSession {
             names: Names::default(),
             sources: Vec::new(),
             globes: Arc::default(),
+            wind: Vec3::ZERO,
             keeps: false,
             came_back: false,
             events: None,
@@ -330,6 +335,16 @@ impl FluidSession {
             if site.ball.is_some() && world.is_alive(*object) {
                 world.insert(*object, site.transform(&self.globes));
             }
+        }
+    }
+
+    /// Tells the fluid world when the level's wind is another. Gusts are for
+    /// what sways: gas goes with what they come to.
+    fn feel_wind(&mut self, world: &World) {
+        let wind = pulsar_air::wind(world).map_or(Vec3::ZERO, |wind| wind.velocity);
+        if wind != self.wind {
+            self.wind = wind;
+            self.shared.set_wind(wind);
         }
     }
 
@@ -504,7 +519,8 @@ in_play!(
     FluidBodyComponent,
     FluidPortComponent,
     FluidContainerComponent,
-    FluidSensorComponent
+    FluidSensorComponent,
+    FluidFireComponent
 );
 
 /// One frame, on the game thread.
@@ -525,6 +541,7 @@ pub fn step(ctx: &mut SystemContext<'_>) {
     if session.look(ctx.world, level) {
         session.carry(ctx.world);
     }
+    session.feel_wind(ctx.world);
     let seas = seas::seas(ctx.world, &session.globes);
     let mut all_told = session.tell_of(ctx.world, seas);
     let world: &World = ctx.world;

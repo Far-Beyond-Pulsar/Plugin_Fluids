@@ -154,6 +154,52 @@ pub struct Block {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Pane(pub [[f64; 3]; 4]);
 
+impl Pane {
+    /// The columns, `cell` metres wide, that keep a liquid from flowing
+    /// through it: calls `visit` with each, and between which heights it
+    /// stands there. They touch at least by their corners, and liquid goes
+    /// over sides.
+    pub fn columns(&self, cell: f64, mut visit: impl FnMut([i32; 2], [f64; 2])) {
+        let corners = &self.0;
+        let far = |axis: usize| {
+            let along = corners.iter().map(|corner| corner[axis]);
+            let ends = along.clone().fold(f64::MAX, f64::min)..along.fold(f64::MIN, f64::max);
+            [ends.start, ends.end]
+        };
+        let ends = [far(0), far(1)];
+        let long = usize::from(ends[1][1] - ends[1][0] > ends[0][1] - ends[0][0]);
+        let across = 1 - long;
+        let index = |metres: f64| (metres / cell).floor() as i32;
+        let [first, last] = ends[long].map(index);
+        for along in first..=last {
+            let from = f64::from(along) * cell;
+            // What of it is in this row of columns.
+            let (mut heights, mut sum, mut count) = ([f64::MAX, f64::MIN], 0.0, 0.0);
+            let mut meet = |at: [f64; 3]| {
+                heights = [heights[0].min(at[2]), heights[1].max(at[2])];
+                sum += at[across];
+                count += 1.0;
+            };
+            for (a, b) in corners.iter().zip(corners.iter().cycle().skip(1)) {
+                if (from..=from + cell).contains(&a[long]) {
+                    meet(*a);
+                }
+                for side in [from, from + cell] {
+                    let part = (side - a[long]) / (b[long] - a[long]);
+                    if (0.0..=1.0).contains(&part) {
+                        meet([0, 1, 2].map(|axis| a[axis] + (b[axis] - a[axis]) * part));
+                    }
+                }
+            }
+            if heights[0] < heights[1] {
+                let mut column = [along; 2];
+                column[across] = index(sum / count);
+                visit(column, heights);
+            }
+        }
+    }
+}
+
 /// A terrain with one open span a column, from a height in metres at a
 /// position in metres.
 pub struct HeightField<F>(pub F);
@@ -170,4 +216,57 @@ impl<F: Fn(f64, f64) -> f64> Terrain for HeightField<F> {
 pub fn for_each_centre(area: CellRect, cell: CellSize, mut visit: impl FnMut(f64, f64)) {
     let middle = |index: i32| (f64::from(index) + 0.5) * cell.metres();
     area.cells().for_each(|cell| visit(middle(cell.x), middle(cell.y)));
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use super::*;
+
+    fn columns(pane: Pane) -> BTreeMap<[i32; 2], [f64; 2]> {
+        let mut found = BTreeMap::new();
+        pane.columns(0.5, |column, heights| assert!(found.insert(column, heights).is_none()));
+        found
+    }
+
+    fn wall(from: [f64; 2], to: [f64; 2]) -> Pane {
+        let at = |[x, y]: [f64; 2], z| [x, y, z];
+        Pane([at(from, 0.0), at(to, 0.0), at(to, 3.0), at(from, 3.0)])
+    }
+
+    /// Whichever way it runs, one side is not reached from the other.
+    #[test]
+    fn nothing_flows_through_a_wall() {
+        for to in [[10.0, 0.3], [10.0, 4.0], [7.0, 7.1], [-3.0, 10.0], [0.2, 10.0]] {
+            let found = columns(wall([0.0, 0.0], to));
+            assert!(found.values().all(|heights| *heights == [0.0, 3.0]), "{found:?}");
+            let side = |[x, y]: [i32; 2]| {
+                let [x, y] = [x, y].map(|index| (f64::from(index) + 0.5) * 0.5);
+                x * to[1] - y * to[0] > 0.0
+            };
+            // Away from its ends, columns side by side on its two sides have
+            // it between them.
+            let long = to[0].hypot(to[1]);
+            for (x, y) in (-20..30).flat_map(|x| (-20..30).map(move |y| (x, y))) {
+                let along = (f64::from(x) * to[0] + f64::from(y) * to[1]) * 0.5 / long;
+                if !(1.0..long - 1.0).contains(&along) {
+                    continue;
+                }
+                for beside in [[x + 1, y], [x, y + 1]] {
+                    let stands = found.contains_key(&[x, y]) || found.contains_key(&beside);
+                    assert!(stands || side([x, y]) == side(beside), "{to:?}: {x} {y} {beside:?}");
+                }
+            }
+        }
+    }
+
+    /// The part of a wall over a door is a triangle or two of its mesh.
+    #[test]
+    fn a_triangle_stands_where_it_is() {
+        let corner = [2.0, 0.1, 3.0];
+        let found = columns(Pane([[0.0, 0.1, 1.0], [2.0, 0.1, 1.0], corner, corner]));
+        assert_eq!(found[&[0, 0]], [1.0, 1.5]);
+        assert_eq!(found[&[3, 0]], [1.0, 3.0]);
+    }
 }

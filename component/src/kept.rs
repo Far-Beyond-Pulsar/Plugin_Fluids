@@ -3,10 +3,9 @@
 //! else.
 //!
 //! Before the game is saved ([`keep`]) the session writes it into objects of
-//! its own: one with the bodies, and one for each region of 4 x 4 squares with the
-//! air over them, so
-//! that only regions that changed are written again. The next session that
-//! finds such objects ([`found`]) begins with what they say. Squares are
+//! its own: one with the bodies, and one for each region of 4 x 4 squares with
+//! the air over them, so that only regions that changed are written again. The
+//! next session that finds such objects ([`found`]) begins with what they say. Squares are
 //! copied here on the tick, and encoded when the component is.
 
 use std::collections::BTreeMap;

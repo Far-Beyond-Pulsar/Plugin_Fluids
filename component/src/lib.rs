@@ -1,7 +1,7 @@
 //! The fluid components (`pulsar.fluids`) and the session that runs their
 //! world beside the game.
 //!
-//! - [`body`], [`port`], [`container`], [`sensor`]: what a level is built
+//! - [`body`], [`port`], [`container`], [`sensor`], [`fire`]: what a level is built
 //!   from and what scripts call.
 //! - [`session`]: the game thread's side. A play session has one fluid world
 //!   while any fluid component or sea is in play; each frame it hands over what
@@ -25,6 +25,7 @@ pub mod at_rest;
 pub mod body;
 pub mod container;
 pub mod events;
+pub mod fire;
 pub mod fluids;
 pub mod globes;
 pub mod ground;
@@ -41,6 +42,7 @@ pub mod simulation;
 
 pub use body::FluidBodyComponent;
 pub use container::FluidContainerComponent;
+pub use fire::FluidFireComponent;
 pub use kept::FluidStateComponent;
 pub use port::{FluidPortComponent, FluidPortKind};
 pub use sensor::FluidSensorComponent;

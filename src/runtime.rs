@@ -5,8 +5,8 @@ use engine_backend::scene::game_hooks::{BeforeSaveRegistration, LevelEndRegistra
 use engine_backend::scene::{ClassSpec, ComponentsBuilder};
 use fluids_component::at_rest::BodiesAtRest;
 use fluids_component::{
-    FluidBodyComponent, FluidContainerComponent, FluidPortComponent, FluidSensorComponent, FluidStateComponent, events,
-    online, session,
+    FluidBodyComponent, FluidContainerComponent, FluidFireComponent, FluidPortComponent, FluidSensorComponent,
+    FluidStateComponent, events, online, session,
 };
 use pulsar_class::replication::ReplicatedStateRegistration;
 use pulsar_world_registry::{
@@ -54,6 +54,10 @@ pub(crate) fn build(p: &mut pulsar_plugins::PluginBuilder) {
         })
         .class::<FluidSensorComponent>(ClassSpec {
             actor: Some(ActorTable::of_world::<FluidSensorComponent>()),
+            ..ClassSpec::default()
+        })
+        .class::<FluidFireComponent>(ClassSpec {
+            actor: Some(ActorTable::of_world::<FluidFireComponent>()),
             ..ClassSpec::default()
         })
         // What a saved game keeps of the fluid. The session makes these.

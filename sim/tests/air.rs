@@ -81,7 +81,7 @@ impl Terrain for House {
 }
 
 fn air(at: [f64; 3], radius: f64) -> End {
-    End::Air(Place { at: at.into(), radius })
+    End::Air(Place { at: at.into(), radius }, None)
 }
 
 fn part(world: &World, at: [f64; 3], fluid: FluidId) -> f32 {
@@ -427,4 +427,55 @@ fn gas_and_fire_go_on_as_they_were_kept() {
     }
     // How the air moved is not kept, so a flame at the edge may differ.
     assert!(one.fires().count().abs_diff(two.fires().count()) <= 1);
+}
+
+#[test]
+fn a_room_is_filled_as_far_as_it_is_open_and_one_gas_is_taken_out_of_it() {
+    let house = House::new(2);
+    let mut world = world(Settings::default());
+    let area = Area::Flat {
+        min: [0.0; 2],
+        max: [ROOM, DEEP],
+    };
+    let fill = |world: &mut World, gas| world.fill_air(&area, [0.0, HIGH], gas, &house);
+    let room = (ROOM - WALL) * (DEEP - WALL) * HIGH;
+    assert_eq!(fill(&mut world, POISON), Filled::With(Amount::from_m3(room)));
+    assert_eq!(fill(&mut world, SMOKE), Filled::With(Amount::ZERO), "it is full");
+    let take = |world: &mut World, only| {
+        let at = House::middle(0).into();
+        let from = End::Air(Place { at, radius: 1.0 }, only);
+        world.transfer(from, End::Outside(POISON), Amount::from_m3(0.5), &house)
+    };
+    assert!(take(&mut world, Some(SMOKE)).is_empty());
+    assert_eq!(take(&mut world, Some(POISON)).amount(POISON), Amount::from_m3(0.5));
+    let wide = Area::Flat {
+        min: [-1000.0; 2],
+        max: [1000.0; 2],
+    };
+    assert_eq!(world.fill_air(&wide, [0.0, HIGH], SMOKE, &house), Filled::TooLarge);
+    assert!(world.balance().is_empty());
+}
+
+/// A smoke grenade beside a wall is a room's, not the next one's too.
+#[test]
+fn gas_let_out_beside_a_wall_stays_on_its_side() {
+    let house = House {
+        has_doors: false,
+        ..House::new(2)
+    };
+    let mut world = world(Settings::default());
+    let beside = End::Air(
+        Place {
+            at: [ROOM - 0.3, 2.0, 1.0].into(),
+            radius: 2.5,
+        },
+        None,
+    );
+    world.transfer(End::Outside(POISON), beside, Amount::from_m3(3.0), &house);
+    let along = |x: f64| (0..8).map(move |y| [x, 0.3 + 0.5 * f64::from(y), 1.0]);
+    let most = |world: &World, x| along(x).map(|at| part(world, at, POISON)).fold(0.0, f32::max);
+    assert!(most(&world, ROOM - 0.3) > 0.05);
+    assert_eq!(most(&world, ROOM + 0.4), 0.0);
+    let back = world.transfer(beside, End::Outside(POISON), Amount::from_m3(3.0), &house);
+    assert_eq!(back.total(), Amount::from_m3(3.0));
 }

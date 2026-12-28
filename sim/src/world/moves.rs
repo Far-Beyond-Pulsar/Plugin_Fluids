@@ -49,8 +49,8 @@ pub struct Place {
 pub enum End {
     Place(Place),
     /// The air within a radius of a point: gas goes there and comes from
-    /// there, and nothing that lies on the ground does.
-    Air(Place),
+    /// there, any or only this one. Nothing that lies on the ground does.
+    Air(Place, Option<FluidId>),
     Container(ContainerId),
     /// Outside the world: a spring gives this fluid without end, and a drain
     /// takes any.
@@ -207,7 +207,7 @@ impl World {
                 Some(container) => container.capacity - container.contents.total(),
                 None => Amount::ZERO,
             },
-            End::Place(_) | End::Air(_) | End::Outside(_) => Amount::MAX,
+            End::Place(_) | End::Air(..) | End::Outside(_) => Amount::MAX,
         };
         let amount = amount.min(room);
         if amount <= Amount::ZERO {
@@ -241,7 +241,7 @@ impl World {
                 None => Contents::default(),
             },
             End::Place(place) => self.take_at(place, amount, terrain),
-            End::Air(place) => self.air.take(place.at, place.radius, None, amount),
+            End::Air(place, only) => self.air.take(place.at, place.radius, only, amount),
         }
     }
 
@@ -268,7 +268,7 @@ impl World {
                 left.add_all(&gases);
                 left
             }
-            End::Air(place) => {
+            End::Air(place, _) => {
                 let mut left = self.part_off(&mut contents, false);
                 let left_over = self.air.give(place.at, place.radius, contents, warmth, terrain);
                 self.note_air();

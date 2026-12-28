@@ -127,6 +127,22 @@ pub(super) struct Pocket {
 }
 
 impl Pocket {
+    /// Where the lowest corner of its middle smaller cell is, in metres from
+    /// the brick's.
+    pub fn middle(self) -> [f32; 3] {
+        let cell = usize::from(self.cell);
+        let corner = [cell % CELLS, cell / CELLS % CELLS, cell / CELLS / CELLS];
+        let mut sum = [0u32; 3];
+        for bit in (0..64).filter(|bit| self.bits >> bit & 1 == 1) {
+            [0, 2, 4]
+                .iter()
+                .zip(&mut sum)
+                .for_each(|(shift, sum)| *sum += bit >> shift & 3);
+        }
+        let count = self.bits.count_ones() as f32;
+        [0, 1, 2].map(|k| corner[k] as f32 + sum[k] as f32 / count * PART as f32)
+    }
+
     /// Cubic metres of it.
     pub fn volume(self) -> f32 {
         self.bits.count_ones() as f32 / 64.0
@@ -152,8 +168,8 @@ pub(super) struct Shape {
     pub pockets: Vec<Pocket>,
     /// Where each cell's pockets start, and their end.
     first: Vec<u16>,
-    /// Cells with nothing solid over their middle, a bit each, by layer.
-    sky: [u64; CELLS],
+    /// Of each pocket, whether nothing solid is over most of it.
+    sky: Vec<bool>,
 }
 
 impl Shape {
@@ -170,8 +186,8 @@ impl Shape {
             return None;
         }
         let mut open = [u64::MAX; CELLS * CELLS * CELLS];
-        // How many of a cell's columns something solid is over.
-        let mut roofed = [[0u8; CELLS * CELLS]; CELLS];
+        // Which of a cell's columns something solid is over, a bit each.
+        let mut roofed = [0u16; CELLS * CELLS * CELLS];
         let bottom = i64::from(key.floor) * N as i64;
         for column in 0..N * N {
             let (i, j) = (column % N, column / N);
@@ -183,9 +199,12 @@ impl Shape {
                     shut(&mut open, [i, j, part as usize]);
                 }
             }
-            for (layer, roofed) in roofed.iter_mut().enumerate() {
+            let under = j / PARTS * CELLS + i / PARTS;
+            for layer in 0..CELLS {
                 let middle = (layer * PARTS + PARTS / 2) as i64;
-                roofed[j / PARTS * CELLS + i / PARTS] += u8::from(top > middle);
+                if top > middle {
+                    roofed[layer * CELLS * CELLS + under] |= 1 << (j % PARTS * PARTS + i % PARTS);
+                }
             }
         }
         let block = block(key);
@@ -198,22 +217,22 @@ impl Shape {
         for pane in &panes {
             cut(pane, &block, |part| shut(&mut open, part));
         }
-        let sky = roofed.map(|cells| {
-            let is_open = |(cell, count): (usize, &u8)| u64::from(usize::from(*count) * 2 <= PARTS * PARTS) << cell;
-            cells.iter().enumerate().map(is_open).fold(0, |all, bit| all | bit)
-        });
-        Some(Self::of(&open, sky))
+        Some(Self::of(&open, &roofed))
     }
 
-    fn of(open: &[u64; CELLS * CELLS * CELLS], sky: [u64; CELLS]) -> Self {
-        let (mut pockets, mut first) = (Vec::new(), vec![0]);
-        for (cell, &bits) in (0u16..).zip(open) {
+    fn of(open: &[u64; CELLS * CELLS * CELLS], roofed: &[u16; CELLS * CELLS * CELLS]) -> Self {
+        let (mut pockets, mut first, mut sky) = (Vec::new(), vec![0], Vec::new());
+        for ((cell, &bits), roofed) in (0u16..).zip(open).zip(roofed) {
             let mut left = bits;
             while left != 0 {
                 let bits = together(left);
                 left &= !bits;
                 if bits.count_ones() >= LEAST {
                     pockets.push(Pocket { cell, bits });
+                    // A wall between a room and the street is in one cell
+                    // with both.
+                    let over = (0..PARTS).fold(0, |all, layer| all | (bits >> (layer * 16)) as u16);
+                    sky.push((over & roofed).count_ones() * 2 <= over.count_ones());
                 }
             }
             first.push(pockets.len() as u16);
@@ -226,21 +245,21 @@ impl Shape {
         usize::from(self.first[cell])..usize::from(self.first[cell + 1])
     }
 
-    /// Whether nothing solid is over a cell.
-    pub fn is_under_sky(&self, cell: usize) -> bool {
-        self.sky[cell / (CELLS * CELLS)] >> (cell % (CELLS * CELLS)) & 1 == 1
+    /// Whether nothing solid is over a pocket.
+    pub fn is_under_sky(&self, pocket: usize) -> bool {
+        self.sky[pocket]
     }
 
-    /// Whether nothing solid is over most of the brick.
+    /// Whether nothing solid is over most of what is open in the brick.
     pub fn is_open(&self) -> bool {
-        self.sky.iter().map(|layer| layer.count_ones()).sum::<u32>() * 2 > 512
+        self.sky.iter().filter(|sky| **sky).count() * 2 > self.sky.len()
     }
 
     /// Whether there is nothing solid in it, or over it.
     pub fn is_free(&self) -> bool {
         self.pockets.len() == CELLS * CELLS * CELLS
             && self.pockets.iter().all(|pocket| pocket.bits == u64::MAX)
-            && self.sky.iter().all(|layer| *layer == u64::MAX)
+            && self.sky.iter().all(|sky| *sky)
     }
 
     /// The pocket of a cell that holds a bit of it, else its largest.
@@ -277,7 +296,7 @@ fn shut(open: &mut [u64], part: [usize; 3]) {
 
 /// The bits that hang together with the lowest one.
 fn together(bits: u64) -> u64 {
-    let mut found = bits & bits.wrapping_neg();
+    let mut found = bits.isolate_lowest_one();
     loop {
         let x = (found & 0x7777_7777_7777_7777) << 1 | (found & 0xeeee_eeee_eeee_eeee) >> 1;
         let y = (found & 0x0fff_0fff_0fff_0fff) << 4 | (found & 0xfff0_fff0_fff0_fff0) >> 4;
@@ -520,7 +539,7 @@ mod tests {
             ]);
             let mut open = [u64::MAX; CELLS * CELLS * CELLS];
             cut(&pane, &block(key), |part| shut(&mut open, part));
-            let shape = Shape::of(&open, [0; CELLS]);
+            let shape = Shape::of(&open, &[0; CELLS * CELLS * CELLS]);
             // Every step between two open parts stays on one side.
             let side = |index: usize, bit: usize| {
                 let cell = [index % CELLS, index / CELLS % CELLS];

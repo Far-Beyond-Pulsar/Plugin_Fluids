@@ -22,7 +22,7 @@ mod tile;
 mod units;
 mod world;
 
-pub use air::{AirSample, AirSettings, AirStats, BRICK_CELLS, BrickKey, BrickView, Door, SavedBrick};
+pub use air::{AirSample, AirSettings, AirStats, BRICK_CELLS, BrickKey, BrickView, Door, Filled, SavedBrick};
 pub use area::Area;
 pub use body::{BodyId, BodySpec, Supply};
 pub use contents::Contents;

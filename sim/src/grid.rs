@@ -293,17 +293,38 @@ impl Ball {
     /// to its sides, all in the ball's frame.
     pub fn box_at(&self, id: BallId, middle: [f64; 3], sides: [[f64; 3]; 3]) -> (Spot, [f64; 3]) {
         let spot = self.spot(id, middle);
-        let [out, a, b] = spot.land.axes().expect("a face of a ball");
-        let far = dot(middle, middle).sqrt().max(f64::MIN_POSITIVE);
-        let up = middle.map(|part| part / far);
+        let reach = self
+            .ways(spot.land, middle)
+            .map(|way| sides.iter().map(|side| dot(*side, way).abs()).sum());
+        (spot, reach)
+    }
+
+    /// How places along a face's two axes and up change with a point of the
+    /// ball's frame, there.
+    fn ways(&self, land: Land, point: [f64; 3]) -> [Vector; 3] {
+        let [out, a, b] = land.axes().expect("a face of a ball");
+        let far = dot(point, point).sqrt().max(f64::MIN_POSITIVE);
         // An angle grows across the way to its axis.
         let across = |axis: Vector| {
-            let [deep, side] = [dot(middle, out), dot(middle, axis)];
+            let [deep, side] = [dot(point, out), dot(point, axis)];
             let places = self.cell / self.angle() / (deep * deep + side * side).max(f64::MIN_POSITIVE);
             [0, 1, 2].map(|k| (axis[k] * deep - out[k] * side) * places)
         };
-        let reach = [across(a), across(b), up].map(|way| sides.iter().map(|side| dot(*side, way).abs()).sum());
-        (spot, reach)
+        [across(a), across(b), point.map(|part| part / far)]
+    }
+
+    /// Where a point of its frame is on one of its faces, though it may be a
+    /// little past the face's side.
+    pub fn place_on(&self, land: Land, point: [f64; 3]) -> [f64; 3] {
+        let [out, a, b] = land.axes().expect("a face of a ball").map(|axis| dot(axis, point));
+        let place = |side: f64| (side.atan2(out) + FRAC_PI_4) / self.angle() * self.cell;
+        [place(a), place(b), dot(point, point).sqrt() - self.radius]
+    }
+
+    /// What goes from a point of its frame to one beside it, along the axes
+    /// of the ground there and up.
+    pub fn turn_on(&self, land: Land, point: [f64; 3], by: [f64; 3]) -> [f64; 3] {
+        self.ways(land, point).map(|way| dot(way, by))
     }
 
     /// The way out at a place on a face, in columns from its corner.

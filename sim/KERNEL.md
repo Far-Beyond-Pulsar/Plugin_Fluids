@@ -193,6 +193,46 @@ lands, and where flows run into each other or slow down sharply, as in a
 hydraulic jump. A pond that sways makes none. It moves every second step, twice
 as far.
 
+## Gas in the air
+
+A fluid that is a gas is in the air and not on the ground (`air/`). Air itself has no
+account: a gas is an exact amount in it, in the same integers as a liquid, and one m3
+is one at the pressure of the air.
+
+- Only where there is gas or fire does the world keep a brick of 8 x 8 x 8 m. Its cells
+  are 1 m. A wall is thinner, so each is cut into 4 x 4 x 4 parts of a bit, and the open
+  parts that hang together are a pocket. Two rooms beside each other share cells and no
+  pocket. Panes and doors shut what lies on both sides of them, however thin.
+- Ten steps a second. What drives the air: warmth, how heavy its gases are, the wind in
+  the open. A pressure solve over the links between pockets keeps as much coming in as
+  goes out, to 0.3 L/s a pocket or 48 rounds. A link of a small area slows the flow as an
+  opening does.
+- What a pocket holds moves in whole units along its links, so amounts are exact. The
+  shares are floats.
+- A brick whose air is slower than 3 cm/s for 3 s sleeps. A room full of gas costs
+  nothing until a door moves.
+- Under the sky gas fades: two thirds go with the wind in a minute near the ground, in
+  12 s high over it. That is entered as `thinned`. Under a roof none does.
+- At most 96 bricks. Past them gas goes with the wind instead of spreading on.
+- Two rooms with a warm one behind an open door exchange their air at the rate that is
+  known for doorways (`tests/air.rs`).
+- What fills in a place that held gas pushes it to the pockets beside. What has no room
+  is entered as `buried`.
+
+`World::saved_brick` and `World::put_brick` are to the air what `saved` and `put_squares`
+are to the ground. A brick over ground that is not known waits for it.
+
+A step costs 0.3 to 0.8 ms for a house of a few rooms, and 8.5 ms for 36 m2 of burning oil
+with its smoke in the open (one thread of a cloud Xeon, 28 December 2026).
+
+## Fire
+
+A fire is at a square metre of a liquid that burns, or in a cubic metre of a gas that does
+(`world/fire.rs`). It takes fuel, gives the gas its fluid turns into, warm, and goes over
+to what burns beside it. It grows where there is air and dies where the air is more than a
+third something else: a fire in a shut room puts itself out. The fuel is entered as burnt
+and the smoke as made, so the balance stays zero though one fluid became another.
+
 ## Rest
 
 - A tile sleeps after a second in which no face carried `still` or more.

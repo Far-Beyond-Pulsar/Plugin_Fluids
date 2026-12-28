@@ -2,7 +2,7 @@
 
 use std::sync::LazyLock;
 
-use fluids_sim::{Fluid, FluidId, Fluids};
+use fluids_sim::{Burning, Fluid, FluidId, Fluids};
 use helio_water_api::SurfaceLook;
 use pulsar_liquids::Liquid;
 
@@ -19,11 +19,37 @@ static ALL: LazyLock<Fluids> = LazyLock::new(|| {
         warmth: 0.0,
         burns: None,
     };
+    // The order is kept: a fluid's number is where it is in this list.
+    const SMOKE: FluidId = FluidId(4);
+    let burns = |makes, rate, spreads| {
+        Some(Burning {
+            into: SMOKE,
+            makes,
+            rate,
+            spreads,
+        })
+    };
     Fluids::new(vec![
         Fluid::water(),
-        fluid("oil", 900.0, 1.0e-4, 40.0),
+        Fluid {
+            // A pool of crude oil burns down some 5 mm a minute. A litre of
+            // it would make 10 m^3 of warm smoke: as much as that is a match
+            // for a building's air, not for a game's room.
+            burns: burns(1500.0, 1.0e-4, 0.3),
+            ..fluid("oil", 900.0, 1.0e-4, 40.0)
+        },
         fluid("honey", 1400.0, 1.0e-2, 40.0),
         fluid("lava", 2700.0, 1.0, 30.0),
+        Fluid::gas("smoke", 1.2, 300.0),
+        Fluid::gas("steam", 0.8, 60.0),
+        // Heavier than air: it fills a cellar from the floor up.
+        Fluid::gas("poison", 3.0, 0.0),
+        Fluid {
+            burns: burns(6.0, 3.0, 5.0),
+            ..Fluid::gas("methane", 0.67, 0.0)
+        },
+        // A little cooler than the air it lies in.
+        Fluid::gas("fog", 1.22, -2.0),
     ])
 });
 
@@ -36,6 +62,23 @@ pub fn all() -> Fluids {
 pub fn named(name: &str) -> Result<FluidId, String> {
     ALL.find(&name.trim().to_lowercase())
         .ok_or_else(|| format!("no fluid is called \"{name}\""))
+}
+
+/// What stands for whatever gas there is, where one is asked for by name.
+pub const AIR: &str = "air";
+
+/// The gases called `name`: one, any of them ([`AIR`]), or none when it is
+/// not a gas.
+pub fn gas(name: &str) -> Option<Option<FluidId>> {
+    if name.trim().eq_ignore_ascii_case(AIR) {
+        return Some(None);
+    }
+    named(name).ok().filter(|id| ALL.is_gas(*id)).map(Some)
+}
+
+/// Whether it fills the air instead of lying on the ground.
+pub fn is_gas(id: FluidId) -> bool {
+    ALL.is_gas(id)
 }
 
 /// The fluid that is a liquid of the engine's, if it is one of these.

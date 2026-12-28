@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 
 use engine_class_derive::{engine_class, world_component};
-use fluids_sim::{Amount, Contents, Place};
+use fluids_sim::{Amount, Contents, FluidId, Place};
 use glam::Vec3;
 use pulsar_air::clouds;
 use pulsar_class::replication::has_authority;
@@ -27,7 +27,9 @@ pub struct FluidContainerComponent {
     /// What it holds when play begins.
     #[property(min = 0.0, max = 1000000.0, step = 1.0, category = "Container")]
     pub start_litres: f32,
-    /// The fluid it starts with: water, oil, honey or lava.
+    /// The fluid it starts with: water, oil, honey, lava, or a gas: smoke,
+    /// steam, poison, methane or fog. A litre of gas is one at the pressure
+    /// of the air.
     #[property(category = "Container")]
     pub fluid: String,
     /// Metres around a point it scoops from and pours over.
@@ -88,18 +90,23 @@ impl InFluid for FluidContainerComponent {
     }
 }
 
-/// The ground at a point of the scene, as wide as the container's mouth.
-fn at(world: &World, container: Entity, point: Vec3) -> Result<Point, String> {
+/// The ground at a point of the scene, as wide as the container's mouth, or
+/// the air there for one of these gases.
+fn at(world: &World, container: Entity, point: Vec3, gas: Option<Option<FluidId>>) -> Result<Point, String> {
     let component = world
         .get::<FluidContainerComponent>(container)
         .ok_or("the object has no fluid container")?;
     if !point.is_finite() {
         return Err("the point is not a place".into());
     }
-    Ok(Point::Ground(Place {
+    let place = Place {
         at: FluidLink::of(world, container)?.globes().spot(point.as_dvec3()),
         radius: f64::from(component.mouth_radius),
-    }))
+    };
+    Ok(match gas {
+        Some(gas) => Point::Air(place, gas),
+        None => Point::Ground(place),
+    })
 }
 
 /// The room in the container for what clouds have, or what of that it holds:
@@ -140,17 +147,31 @@ impl FluidContainerComponent {
     /// that moved: fewer when there is less there, or less room.
     #[world_method(category = "Fluids")]
     fn fill_from(world: &mut World, entity: Entity, point: Vec3, litres: f64) -> Result<f64, String> {
-        let from = at(world, entity, point)?;
+        let from = at(world, entity, point, None)?;
         FluidLink::of(world, entity)?
             .transfer(from, Point::Container(entity), Amount::from_litres(litres))
             .map(moved)
     }
 
-    /// Pours up to `litres` out over the ground at `point`. Returns the
-    /// litres that moved.
+    /// Fills from the air around `point`, up to `litres` of the gas of this
+    /// name, or with "air" of any. Returns the litres that moved.
+    #[world_method(category = "Fluids")]
+    fn fill_from_air(world: &mut World, entity: Entity, point: Vec3, gas: String, litres: f64) -> Result<f64, String> {
+        let gas = fluids::gas(&gas).ok_or_else(|| format!("no gas is called \"{gas}\""))?;
+        let from = at(world, entity, point, Some(gas))?;
+        FluidLink::of(world, entity)?
+            .transfer(from, Point::Container(entity), Amount::from_litres(litres))
+            .map(moved)
+    }
+
+    /// Pours up to `litres` out over the ground at `point`, or when it holds
+    /// mostly gas lets that out into the air there. Returns the litres that
+    /// moved.
     #[world_method(category = "Fluids")]
     fn pour_at(world: &mut World, entity: Entity, point: Vec3, litres: f64) -> Result<f64, String> {
-        let to = at(world, entity, point)?;
+        let main = held(world, entity)?.1.main();
+        let gas = main.filter(|main| fluids::is_gas(*main)).map(Some);
+        let to = at(world, entity, point, gas)?;
         FluidLink::of(world, entity)?
             .transfer(Point::Container(entity), to, Amount::from_litres(litres))
             .map(moved)

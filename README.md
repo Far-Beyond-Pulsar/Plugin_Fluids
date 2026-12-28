@@ -1,7 +1,8 @@
 # Plugin_Fluids
 
-Water, lava and other liquids that flow over whatever ground a level has: the fluid world and the gameplay components.
-The goal is every fluid behind one interface; air, fog, clouds and smoke are not built here.
+Water, lava and other liquids that flow over whatever ground a level has, smoke and other gases that fill its
+rooms, and the fires between the two: one fluid world and the gameplay components. The clouds of the sky are water
+of the same accounts (`pulsar_air`).
 
 `pulsar.fluids` ("Fluids") is a plugin of
 [Pulsar-Native](https://github.com/Far-Beyond-Pulsar/Pulsar-Native), the engine and editor that renders with
@@ -21,23 +22,52 @@ exact amount between two ends and return what really moved.
 
 | Component | What it does |
 |---|---|
-| Fluid Body | A pond, a lake, a sea: fluid standing at the object's height over whatever ground is in a box under it |
-| Fluid Port | A spring, a drain, or a pump to the object it names, at a steady rate; or the rain that falls around, while the clouds over it rain |
-| Fluid Container | A bucket or a tank. Scripts call `fill_from`, `pour_at`, `pour_into`, `litres`, `room`, `contents` |
-| Fluid Sensor | Raises `submerged` and `surfaced` on its object. Scripts call `is_submerged`, `metres_under`, `fluid`, `flow` |
+| Fluid Body | A pond, a lake, a sea: fluid standing at the object's height over whatever ground is in a box under it. With a gas, the open air in the box is full of it |
+| Fluid Port | A spring, a drain, or a pump to the object it names, at a steady rate: also a chimney, a leak, or a fan that airs a room; or the rain that falls around, while the clouds over it rain |
+| Fluid Container | A bucket or a tank. Scripts call `fill_from`, `fill_from_air`, `pour_at`, `pour_into`, `litres`, `room`, `contents` |
+| Fluid Sensor | Raises `submerged` and `surfaced` on its object. Scripts call `is_submerged`, `metres_under`, `fluid`, `flow`, and for the air there `gas`, `gas_share`, `warmth` |
+| Fluid Fire | Keeps what burns around it alight: oil on the ground, methane in the air. Scripts call `ignite_at`, `put_out_at` |
 
 A port on an object with a container, or aimed at one, uses the container and
 not the ground there. Every method that moves fluid returns the litres that
 really moved, at once.
 
 The ground is whatever `pulsar_solids` says is solid: voxel terrains and fixed
-physics colliders today. A pond over ground that is still loading waits for it.
+physics colliders today. A wall or a window thinner than a column of fluid holds it too. A pond over ground that is still loading waits for it.
 
 Whatever floats or swims asks the engine's `pulsar_liquids`, which names no
 plugin. This one answers for its fluid world: how deep a point is, how the fluid
 there flows and what it weighs, caves included. It is
 told in turn what stands in the fluid and makes room for it (`World::displace`):
 the level rises by what a crate pushes aside, and a boat makes waves.
+
+## Gas and fire
+
+Smoke, steam, poison, methane and fog are fluids as water is: the same ports let them out
+and take them in, a container holds them, and every litre is accounted for. In the
+place of a name "air" is any gas.
+
+Gas is where the level lets it be. It fills a room, goes under a door's lintel to the next,
+and leaves by a broken window while fresh air comes in below. A wall or a window of any
+thickness holds it (`SolidSource::panels`), and so does a door: whatever moves and is solid
+shuts what it stands in, and the gas goes on when it no longer does. The wind of the
+scene (`pulsar_air`) blows it along outside and through open rooms.
+
+Oil and methane burn, and turn into smoke. A fire warms the air, so its smoke rises,
+and it goes out where its smoke leaves it nothing to breathe.
+
+None of it needs a GPU: a server without one has the same smoke.
+
+What it does not do:
+
+- A door holds gas, not water.
+- Water that fills a room does not push the gas out of it: what has no room left is lost, and accounted as `buried`.
+- The wind does not reach gas on a planet.
+- Lava lights nothing by itself; put a Fluid Fire on it.
+- Nothing tells an object that gas came to it: its script asks its Fluid Sensor.
+- A thin wall that leans more than 20 degrees may leak.
+- There are at most 96 blocks of 8 m with gas at a time. Past them it goes with the wind.
+- It is not drawn yet.
 
 ## Seas and lakes
 
@@ -100,18 +130,18 @@ one's water; a container that outlives the level keeps what it holds.
 
 What is not as the level made it is saved with the game, kept by a server that
 keeps its world, and there again when a player comes back to a level: water on
-its way, where it settled, how full a pond is, and what containers hold. A pond
+its way, where it settled, how full a pond is, the gas in the rooms, the fires, and what containers hold. A pond
 nobody touched is not in a save, however large.
 
 Before a save the session writes the fluid into the scene
 (`fluids_component::kept`): objects named "Fluid state", each with a
-`FluidStateComponent` for 4 x 4 squares, of which only those that changed are
+`FluidStateComponent` for 4 x 4 squares and the air over them, of which only those that changed are
 written again. A container's contents are in its own component, so they go
 wherever its object goes. The next session begins with the fluid of the save,
 and each Fluid Body takes back the one that was made from the same values. One
 that the level has elsewhere by then, or with another size, is full again.
 
-It is a frame or two after the level before the water is there, when physics
+It is a frame or two after the level before the water and the gas are there, when physics
 has made the ground it lies on.
 
 ## With other players
@@ -126,7 +156,8 @@ the server. The server only says how its own stands
 (`fluids_component::online`), a square of 32 x 32 columns or a body at a time:
 one that changed for the first time or came to rest at once, one that goes on
 moving again every half second, or as often as 64 KB a second to each player
-allow. A player's machine takes that in where it shows, and puts back what moved
+allow. Gas and fire are told of likewise, a block of 8 m at a time, up to 32 KB a second.
+A player's machine takes that in where it shows, and puts back what moved
 there and not on the server. A lake nobody touched is never spoken of.
 
 With 88 squares in motion, 22,500 m2 of flood, a player who heard of the dam
@@ -168,14 +199,16 @@ its whole box, and the ground hides what lies under it (`fluids_component::at_re
 ## State
 
 Phase F1 (pond and bucket) is built and was tried in the editor on an RTX 3060, in a
-mesh and in a voxel level. Phase F2 (looks right) is built. Phase F3 (whole world) is in progress: fluids are
-saved with a game, players see the server's, and planets have them. Seas and lakes are part of it too. Not yet: anything that is not a liquid.
+mesh and in a voxel level. Phase F2 (looks right) is built. Phase F3 (whole world) is built: fluids are
+saved with a game, players see the server's, and planets, seas and lakes have them. Phase F4 (air and weather)
+is built: one wind, and clouds that are collected, made and rained out. Phase F5 (gas and fire) is built but for
+the picture.
 
 | Crate | Path | What |
 |---|---|---|
 | `fluids_plugin` | `.` | The root: the descriptor and everything the plugin registers |
 | `fluids_component` | `component/` | The components, the session and its thread, the ground, the surface to draw, the events |
-| `fluids_sim` | `sim/` | The fluid world: ponds at rest, flow over any ground with caves, digging, soaking, buckets, pumps, springs, mixtures. No dependency, no GPU. `sim/KERNEL.md` |
+| `fluids_sim` | `sim/` | The fluid world: ponds at rest, gas in rooms, fire, flow over any ground with caves, digging, soaking, buckets, pumps, springs, mixtures. No dependency, no GPU. `sim/KERNEL.md` |
 
 ## Build and test
 
@@ -187,6 +220,7 @@ cargo run --release -p fluids_sim --example throughput     what a step costs
 cargo run --release -p fluids_sim --example surface        what the triangles cost
 just test-crate fluids_plugin
 cargo test -p installed_plugins --test fluids          with physics and a Blueprint
+cargo test -p installed_plugins --test fluids_gas      smoke in a building with a door and a window
 cargo test -p installed_plugins --test fluids_saved    saved games, levels left, a kept world
 cargo test -p installed_plugins --test fluids_online   a server and its players, one who joins late
 cargo test -p installed_plugins --test fluids_render   the picture, on any GPU

@@ -345,6 +345,112 @@
       ]
     },
     {
+      "name": "FluidFireComponent",
+      "properties": [
+        {
+          "name": "burning",
+          "display_name": "Burning",
+          "category": "Fire",
+          "type": "bool"
+        },
+        {
+          "name": "enabled",
+          "display_name": "Enabled",
+          "category": "Fire",
+          "type": "bool"
+        },
+        {
+          "name": "radius",
+          "display_name": "Radius",
+          "category": "Fire",
+          "type": "f32"
+        }
+      ],
+      "methods": [
+        {
+          "name": "get_burning",
+          "display_name": "Get Burning",
+          "category": "Fire",
+          "params": [],
+          "return_type": "bool",
+          "flags": {
+            "side_effect_free": true,
+            "deterministic": false
+          }
+        },
+        {
+          "name": "get_enabled",
+          "display_name": "Get Enabled",
+          "category": "Fire",
+          "params": [],
+          "return_type": "bool",
+          "flags": {
+            "side_effect_free": true,
+            "deterministic": false
+          }
+        },
+        {
+          "name": "get_radius",
+          "display_name": "Get Radius",
+          "category": "Fire",
+          "params": [],
+          "return_type": "f32",
+          "flags": {
+            "side_effect_free": true,
+            "deterministic": false
+          }
+        },
+        {
+          "name": "set_burning",
+          "display_name": "Set Burning",
+          "category": "Fire",
+          "params": [
+            {
+              "name": "value",
+              "type": "bool"
+            }
+          ],
+          "return_type": null,
+          "flags": {
+            "side_effect_free": false,
+            "deterministic": false
+          }
+        },
+        {
+          "name": "set_enabled",
+          "display_name": "Set Enabled",
+          "category": "Fire",
+          "params": [
+            {
+              "name": "value",
+              "type": "bool"
+            }
+          ],
+          "return_type": null,
+          "flags": {
+            "side_effect_free": false,
+            "deterministic": false
+          }
+        },
+        {
+          "name": "set_radius",
+          "display_name": "Set Radius",
+          "category": "Fire",
+          "params": [
+            {
+              "name": "value",
+              "type": "f32"
+            }
+          ],
+          "return_type": null,
+          "flags": {
+            "side_effect_free": false,
+            "deterministic": false
+          }
+        }
+      ]
+    },
+    {
       "name": "FluidPortComponent",
       "properties": [
         {

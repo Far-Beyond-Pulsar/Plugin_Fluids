@@ -16,7 +16,7 @@ mod flow;
 mod saved;
 mod shape;
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 pub use saved::SavedBrick;
 pub use shape::{BrickKey, CELLS as BRICK_CELLS, Door};
@@ -77,6 +77,16 @@ pub struct AirSample {
     pub warmth: f32,
     /// Metres a second along the ground's two axes and up.
     pub velocity: [f32; 3],
+}
+
+/// What came of filling a part of the air.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Filled {
+    With(Amount),
+    /// The ground there is not known: nothing was given.
+    NotYet,
+    /// It would take more bricks than there may be: nothing was given.
+    TooLarge,
 }
 
 /// What the air of a world holds, and is doing.
@@ -305,6 +315,9 @@ impl Air {
     /// Steps when `seconds` more make that due, and says whether it did.
     /// Without any gas nothing is due, unless something `is_needed`.
     pub fn advance(&mut self, seconds: f64, is_needed: bool, fluids: &Fluids, terrain: &dyn Terrain) -> bool {
+        if !self.coming.is_empty() {
+            self.come_back(|_| true, terrain);
+        }
         if self.bricks.is_empty() && !is_needed {
             self.behind = 0.0;
             return false;
@@ -369,42 +382,72 @@ impl Air {
         })
     }
 
-    /// The pockets within `radius` of a point, at least the one it is in, and
-    /// their cubic metres. `makes` the bricks there that are not there yet.
+    /// The pockets within `radius` of a point that are open to the one it is
+    /// in, that one always, and their cubic metres: none behind a wall. `makes`
+    /// the bricks there that are not there yet.
     fn around(&mut self, spot: Spot, radius: f64, makes: Option<&dyn Terrain>) -> Vec<(BrickKey, usize, f64)> {
-        let mut found = Vec::new();
         let reach = radius.clamp(0.0, 64.0);
         let steps = (reach + 0.5).floor() as i32;
         let middle = spot.at.map(|along| along.floor() + 0.5);
-        for z in -steps..=steps {
-            for y in -steps..=steps {
-                for x in -steps..=steps {
-                    let own = [x, y, z] == [0; 3];
-                    let at = [x, y, z].map(f64::from);
-                    let at = [0, 1, 2].map(|k| middle[k] + at[k]);
-                    let off: f64 = (0..3).map(|k| (at[k] - spot.at[k]).powi(2)).sum();
-                    if !own && off > reach * reach {
-                        continue;
+        let at = |step: [i32; 3]| [0, 1, 2].map(|k| middle[k] + f64::from(step[k]));
+        let off = |step: [i32; 3]| {
+            let at = at(step);
+            (0..3).map(|k| (at[k] - spot.at[k]).powi(2)).sum::<f64>()
+        };
+        let place = |air: &mut Self, at: [f64; 3]| {
+            let (key, cell, bit) = air.place(Spot { at, ..spot })?;
+            if let Some(terrain) = makes {
+                air.make(key, terrain);
+            }
+            air.bricks.contains_key(&key).then_some((key, cell, bit))
+        };
+        let own = |air: &mut Self| {
+            let (key, cell, bit) = place(air, spot.at)?;
+            Some(([0; 3], key, air.bricks[&key].shape.pocket_at(cell, bit)?))
+        };
+        let first = own(self).or_else(|| {
+            // It is in the ground, or in a wall: the closest that is not.
+            let near = -steps..=steps;
+            let all = near
+                .clone()
+                .flat_map(|z| near.clone().flat_map(move |y| (-steps..=steps).map(move |x| [x, y, z])));
+            let mut all: Vec<[i32; 3]> = all.filter(|step| off(*step) <= reach * reach).collect();
+            all.sort_by(|a, b| off(*a).total_cmp(&off(*b)));
+            all.into_iter().find_map(|step| {
+                let (key, cell, bit) = place(self, at(step))?;
+                Some((step, key, self.bricks[&key].shape.pocket_at(cell, bit)?))
+            })
+        });
+        let mut found: Vec<_> = first.into_iter().collect();
+        let mut seen: HashSet<(BrickKey, usize)> = found.iter().map(|(_, key, pocket)| (*key, *pocket)).collect();
+        let mut next = 0;
+        while let Some((step, key, pocket)) = found.get(next).copied() {
+            next += 1;
+            let bits = self.bricks[&key].shape.pockets[pocket].bits;
+            for way in Way::ALL {
+                let mut beside = step;
+                beside[way.axis()] += if way.is_ahead() { 1 } else { -1 };
+                let is_near = off(beside) <= reach * reach;
+                let Some((there, cell, _)) = is_near.then(|| place(self, at(beside))).flatten() else {
+                    continue;
+                };
+                let shape = &self.bricks[&there].shape;
+                for other in shape.of_cell(cell) {
+                    let (own, their) = (way.face(bits), way.across().face(shape.pockets[other].bits));
+                    // Over a face's side the next one's axes run other ways.
+                    let meets = own & their != 0 || there.square.land != spot.land && own != 0 && their != 0;
+                    if meets && seen.insert((there, other)) {
+                        found.push((beside, there, other));
                     }
-                    let at = if own { spot.at } else { at };
-                    let Some((key, cell, bit)) = self.place(Spot { at, ..spot }) else {
-                        continue;
-                    };
-                    if let Some(terrain) = makes {
-                        self.make(key, terrain);
-                    }
-                    let Some(brick) = self.bricks.get(&key) else { continue };
-                    let pockets = if own {
-                        // A point in a room is not in the one behind its wall.
-                        let pocket = brick.shape.pocket_at(cell, bit);
-                        pocket.map_or(0..0, |pocket| pocket..pocket + 1)
-                    } else {
-                        brick.shape.of_cell(cell)
-                    };
-                    found.extend(pockets.map(|pocket| (key, pocket, f64::from(brick.shape.pockets[pocket].volume()))));
                 }
             }
         }
+        let volume = |(_, key, pocket): ([i32; 3], BrickKey, usize)| {
+            let volume = self.bricks[&key].shape.pockets[pocket].volume();
+            (key, pocket, f64::from(volume))
+        };
+        let mut found: Vec<_> = found.into_iter().map(volume).collect();
+        found.sort_unstable_by_key(|(key, pocket, _)| (*key, *pocket));
         found
     }
 
@@ -468,6 +511,72 @@ impl Air {
         let keys: BTreeSet<BrickKey> = pockets.iter().map(|(key, _, _)| *key).collect();
         keys.iter().for_each(|key| self.wake(key));
         Contents::default()
+    }
+
+    /// Fills the open air over an area, between two heights, with a gas as far
+    /// as there is room for it.
+    pub fn fill(&mut self, area: &Area, heights: [f64; 2], gas: FluidId, warm: f32, terrain: &dyn Terrain) -> Filled {
+        let grid = self.grid.clone();
+        let [first, last] = [heights[0], heights[1].next_down()].map(|height| (height / CELLS as f64).floor() as i32);
+        let layers = (first..=last).count();
+        let most = self.settings.most_bricks.saturating_sub(self.bricks.len());
+        let Some(squares) = grid.squares(area, 0, most / layers.max(1)) else {
+            return Filled::TooLarge;
+        };
+        let keys = squares
+            .into_iter()
+            .flat_map(|square| (first..=last).map(move |floor| BrickKey { square, floor }));
+        let mut made = Vec::new();
+        let mut known = true;
+        let mut inside = Vec::new();
+        for key in keys {
+            let is_new = !self.bricks.contains_key(&key);
+            known = self.make(key, terrain);
+            if !known {
+                break;
+            }
+            if is_new {
+                made.push(key);
+            }
+            inside.push(key);
+        }
+        if !known {
+            for key in &made {
+                self.bricks.remove(key);
+            }
+            return Filled::NotYet;
+        }
+        let holds = grid.holds(area);
+        let mut given = Amount::ZERO;
+        self.revision += 1;
+        for key in inside {
+            let origin = key.square.origin();
+            let brick = self.bricks.get_mut(&key).expect("made above");
+            for index in 0..brick.shape.pockets.len() {
+                let pocket = brick.shape.pockets[index];
+                let [x, y, z] = pocket.middle();
+                let height = f64::from(key.floor) * CELLS as f64 + f64::from(z) + 0.5 * PART;
+                let part = |along: f32| (f64::from(along) / PART) as i32;
+                let column = Cell {
+                    land: key.square.land,
+                    x: origin[0] + part(x),
+                    y: origin[1] + part(y),
+                };
+                if !(heights[0]..heights[1]).contains(&height) || !holds(column) {
+                    continue;
+                }
+                let held: i64 = brick.gases.iter().map(|(_, units)| units[index]).sum();
+                let room = (f64::from(pocket.volume()) * AMOUNT_PER_M3) as i64 - held;
+                if room > 0 {
+                    brick.gas_mut(gas)[index] += room;
+                    brick.warmth[index] = brick.warmth[index].max(warm);
+                    given += Amount(room);
+                }
+            }
+            brick.revision = self.revision;
+            self.wake(&key);
+        }
+        Filled::With(given)
     }
 
     /// Takes up to an amount of gas out of the air around a point, of each in
@@ -634,9 +743,9 @@ impl Air {
             starts.insert(*key, net.volume.len());
             laid.bricks.push((*key, net.volume.len()));
             let pull = self.grid.ball(key.square.land).map_or(GRAVITY, |ball| ball.gravity);
-            for pocket in &brick.shape.pockets {
+            for (index, pocket) in brick.shape.pockets.iter().enumerate() {
                 net.volume.push(pocket.volume());
-                net.is_open.push(brick.shape.is_under_sky(usize::from(pocket.cell)));
+                net.is_open.push(brick.shape.is_under_sky(index));
                 net.pull.push(pull as f32);
             }
         }
