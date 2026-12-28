@@ -23,6 +23,7 @@ fn run(amplitude: f64, steps: usize) -> (f64, f64) {
         chezy: 1.0e6,
         is_gas: false,
         warmth: 0.0,
+        dries: 1.0,
         burns: None,
     };
     let settings = Settings {

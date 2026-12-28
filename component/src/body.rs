@@ -114,7 +114,10 @@ pub(crate) fn around(
 impl InFluid for FluidBodyComponent {
     fn thing(&self, scene: &mut Scene<'_>) -> Result<Thing, Not> {
         let object = scene.object_at(scene.owner)?;
-        let spec = self.spec(scene.globes, object)?;
+        let mut spec = self.spec(scene.globes, object)?;
+        if scene.rules.endless {
+            spec.supply = Supply::Endless;
+        }
         Ok(if fluids::is_gas(spec.fluid) {
             Thing::Gas {
                 gas: spec.fluid,

@@ -123,6 +123,13 @@ pub enum CellSize {
 impl CellSize {
     pub const ALL: [Self; 4] = [Self::Quarter, Self::Half, Self::One, Self::Two];
 
+    /// The size nearest to a width in metres.
+    pub fn nearest(metres: f64) -> Self {
+        let off = |size: &Self| (size.metres() - metres).abs();
+        let nearest = Self::ALL.into_iter().min_by(|a, b| off(a).total_cmp(&off(b)));
+        nearest.unwrap_or_default()
+    }
+
     pub fn metres(self) -> f64 {
         match self {
             Self::Quarter => 0.25,

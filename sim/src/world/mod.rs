@@ -9,6 +9,7 @@
 mod air;
 mod blocks;
 mod displace;
+mod dry;
 mod fire;
 mod follow;
 mod moves;
@@ -46,6 +47,10 @@ use moves::{Container, Port};
 pub struct Settings {
     pub cell: CellSize,
     pub steps_per_second: u32,
+    /// Without it nothing moves by itself and no step is taken: bodies lie
+    /// where they were made whatever ground is dug from under them, and what is
+    /// poured out beside them soaks away.
+    pub flows: bool,
     /// Steps [`World::advance`] runs at most. The rest of a long frame is dropped.
     pub most_steps: u32,
     /// Metres. A drop between a tile asleep and one awake that wakes it.
@@ -65,6 +70,9 @@ pub struct Settings {
     pub film: f64,
     /// Metres per second a film loses to the ground. Zero keeps films.
     pub soak: f64,
+    /// Metres per second that dry up of any liquid under the open, as fast as
+    /// its [`Fluid::dries`](crate::Fluid::dries) says. Endless ones do not.
+    pub dry: f64,
     pub air: AirSettings,
 }
 
@@ -73,6 +81,7 @@ impl Default for Settings {
         Self {
             cell: CellSize::default(),
             steps_per_second: 30,
+            flows: true,
             most_steps: 4,
             wake: 0.002,
             disturb: 0.02,
@@ -82,6 +91,7 @@ impl Default for Settings {
             settle: 1.0,
             film: 0.005,
             soak: 0.0002,
+            dry: 0.0,
             air: AirSettings::default(),
         }
     }
@@ -135,6 +145,8 @@ pub struct Ledger {
     pub given: Contents,
     /// Soaked into the ground.
     pub soaked: Contents,
+    /// Dried up.
+    pub dried: Contents,
     /// Had nowhere to go when an edit filled its place.
     pub buried: Contents,
     /// Gas that became too thin to matter and went with the wind.
@@ -181,6 +193,8 @@ pub struct World {
     taken: u64,
     /// Grows with every change of what fluid is where.
     changes: u64,
+    /// Depth units that are to dry up and have not yet.
+    drying: f64,
     /// Seconds not stepped yet.
     behind: f64,
     scratch: step::Scratch,
@@ -252,6 +266,7 @@ impl World {
             only: None,
             taken: 0,
             changes: 0,
+            drying: 0.0,
             behind: 0.0,
             scratch: step::Scratch::default(),
         }
@@ -259,6 +274,18 @@ impl World {
 
     pub fn settings(&self) -> &Settings {
         &self.settings
+    }
+
+    /// Goes by other rules from now on. The width of a column stays: a world
+    /// of another is another world.
+    pub fn set_settings(&mut self, settings: Settings) {
+        self.settings = Settings {
+            cell: self.settings.cell,
+            ..settings
+        };
+        self.limits = Limits::new(&self.settings);
+        self.air.set_settings(self.settings.air.clone());
+        self.set_steps();
     }
 
     pub fn fluids(&self) -> &Fluids {
@@ -277,6 +304,10 @@ impl World {
             assert_eq!(now, Some(old.is_gas), "{} is another fluid now", old.name);
         }
         self.fluids = fluids;
+        self.set_steps();
+    }
+
+    fn set_steps(&mut self) {
         self.steps.plane = steps(&self.settings, &self.fluids, GRAVITY);
         for (id, ball) in &self.grid.balls {
             let steps = steps(&self.settings, &self.fluids, ball.gravity);
@@ -364,6 +395,9 @@ impl World {
     /// Runs the steps that `seconds` more of the host's time are due, and
     /// returns how many.
     pub fn advance(&mut self, seconds: f64, terrain: &dyn Terrain) -> u32 {
+        if !self.settings.flows {
+            return 0;
+        }
         let dt = 1.0 / f64::from(self.settings.steps_per_second.max(1));
         self.behind += seconds.max(0.0);
         let due = (self.behind / dt) as u32;
@@ -413,6 +447,7 @@ impl World {
         sum.add_all(&self.air.contents());
         sum.add_all(&self.ledger.thinned);
         sum.add_all(&self.ledger.soaked);
+        sum.add_all(&self.ledger.dried);
         sum.add_all(&self.ledger.buried);
         sum.add_all(&self.ledger.burnt);
         for (fluid, amount) in self.ledger.given.parts().chain(self.ledger.made.parts()) {

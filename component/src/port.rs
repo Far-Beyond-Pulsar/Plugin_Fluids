@@ -76,6 +76,9 @@ impl InFluid for FluidPortComponent {
             FluidPortKind::Rain => None,
             _ => fluids::gas(&self.fluid),
         };
+        if !scene.rules.world.flows {
+            return Err(Not::Now);
+        }
         let here = scene.end_at(scene.owner, self.radius, gas)?;
         let outside = || fluids::named(&self.fluid).map(Point::Outside);
         let mut rate = f64::from(self.litres_per_second.max(0.0)) / 1000.0;

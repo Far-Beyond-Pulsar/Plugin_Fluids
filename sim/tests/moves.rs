@@ -189,3 +189,74 @@ fn a_thousand_random_moves_and_edits_stay_exact() {
     }
     println!("{:?}, buried {}", world.stats(), world.ledger().buried.total());
 }
+
+#[test]
+fn a_container_takes_only_the_fluids_it_is_for() {
+    let (mut world, ground, body) = pond();
+    let before = world.body_contents(body).expect("made").total();
+    let can = world.add_container(Amount::from_litres(20.0));
+    world.set_takes(can, Some(vec![OIL]));
+    let from = place(16.0, 16.0, -0.5, 0.5);
+    let water = world.transfer(from, End::Container(can), Amount::from_litres(5.0), &ground);
+    assert!(water.is_empty(), "{water:?}");
+    assert_eq!(world.body_contents(body).expect("made").total(), before);
+    // Out of a mixture it takes its own part, and the rest stays there.
+    let mixed = world.add_container(Amount::from_litres(20.0));
+    for (fluid, litres) in [(OIL, 12.0), (WATER, 4.0)] {
+        world.transfer(
+            End::Outside(fluid),
+            End::Container(mixed),
+            Amount::from_litres(litres),
+            &ground,
+        );
+    }
+    let moved = world.transfer(End::Container(mixed), End::Container(can), Amount::MAX, &ground);
+    assert_eq!(moved, Contents::of(OIL, Amount::from_litres(12.0)));
+    let left = world.container(mixed).expect("made");
+    assert_eq!(*left, Contents::of(WATER, Amount::from_litres(4.0)));
+    world.set_takes(can, None);
+    let water = world.transfer(from, End::Container(can), Amount::from_litres(5.0), &ground);
+    assert_eq!(water.total(), Amount::from_litres(5.0));
+    assert_exact(&world);
+}
+
+/// Water to look at: whatever is taken, poured or dug, it lies as it was made.
+#[test]
+fn where_nothing_flows_a_tank_leaves_no_hole() {
+    fn cut(x: f64, y: f64) -> f64 {
+        if y > 10.0 { -3.0 } else { basin(x, y) }
+    }
+    let ground = HeightField(basin as fn(f64, f64) -> f64);
+    let mut world = world(Settings {
+        flows: false,
+        ..Settings::default()
+    });
+    let endless = BodySpec {
+        supply: Supply::Endless,
+        ..pool(WATER, [0.0, 0.0], [32.0, 32.0], -0.5)
+    };
+    world.add_body(endless, &ground);
+    let tank = world.add_container(Amount::from_litres(50_000.0));
+    let at = place(16.0, 16.0, -0.7, 0.5);
+    let lies = |world: &World| {
+        assert_eq!(world.sample([16.0, 16.0, -0.7]).expect("wet").surface, -0.5);
+        assert_eq!((world.stats().tiles, world.steps_taken()), (0, 0));
+        assert_exact(world);
+    };
+    let taken = world.transfer(at, End::Container(tank), Amount::MAX, &ground);
+    assert_eq!(taken.total(), Amount::from_litres(50_000.0));
+    lies(&world);
+    let on_the_bank = place(2.0, 2.0, 0.0, 0.5);
+    world.transfer(End::Container(tank), on_the_bank, Amount::from_litres(100.0), &ground);
+    assert_eq!(world.ledger().soaked.total(), Amount::from_litres(100.0));
+    world.transfer(End::Container(tank), at, Amount::MAX, &ground);
+    lies(&world);
+    let ground = HeightField(cut as fn(f64, f64) -> f64);
+    let everywhere = Area::Flat {
+        min: [0.0; 2],
+        max: [32.0; 2],
+    };
+    world.dug(&everywhere, [-3.0, 0.0], &ground);
+    assert_eq!(world.advance(1.0, &ground), 0);
+    lies(&world);
+}

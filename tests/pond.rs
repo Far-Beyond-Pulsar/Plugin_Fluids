@@ -12,7 +12,7 @@ use fluids_plugin as _;
 use glam::{DQuat, DVec3, Vec3};
 use helio_water_api::{LiveSurface, SurfaceChange};
 use pulsar_component_lifecycle::SessionKind;
-use pulsar_events::gamma::{Channel, SubscribeOptions};
+use pulsar_events::gamma::{Channel, DynValue, SubscribeOptions};
 use pulsar_events::{EventHub, FlushPoint};
 use pulsar_liquids::{Basin, Liquid, Liquids, LiquidsRegistration, Pool, SolidPart, Surface};
 use pulsar_scene_model::attachments::{self, NewInstance};
@@ -412,7 +412,7 @@ fn a_sensor_tells_when_it_goes_under_and_surfaces() {
         .map(|event| {
             let id = level
                 .hub
-                .register(events::descriptor(event), pulsar_events::EventCategory::Physics)
+                .register(event.descriptor(), pulsar_events::EventCategory::Physics)
                 .unwrap();
             let told = told.clone();
             level.hub.bus().subscribe_dyn(
@@ -795,7 +795,7 @@ fn a_body_is_seen_before_play_begins() {
 #[test]
 fn a_level_can_show_its_fluids_as_blocks() {
     let mut level = Level::new();
-    let settings = serde_json::json!({ (session::BLOCKS_SETTING): true });
+    let settings = serde_json::json!({ (rules::BLOCKS): true });
     level.state.scope_mut().set_settings(settings);
     level.pond();
     for metre in 21..=40 {
@@ -817,6 +817,164 @@ fn a_level_can_show_its_fluids_as_blocks() {
     });
     // The rest are the feet of sides on the ground.
     assert!(whole.count() * 2 > heights.len() && heights.len() > 3, "{heights:?}");
+    level.assert_exact();
+}
+
+/// A level whose World Settings say `settings`, with the pond in play.
+fn ruled(settings: serde_json::Value) -> Level {
+    let mut level = Level::new();
+    level.state.scope_mut().set_settings(settings);
+    level.pond();
+    level.play(0.2);
+    level
+}
+
+fn scoop(level: &mut Level, bucket: Entity, litres: f64) -> f64 {
+    let water: Vec<Box<dyn Any>> = vec![Box::new(Vec3::new(16.0, -0.7, 16.0)), Box::new(litres)];
+    level
+        .call::<FluidContainerComponent, _>(bucket, "fill_from", water)
+        .unwrap()
+}
+
+#[test]
+fn scenery_costs_no_step_and_still_fills_a_bucket() {
+    let mut level = ruled(serde_json::json!({ (rules::FLOW): false }));
+    let steps = level.fluid(|world| world.steps_taken());
+    level.dig_the_channel();
+    assert_eq!(level.fluid(|world| world.steps_taken()), steps);
+    let bucket = level.bucket(500.0);
+    level.play(0.1);
+    assert!(scoop(&mut level, bucket, 500.0) > 499.0);
+    assert_eq!(level.surface([16.0, -1.0, 16.0]), Some(-0.5), "it does not run out");
+    level.assert_exact();
+    // Someone turns it on while it plays.
+    level.state.scope_mut().set_settings(serde_json::json!({}));
+    level.play(10.0);
+    assert!(level.surface([16.0, -1.0, 16.0]).unwrap() < -0.5, "the channel is open");
+    level.assert_exact();
+}
+
+#[test]
+fn fluid_dries_up_as_fast_as_the_level_says() {
+    let mut level = ruled(serde_json::json!({}));
+    level.play(1.0);
+    assert_eq!(level.surface([16.0, -1.0, 16.0]), Some(-0.5));
+    // A tenth of a metre a second, from now on.
+    level
+        .state
+        .scope_mut()
+        .set_settings(serde_json::json!({ (rules::DRY): 360_000.0 }));
+    level.play(3.0);
+    let left = level.surface([16.0, -1.0, 16.0]).unwrap();
+    // It goes twice a second.
+    assert!(left > -0.81 && left < -0.74, "{left}");
+    level.assert_exact();
+    level.play(20.0);
+    assert_eq!(level.surface([16.0, -1.0, 16.0]), None, "it is dry");
+    level.assert_exact();
+}
+
+/// The columns get another width: the fluid world is made again, and what is
+/// in a container is still there.
+#[test]
+fn a_level_can_have_wider_columns_while_it_plays() {
+    let mut level = ruled(serde_json::json!({}));
+    let bucket = level.bucket(10.0);
+    level.play(0.1);
+    let held = scoop(&mut level, bucket, 10.0);
+    level
+        .state
+        .scope_mut()
+        .set_settings(serde_json::json!({ (rules::CELL): 1.0 }));
+    level.play(0.5);
+    assert_eq!(level.fluid(|world| world.settings().cell.metres()), 1.0);
+    assert_eq!(level.litres(bucket), held);
+    let surface = level.surface([16.0, -1.0, 16.0]).unwrap();
+    assert!((surface + 0.5).abs() < 0.01, "{surface}");
+    level.dig_the_channel();
+    level.assert_exact();
+}
+
+#[test]
+fn a_game_can_leave_its_fluids_out_of_a_save() {
+    let mut level = ruled(serde_json::json!({ (rules::SAVED): false }));
+    level.dig_the_channel();
+    level.play(6.0);
+    let mut again = loaded(&mut level);
+    assert_eq!((states(&level), states(&again)), (0, 0));
+    again.play(1.0 / 60.0);
+    assert!(
+        again.surface([12.0, -1.0, 12.0]).unwrap() > -0.52,
+        "it is as the level has it"
+    );
+}
+
+/// What a container's object is told, in order: the event, and the fluid and
+/// how many litres where it says so.
+fn told_of(level: &Level, container: Entity) -> (Arc<Mutex<Vec<String>>>, impl Sized + use<>) {
+    let owner = attachments::owner_of(&level.world, container).unwrap();
+    let told = Arc::new(Mutex::new(Vec::new()));
+    let subscriptions: Vec<_> = [events::FILLED, events::POURED, events::FULL, events::EMPTY]
+        .into_iter()
+        .map(|event| {
+            let id = level
+                .hub
+                .register(event.descriptor(), pulsar_events::EventCategory::Physics)
+                .unwrap();
+            let told = told.clone();
+            level.hub.bus().subscribe_dyn(
+                id,
+                SubscribeOptions::channel(Channel::Entity(owner.bits())),
+                move |said| {
+                    let says = match &said.fields[2..] {
+                        [DynValue::Str(fluid), DynValue::F64(litres)] => format!(" {litres:.0} of {fluid}"),
+                        _ => String::new(),
+                    };
+                    told.lock().unwrap().push(format!("{}{says}", event.name));
+                },
+            )
+        })
+        .collect();
+    (told, subscriptions)
+}
+
+#[test]
+fn a_container_tells_what_goes_in_and_out() {
+    let mut level = ruled(serde_json::json!({}));
+    let bucket = level.bucket(10.0);
+    level.play(0.1);
+    let (told, _listening) = told_of(&level, bucket);
+    let told_after = |level: &mut Level| {
+        level.play(0.1);
+        std::mem::take(&mut *told.lock().unwrap())
+    };
+    scoop(&mut level, bucket, 4.0);
+    assert_eq!(told_after(&mut level), ["filled 4 of water"]);
+    scoop(&mut level, bucket, 50.0);
+    assert_eq!(told_after(&mut level), ["filled 6 of water", "full"]);
+    let dry: Vec<Box<dyn Any>> = vec![Box::new(Vec3::new(3.0, 0.0, 3.0)), Box::new(50.0f64)];
+    level
+        .call::<FluidContainerComponent, f64>(bucket, "pour_at", dry)
+        .unwrap();
+    assert_eq!(told_after(&mut level), ["poured 10 of water", "empty"]);
+    assert!(told_after(&mut level).is_empty());
+}
+
+/// A game says what goes into a thing, also while it plays.
+#[test]
+fn a_canteen_takes_only_what_can_be_drunk() {
+    let mut level = ruled(serde_json::json!({}));
+    let canteen = level.bucket(10.0);
+    let takes = |level: &mut Level, takes: &str| {
+        level.world.get_mut::<FluidContainerComponent>(canteen).unwrap().takes = takes.into();
+        level.play(0.1);
+        scoop(level, canteen, 2.0)
+    };
+    assert_eq!(takes(&mut level, "oil, hot"), 0.0);
+    assert!(takes(&mut level, "Oil, drinkable") > 1.9);
+    assert!(takes(&mut level, "water") > 1.9);
+    assert_eq!(takes(&mut level, "nothing there is"), 0.0);
+    assert!(takes(&mut level, " ") > 1.9);
     level.assert_exact();
 }
 

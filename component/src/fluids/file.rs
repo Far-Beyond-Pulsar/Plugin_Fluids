@@ -32,6 +32,9 @@ pub struct FluidFile {
     /// Of a liquid, how freely it runs over the ground: 40 as water does, less
     /// is slower.
     pub glide: f32,
+    /// Of a liquid, how fast it dries up in a level whose rules say that fluids
+    /// do: 1 as water does, 0 never.
+    pub dries: f32,
     /// Of a gas, how many degrees warmer than the air it comes from a port or
     /// a fire: it rises for as long as it is warm.
     pub warmth: f32,
@@ -126,6 +129,7 @@ impl Default for FluidFile {
             density: 1000.0,
             viscosity: 1.0e-6,
             glide: 40.0,
+            dries: 1.0,
             warmth: 0.0,
             burns: None,
             look: Look::default(),
@@ -167,6 +171,7 @@ impl FluidFile {
             ("density", &mut self.density, 0.01, 30_000.0),
             ("viscosity", &mut self.viscosity, 0.0, 1.0e4),
             ("glide", &mut self.glide, 0.1, 200.0),
+            ("dries", &mut self.dries, 0.0, 1000.0),
             ("warmth", &mut self.warmth, -200.0, 3_000.0),
             ("look.foam", foam, 0.0, 1.0),
             ("look.ripples", ripples, 0.0, 1.0),

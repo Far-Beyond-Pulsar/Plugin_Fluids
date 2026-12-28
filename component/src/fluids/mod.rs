@@ -83,6 +83,7 @@ fn flow(name: &str, says: &FluidFile, burns: Option<Burning>) -> Fluid {
         chezy: says.glide,
         is_gas: says.gas,
         warmth: says.warmth,
+        dries: if says.gas { 0.0 } else { says.dries },
         burns,
     }
 }
@@ -370,6 +371,32 @@ pub fn is(id: FluidId, name_or_tag: &str) -> bool {
     let is_it = |own: &String| own.trim().eq_ignore_ascii_case(name_or_tag.trim());
     let says = |known: &Known| is_it(&known.name) || known.says.tags.iter().any(is_it);
     of_known(id, says).unwrap_or(false) || named(name_or_tag) == Ok(id)
+}
+
+/// The fluids of a list of names, files and tags with commas between them.
+/// None when it is empty: that is every fluid.
+pub fn those(list: &str) -> Option<Vec<FluidId>> {
+    let words: Vec<&str> = list.split(',').map(str::trim).filter(|word| !word.is_empty()).collect();
+    if words.is_empty() {
+        return None;
+    }
+    // A file of the game's own may be new.
+    let named: Vec<FluidId> = words.iter().filter_map(|word| named(word).ok()).collect();
+    let tagged = |known: &Known| {
+        let mut tags = known.says.tags.iter().map(|tag| tag.trim());
+        tags.any(|tag| words.iter().any(|word| word.eq_ignore_ascii_case(tag)))
+    };
+    let list = LIST.read();
+    let all = list
+        .known
+        .iter()
+        .enumerate()
+        .map(|(id, known)| (FluidId(id as u16), known));
+    Some(
+        all.filter(|(id, known)| named.contains(id) || tagged(known))
+            .map(|(id, _)| id)
+            .collect(),
+    )
 }
 
 fn value(id: Option<FluidId>, name: &str) -> Option<Value> {

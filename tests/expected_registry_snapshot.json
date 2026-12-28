@@ -204,6 +204,12 @@
           "display_name": "Start Litres",
           "category": "Container",
           "type": "f32"
+        },
+        {
+          "name": "takes",
+          "display_name": "Takes",
+          "category": "Container",
+          "type": "String"
         }
       ],
       "methods": [
@@ -257,6 +263,17 @@
           "category": "Container",
           "params": [],
           "return_type": "f32",
+          "flags": {
+            "side_effect_free": true,
+            "deterministic": false
+          }
+        },
+        {
+          "name": "get_takes",
+          "display_name": "Get Takes",
+          "category": "Container",
+          "params": [],
+          "return_type": "String",
           "flags": {
             "side_effect_free": true,
             "deterministic": false
@@ -334,6 +351,22 @@
             {
               "name": "value",
               "type": "f32"
+            }
+          ],
+          "return_type": null,
+          "flags": {
+            "side_effect_free": false,
+            "deterministic": false
+          }
+        },
+        {
+          "name": "set_takes",
+          "display_name": "Set Takes",
+          "category": "Container",
+          "params": [
+            {
+              "name": "value",
+              "type": "String"
             }
           ],
           "return_type": null,

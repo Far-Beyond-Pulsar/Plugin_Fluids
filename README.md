@@ -24,7 +24,7 @@ exact amount between two ends and return what really moved.
 |---|---|
 | Fluid Body | A pond, a lake, a sea: fluid standing at the object's height over whatever ground is in a box under it. With a gas, the open air in the box is full of it |
 | Fluid Port | A spring, a drain, or a pump to the object it names, at a steady rate: also a chimney, a leak, or a fan that airs a room; or the rain that falls around, while the clouds over it rain |
-| Fluid Container | A bucket or a tank. Scripts call `fill_from`, `fill_from_air`, `pour_at`, `pour_into`, `fill_from_clouds`, `pour_into_clouds`, `litres`, `litres_of`, `room`, `contents`, `fluid_number`, `fluid_text` |
+| Fluid Container | A bucket or a tank. Scripts call `fill_from`, `fill_from_air`, `pour_at`, `pour_into`, `fill_from_clouds`, `pour_into_clouds`, `litres`, `litres_of`, `room`, `contents`, `fluid_number`, `fluid_text`. Raises `filled`, `poured`, `full` and `empty` on its object |
 | Fluid Sensor | Raises `submerged` and `surfaced` on its object. Scripts call `is_submerged`, `metres_under`, `fluid`, `flow`, and for the air there `gas`, `gas_share`, `warmth`; for either `share_of`, `fluid_number`, `fluid_text` |
 | Fluid Fire | Keeps what burns around it alight: oil on the ground, methane in the air. Scripts call `ignite_at`, `put_out_at` |
 
@@ -68,6 +68,33 @@ What it does not do:
 - A thin wall that leans more than 20 degrees may leak.
 - There are at most 96 blocks of 8 m with gas at a time. Past them it goes with the wind.
 - Smoke throws no shadow on the ground, and a flame does not light the walls: put a light in it.
+
+## Rules of a level
+
+World Settings > Fluids says how the fluids of a level behave (`fluids_component::rules`). Four presets set all of it
+at once, and each rule can be changed after:
+
+| Preset | For |
+|---|---|
+| Survival | Finite fluid that flows, half a metre a column. What a level has that says nothing |
+| Blocky | Drawn as blocks, a metre a column, and no puddle soaks away |
+| Realistic | A quarter of a metre a column, 60 steps a second, and what lies in the open dries up by 5 mm a day |
+| Scenery | Nothing flows and nothing runs out. The fluid world takes no step, and a bucket is filled and a boat floats as before |
+
+The rules: shown as blocks, whether fluids flow, whether lakes run out, how wide a column is, steps a second, how fast
+fluid dries up and soaks into the ground, how much of the clouds' rain falls, and whether a saved game keeps where
+fluid went. They can change while the level plays. With another column width the fluid world is made again: what
+containers hold stays, and what flowed goes back to where the level has it.
+
+Saving fluid in chosen parts of a level only is not in it: it is all or none.
+
+## Who may take what
+
+**Takes** on a Fluid Container names what goes into it, by fluid or by tag ("water, drinkable"). What it does not take
+stays where it was, whether a script, a pump or a leak brings it. A script reads it from the litres that a fill returns.
+
+After every change a container tells its object `filled` or `poured`, with the fluid and the litres; then `full` or
+`empty` where it is. A game that taxes or converts what is collected listens to `filled` and moves its share on.
 
 ## A game's own fluids
 

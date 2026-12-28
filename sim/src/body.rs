@@ -276,6 +276,13 @@ impl Stage {
         self.count.iter().map(|&c| u64::from(c)).sum()
     }
 
+    /// The columns whose floor is under a level.
+    fn under(&self, level: i32) -> i64 {
+        let slices = self.count.iter().zip(&self.sum).filter(|(count, _)| **count > 0);
+        let wet = slices.filter(|&(&count, &sum)| i64::from(level) > sum.div_euclid(i64::from(count)));
+        wet.map(|(&count, _)| i64::from(count)).sum()
+    }
+
     /// The depth units the columns hold below a level: [`Self::level`] the
     /// other way round.
     fn below(&self, level: i32) -> i64 {
@@ -392,6 +399,11 @@ impl Body {
             stage: self.stage.clone(),
             unfilled: self.waiting.clone(),
         }
+    }
+
+    /// The columns it fills.
+    pub fn wet_columns(&self) -> i64 {
+        self.stage.under(self.level)
     }
 
     /// Whether nothing happened to it since it was made.

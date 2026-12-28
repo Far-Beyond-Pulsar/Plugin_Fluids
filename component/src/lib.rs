@@ -6,6 +6,7 @@
 //! - [`session`]: the game thread's side. A play session has one fluid world
 //!   while any fluid component or sea is in play; each frame it hands over what
 //!   changed.
+//! - [`rules`]: how the level says its fluids behave.
 //! - [`simulation`]: the fluid world with everything the level put in it, on
 //!   its own thread and clock.
 //! - `seas`: the seas that others put in the level, which it takes over.
@@ -17,7 +18,7 @@
 //! - [`kept`]: what of it a saved game keeps.
 //! - [`online`]: what a server tells its players of it.
 //! - [`at_rest`]: what a body looks like while its level is edited.
-//! - [`events`]: what a sensor tells scripts.
+//! - [`events`]: what the components tell scripts.
 //!
 //! The crate registers nothing: the plugin's root (`fluids_plugin`) does.
 
@@ -37,6 +38,7 @@ pub mod online;
 mod picker;
 pub mod picture;
 pub mod port;
+pub mod rules;
 mod seas;
 pub mod sensor;
 pub mod session;

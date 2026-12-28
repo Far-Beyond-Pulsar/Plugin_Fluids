@@ -99,6 +99,7 @@ impl World {
                 self.soak(slot, self.limits.soak);
             }
         }
+        self.dry();
         for slot in scratch.wake.drain(..) {
             self.wake(slot);
         }

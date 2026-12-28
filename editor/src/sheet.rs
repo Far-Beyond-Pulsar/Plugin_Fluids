@@ -26,6 +26,9 @@ pub struct FluidSheet {
     pub thickness: f32,
     #[property(category = "Flow", label = "Glide (Water Is 40)")]
     pub glide: f32,
+    /// In a level whose rules say that fluids dry up.
+    #[property(category = "Flow", label = "Drying (Water Is 1)")]
+    pub dries: f32,
     /// Degrees over the air around it.
     #[property(category = "Flow", label = "Warmer Than Air (°C)")]
     pub warmth: f32,
@@ -121,6 +124,7 @@ impl FluidSheet {
             density: file.density,
             thickness: tidy(file.viscosity / WATER),
             glide: file.glide,
+            dries: file.dries,
             warmth: file.warmth,
             color: [r, g, b, 1.0],
             extinction: file.look.extinction,
@@ -143,7 +147,7 @@ impl FluidSheet {
     /// Whether it has a property at all: a gas has no foam.
     pub fn shows(&self, property: &str) -> bool {
         match property {
-            "thickness" | "glide" | "foam" | "ripples" => !self.gas,
+            "thickness" | "glide" | "dries" | "foam" | "ripples" => !self.gas,
             "warmth" | "glow_color" | "glow" => self.gas,
             "burned_depth" => self.burns && !self.gas,
             "burned_share" => self.burns && self.gas,
@@ -169,6 +173,7 @@ impl FluidSheet {
         file.density = self.density;
         file.viscosity = self.thickness * WATER;
         file.glide = self.glide;
+        file.dries = self.dries;
         file.warmth = self.warmth;
         file.look.color = [r, g, b];
         file.look.extinction = self.extinction;

@@ -1,6 +1,19 @@
 # Fluids plugin, world settings - en
 
 Fluids.World.AsBlocks: "Show Fluids As Blocks"
+Fluids.World.Blocky: "Blocky"
+Fluids.World.Cell: "Column Width"
+Fluids.World.Dry: "Dries Up"
+Fluids.World.Endless: "Lakes Never Run Out"
+Fluids.World.Flow: "Fluids Flow"
+Fluids.World.Presets: "Fluids Like In"
+Fluids.World.Rain: "Rain (The Clouds' Is 1)"
+Fluids.World.Realistic: "Realistic"
+Fluids.World.Saved: "Saved Games Keep Fluids"
+Fluids.World.Scenery: "Scenery"
+Fluids.World.Soak: "Soaks Into The Ground"
+Fluids.World.Steps: "Steps A Second"
+Fluids.World.Survival: "Survival"
 Fluids.World.Section: "Fluids"
 
 # Property categories (keyed by the English text)
