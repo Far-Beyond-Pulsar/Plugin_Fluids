@@ -188,6 +188,7 @@ impl Glow {
         LiveLight {
             intensity: (self.light * cell * gets_out).to_array(),
             radius,
+            is_surface: false,
         }
     }
 }
