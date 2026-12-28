@@ -5,7 +5,13 @@ edition = "2024"
 publish = false
 description = "Fluids (`pulsar.fluids`): the fluid components, and the session that runs their fluid world beside the game"
 
+[features]
+# The picker with which the inspector names a fluid.
+editor = ["dep:gpui-ce", "dep:ui_common", "pulsar_reflection/prims-gpui"]
+
 [dependencies]
+gpui-ce = { workspace = true, optional = true }
+ui_common = { workspace = true, optional = true }
 # The fluid world itself.
 fluids_sim = { workspace = true }
 # The ground it lies on.
@@ -33,12 +39,17 @@ pulsar_events = { workspace = true }
 editor_task_queue = { workspace = true }
 profiling = { workspace = true }
 parking_lot = { workspace = true }
+engine_fs = { workspace = true }
+engine_state = { workspace = true }
 glam = { workspace = true }
 # A saved game is text; the fluid in it is bytes.
 base64 = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 tracing = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }
 
 [lints]
 workspace = true

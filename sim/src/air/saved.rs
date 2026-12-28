@@ -77,8 +77,16 @@ impl SavedBrick {
         all
     }
 
-    /// Calls each fluid by another name, and drops what no longer is a gas.
-    pub fn rename(&mut self, name: impl Fn(FluidId) -> Option<FluidId>) {
+    /// See [`crate::SavedSquare::rename`].
+    pub fn rename(&mut self, name: impl Fn(FluidId) -> FluidId) {
+        for (_, fire) in &mut self.fires {
+            fire.fuel = name(fire.fuel);
+        }
+        self.keep(|gas| Some(name(gas)));
+    }
+
+    /// Calls each gas by another name, and drops what has none.
+    pub(crate) fn keep(&mut self, name: impl Fn(FluidId) -> Option<FluidId>) {
         let names: Vec<Option<FluidId>> = self.gases.iter().map(|gas| name(*gas)).collect();
         let mut gases: Vec<FluidId> = names.iter().flatten().copied().collect();
         gases.sort_unstable();

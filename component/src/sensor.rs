@@ -1,7 +1,7 @@
 //! What tells a game that something is in fluid, or in gas.
 
 use engine_class_derive::{engine_class, world_component};
-use fluids_sim::AirSample;
+use fluids_sim::{AirSample, FluidId};
 use glam::Vec3;
 use pulsar_scenedb::{Entity, World, component_methods};
 
@@ -63,6 +63,21 @@ fn breathes(world: &World, sensor: Entity) -> Result<Option<AirSample>, String> 
     }
 }
 
+/// The gas there is most of here, if there is any to speak of.
+fn most_gas(world: &World, sensor: Entity) -> Result<Option<FluidId>, String> {
+    let air = breathes(world, sensor)?.map_or_else(Vec::new, |air| air.parts);
+    let most = air.into_iter().max_by(|(_, a), (_, b)| a.total_cmp(b));
+    Ok(most.filter(|(_, part)| *part >= TRACE).map(|(gas, _)| gas))
+}
+
+/// The fluid it is in, or else the gas around it.
+fn met(world: &World, sensor: Entity) -> Result<Option<FluidId>, String> {
+    match over(world, sensor)? {
+        Some(felt) => Ok(Some(felt.fluid)),
+        None => most_gas(world, sensor),
+    }
+}
+
 #[component_methods]
 impl FluidSensorComponent {
     /// Whether it is under the surface.
@@ -93,11 +108,7 @@ impl FluidSensorComponent {
     /// plain air.
     #[world_method(pure, category = "Fluids")]
     fn gas(world: &World, entity: Entity) -> Result<String, String> {
-        let air = breathes(world, entity)?.map_or_else(Vec::new, |air| air.parts);
-        let most = air.into_iter().max_by(|(_, a), (_, b)| a.total_cmp(b));
-        Ok(most
-            .filter(|(_, part)| *part >= TRACE)
-            .map_or_else(String::new, |(gas, _)| fluids::name(gas)))
+        Ok(most_gas(world, entity)?.map_or_else(String::new, fluids::name))
     }
 
     /// The part of the air here that is the gas of this name, or with "air"
@@ -115,5 +126,36 @@ impl FluidSensorComponent {
     #[world_method(pure, category = "Fluids")]
     fn warmth(world: &World, entity: Entity) -> Result<f64, String> {
         Ok(breathes(world, entity)?.map_or(0.0, |air| f64::from(air.warmth)))
+    }
+
+    /// How much of what is around it is this fluid, or any fluid with this
+    /// tag, from 0 to 1: "toxic", "hot", "slime". Under a surface that is the
+    /// fluid there, and elsewhere a part of the air.
+    #[world_method(pure, category = "Fluids")]
+    fn share_of(world: &World, entity: Entity, fluid_or_tag: String) -> Result<f64, String> {
+        if let Some(felt) = over(world, entity)? {
+            return Ok(if fluids::is(felt.fluid, &fluid_or_tag) {
+                1.0
+            } else {
+                0.0
+            });
+        }
+        let air = breathes(world, entity)?.map_or_else(Vec::new, |air| air.parts);
+        let parts = air.into_iter().filter(|(gas, _)| fluids::is(*gas, &fluid_or_tag));
+        Ok(parts.map(|(_, part)| f64::from(part)).sum::<f64>().min(1.0))
+    }
+
+    /// The number the fluid it is in, or the gas around it, has under this name
+    /// in its file, or 0.
+    #[world_method(pure, category = "Fluids")]
+    fn fluid_number(world: &World, entity: Entity, name: String) -> Result<f64, String> {
+        Ok(fluids::number(met(world, entity)?, &name))
+    }
+
+    /// The text the fluid it is in, or the gas around it, has under this name
+    /// in its file, or nothing.
+    #[world_method(pure, category = "Fluids")]
+    fn fluid_text(world: &World, entity: Entity, name: String) -> Result<String, String> {
+        Ok(fluids::text(met(world, entity)?, &name))
     }
 }

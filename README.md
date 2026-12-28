@@ -24,8 +24,8 @@ exact amount between two ends and return what really moved.
 |---|---|
 | Fluid Body | A pond, a lake, a sea: fluid standing at the object's height over whatever ground is in a box under it. With a gas, the open air in the box is full of it |
 | Fluid Port | A spring, a drain, or a pump to the object it names, at a steady rate: also a chimney, a leak, or a fan that airs a room; or the rain that falls around, while the clouds over it rain |
-| Fluid Container | A bucket or a tank. Scripts call `fill_from`, `fill_from_air`, `pour_at`, `pour_into`, `litres`, `room`, `contents` |
-| Fluid Sensor | Raises `submerged` and `surfaced` on its object. Scripts call `is_submerged`, `metres_under`, `fluid`, `flow`, and for the air there `gas`, `gas_share`, `warmth` |
+| Fluid Container | A bucket or a tank. Scripts call `fill_from`, `fill_from_air`, `pour_at`, `pour_into`, `fill_from_clouds`, `pour_into_clouds`, `litres`, `litres_of`, `room`, `contents`, `fluid_number`, `fluid_text` |
+| Fluid Sensor | Raises `submerged` and `surfaced` on its object. Scripts call `is_submerged`, `metres_under`, `fluid`, `flow`, and for the air there `gas`, `gas_share`, `warmth`; for either `share_of`, `fluid_number`, `fluid_text` |
 | Fluid Fire | Keeps what burns around it alight: oil on the ground, methane in the air. Scripts call `ignite_at`, `put_out_at` |
 
 A port on an object with a container, or aimed at one, uses the container and
@@ -69,6 +69,26 @@ What it does not do:
 - There are at most 96 blocks of 8 m with gas at a time. Past them it goes with the wind.
 - Smoke throws no shadow on the ground, and a flame does not light the walls: put a light in it.
 
+## A game's own fluids
+
+A fluid of a game's own is a `.fluid` file in its project, beside the plugin's own: water, lava,
+oil, honey, steam, smoke, poison and the rest. The file says all there is to it: liquid or gas, how heavy, how
+thick, what it looks like, how it burns and into what. New > Fluid in the file drawer makes one, and opening it
+shows each value with what it does and how far it goes. What a file leaves out is as water has it. Its name is
+the file's.
+
+Wherever a component or a script asks for a fluid it takes the name of a built-in one or such a file
+(`fluids_component::fluids`). A level that names one ships it, and what that one burns into; one that only a
+script names has to be in the level or in a component of it too. A saved game and a server name it by its file,
+so it is the same fluid in the next version of the game, whatever was added in between.
+
+A file also carries what only the game knows of its fluid: **tags** ("drinkable", "toxic") and
+**values** (how much it heals, what a trader pays). Scripts ask a container or a sensor for them:
+`litres_of` and `share_of` take a fluid or a tag, `fluid_number` and `fluid_text` the name of a value.
+
+A saved file shows at once, also in a level that is playing. Only a gas cannot become a liquid, or the other way
+round, while the program runs.
+
 ## Seas and lakes
 
 A level's sea is whatever `pulsar_liquids` says lies still there: a water volume,
@@ -80,7 +100,7 @@ large it is (`sim/KERNEL.md`). From then on:
 - a canal dug to it fills, and so does a pit once something joins them;
 - a mine under it, or inland and deeper than it is high, stays dry until it is
   opened;
-- a boat, or anything that falls in, makes waves that run out into it;
+- a boat, or anything that falls in, makes waves that run out into it, and a fast one leaves white water;
 - a port or a bucket takes from it, and its level stays.
 
 Ground that is hollow below its level when the level begins is full of it: nothing
@@ -211,13 +231,14 @@ its whole box, and the ground hides what lies under it (`fluids_component::at_re
 Phase F1 (pond and bucket) is built and was tried in the editor on an RTX 3060, in a
 mesh and in a voxel level. Phase F2 (looks right) is built. Phase F3 (whole world) is built: fluids are
 saved with a game, players see the server's, and planets, seas and lakes have them. Phase F4 (air and weather)
-is built: one wind, and clouds that are collected, made and rained out. Phase F5 (gas and fire) is built but for
-the picture.
+is built: one wind, and clouds that are collected, made and rained out. Phase F5 (gas and fire) is built. Of
+what makes a game's fluids its own the fluids themselves are built; its rules and its events are not.
 
 | Crate | Path | What |
 |---|---|---|
 | `fluids_plugin` | `.` | The root: the descriptor and everything the plugin registers |
 | `fluids_component` | `component/` | The components, the session and its thread, the ground, the surface to draw, the events |
+| `fluids_editor` | `editor/` | The editor of `.fluid` files |
 | `fluids_sim` | `sim/` | The fluid world: ponds at rest, gas in rooms, fire, flow over any ground with caves, digging, soaking, buckets, pumps, springs, mixtures. No dependency, no GPU. `sim/KERNEL.md` |
 
 ## Build and test
@@ -233,6 +254,7 @@ cargo test -p installed_plugins --test fluids          with physics and a Bluepr
 cargo test -p installed_plugins --test fluids_gas      smoke in a building with a door and a window
 cargo test -p installed_plugins --test fluids_saved    saved games, levels left, a kept world
 cargo test -p installed_plugins --test fluids_online   a server and its players, one who joins late
+cargo test -p installed_plugins --test fluids_own      a game's own fluid, from its file to its package
 cargo test -p installed_plugins --test fluids_render   the picture, on any GPU
 ```
 

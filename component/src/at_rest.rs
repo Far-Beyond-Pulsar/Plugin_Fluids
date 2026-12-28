@@ -37,6 +37,8 @@ pub struct BodiesAtRest {
     /// By the body's instance.
     shown: BTreeMap<u64, Shown>,
     globes: Globes,
+    /// The fluids looked like this ([`fluids::looks`]).
+    looks: u64,
 }
 
 struct Shown {
@@ -71,9 +73,11 @@ impl BodiesAtRest {
             .filter(|(_, spec)| !fluids::is_gas(spec.fluid))
             .collect();
         let ball = |id| globes.get(id).map(|globe| &globe.ball);
+        let looks = fluids::looks();
+        let looks_same = std::mem::replace(&mut self.looks, looks) == looks;
         self.shown.retain(|instance, shown| {
             let same = |spec| is_same(spec, &shown.spec, ball);
-            let stays = world.is_alive(shown.object) && bodies.get(instance).is_some_and(same);
+            let stays = looks_same && world.is_alive(shown.object) && bodies.get(instance).is_some_and(same);
             if !stays && world.is_alive(shown.object) {
                 world.despawn_tree(shown.object);
             }
@@ -164,7 +168,7 @@ fn surface(body: &BodySpec, globes: &Globes) -> (Site, LiveSurface) {
                 ]
             })
             .collect(),
-        look: fluids::look(body.fluid),
+        look: fluids::surface_look(body.fluid),
         behind: 0.0,
     };
     (site, surface)

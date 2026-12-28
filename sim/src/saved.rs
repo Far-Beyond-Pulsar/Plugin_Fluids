@@ -383,12 +383,13 @@ impl SavedBody {
 
     /// See [`SavedSquare::rename`].
     pub fn rename(&mut self, name: impl Fn(FluidId) -> FluidId) {
-        self.spec.fluid = name(self.spec.fluid);
-        let mut contents = Contents::default();
-        for (fluid, amount) in self.contents.parts() {
-            contents.add(name(fluid), amount);
-        }
-        self.contents = contents;
+        let mut standing = self.standing();
+        standing.rename(name);
+        Standing {
+            spec: self.spec,
+            contents: self.contents,
+            ..
+        } = standing;
     }
 
     pub fn write(&self, out: &mut Vec<u8>) {
@@ -453,6 +454,16 @@ impl Standing {
             .parts()
             .map(|part| part.0)
             .eq(other.contents.parts().map(|part| part.0))
+    }
+
+    /// See [`SavedSquare::rename`].
+    pub fn rename(&mut self, name: impl Fn(FluidId) -> FluidId) {
+        self.spec.fluid = name(self.spec.fluid);
+        let mut contents = Contents::default();
+        for (fluid, amount) in self.contents.parts() {
+            contents.add(name(fluid), amount);
+        }
+        self.contents = contents;
     }
 
     pub fn write(&self, out: &mut Vec<u8>) {

@@ -82,6 +82,32 @@ impl Fluids {
         Self(fluids)
     }
 
+    /// Adds one, and returns its id: those there keep theirs.
+    ///
+    /// # Panics
+    /// With more fluids than an id can name.
+    pub fn push(&mut self, fluid: Fluid) -> FluidId {
+        assert!(self.0.len() < usize::from(u16::MAX), "too many fluids");
+        self.0.push(fluid);
+        FluidId((self.0.len() - 1) as u16)
+    }
+
+    /// Makes one another, but for what it is: a gas stays a gas.
+    pub fn set(&mut self, id: FluidId, fluid: Fluid) {
+        if let Some(old) = self.0.get_mut(usize::from(id.0)) {
+            let is_gas = old.is_gas;
+            *old = Fluid { is_gas, ..fluid };
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
     pub fn get(&self, id: FluidId) -> Option<&Fluid> {
         self.0.get(usize::from(id.0))
     }

@@ -4,7 +4,7 @@ use engine_class_derive::{engine_class, world_component};
 use pulsar_reflection::Reflectable;
 use serde::{Deserialize, Serialize};
 
-use crate::fluids;
+use crate::fluids::{self, FluidName};
 use crate::session::{InFluid, Not, Scene};
 use crate::simulation::{Point, Thing};
 
@@ -38,7 +38,7 @@ pub struct FluidPortComponent {
     /// unless this is a gas: then they take that out of the air, and with
     /// "air" any gas.
     #[property(category = "Port")]
-    pub fluid: String,
+    pub fluid: FluidName,
     #[property(min = 0.0, max = 1000000.0, step = 10.0, category = "Port")]
     pub litres_per_second: f32,
     /// The ground whose rain comes here, in square metres: 1 mm of rain on

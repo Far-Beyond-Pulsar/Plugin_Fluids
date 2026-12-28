@@ -25,7 +25,7 @@
           "name": "fluid",
           "display_name": "Fluid",
           "category": "Fluid",
-          "type": "String"
+          "type": "FluidName"
         },
         {
           "name": "size",
@@ -73,7 +73,7 @@
           "display_name": "Get Fluid",
           "category": "Fluid",
           "params": [],
-          "return_type": "String",
+          "return_type": "FluidName",
           "flags": {
             "side_effect_free": true,
             "deterministic": false
@@ -145,7 +145,7 @@
           "params": [
             {
               "name": "value",
-              "type": "String"
+              "type": "FluidName"
             }
           ],
           "return_type": null,
@@ -191,7 +191,7 @@
           "name": "fluid",
           "display_name": "Fluid",
           "category": "Container",
-          "type": "String"
+          "type": "FluidName"
         },
         {
           "name": "mouth_radius",
@@ -234,7 +234,7 @@
           "display_name": "Get Fluid",
           "category": "Container",
           "params": [],
-          "return_type": "String",
+          "return_type": "FluidName",
           "flags": {
             "side_effect_free": true,
             "deterministic": false
@@ -301,7 +301,7 @@
           "params": [
             {
               "name": "value",
-              "type": "String"
+              "type": "FluidName"
             }
           ],
           "return_type": null,
@@ -469,7 +469,7 @@
           "name": "fluid",
           "display_name": "Fluid",
           "category": "Port",
-          "type": "String"
+          "type": "FluidName"
         },
         {
           "name": "kind",
@@ -524,7 +524,7 @@
           "display_name": "Get Fluid",
           "category": "Port",
           "params": [],
-          "return_type": "String",
+          "return_type": "FluidName",
           "flags": {
             "side_effect_free": true,
             "deterministic": false
@@ -613,7 +613,7 @@
           "params": [
             {
               "name": "value",
-              "type": "String"
+              "type": "FluidName"
             }
           ],
           "return_type": null,
