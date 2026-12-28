@@ -37,6 +37,21 @@ pub fn same(a: &[Source], b: &[Source]) -> bool {
             .all(|((name, a), (other, b))| name == other && a.id == b.id && Arc::ptr_eq(&a.source, &b.source))
 }
 
+/// A change of the ground.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Change {
+    pub area: Area,
+    /// Between which heights it was dug or filled in. None where all of it is
+    /// other ground: it was not known before, or it moved.
+    pub heights: Option<[f64; 2]>,
+}
+
+impl From<Area> for Change {
+    fn from(area: Area) -> Self {
+        Self { area, heights: None }
+    }
+}
+
 /// The level's solid things, joined.
 #[derive(Default)]
 pub struct Ground {
@@ -77,30 +92,30 @@ impl Ground {
         self.sources.retain(|(source, _)| !is_globe(source));
     }
 
-    /// The areas whose ground changed since the last call.
-    pub fn changes(&mut self, cell: CellSize) -> Vec<Area> {
+    /// Where the ground changed since the last call.
+    pub fn changes(&mut self, cell: CellSize) -> Vec<Change> {
         let mut regions = Vec::new();
         for (source, cursor) in &mut self.sources {
             *cursor = source.changes(*cursor, &mut regions);
         }
         let everywhere = std::mem::take(&mut self.replaced) || regions.contains(&Region::EVERYWHERE);
-        let mut areas = Vec::new();
+        let mut changes = Vec::new();
         if everywhere {
-            areas.push(Area::PLANE);
+            changes.push(Area::PLANE.into());
         } else {
-            areas.extend(regions.iter().map(|region| flat(region, cell)));
+            changes.extend(regions.iter().map(|region| flat(region, cell)));
         }
         for (globe, cursor) in self.globes.all().iter().zip(&mut self.heard) {
             let mut own = Vec::new();
             *cursor = globe.source.block_changes(*cursor, &mut own);
             if everywhere || own.contains(&Region::EVERYWHERE) {
-                areas.push(Area::whole(globe.id));
+                changes.push(Area::whole(globe.id).into());
                 continue;
             }
             own.extend(regions.iter().map(|region| globe.place.around(region)));
-            areas.extend(own.iter().filter_map(|region| round(region, globe)));
+            changes.extend(own.iter().filter_map(|region| round(region, globe)));
         }
-        areas
+        changes
     }
 
     /// A rectangle of columns on a planet.
@@ -221,23 +236,31 @@ impl Face {
     }
 }
 
-fn flat(region: &Region, cell: CellSize) -> Area {
+fn flat(region: &Region, cell: CellSize) -> Change {
     // A thin one may be between two columns.
     let [min, max] = [region.min - cell.metres(), region.max + cell.metres()];
-    Area::Flat {
-        min: [min.x, min.z],
-        max: [max.x, max.z],
+    Change {
+        area: Area::Flat {
+            min: [min.x, min.z],
+            max: [max.x, max.z],
+        },
+        heights: Some([region.min.y, region.max.y]),
     }
 }
 
-/// The part of a planet under or over a region of its frame. None when that is
-/// farther from its ground than columns reach.
-fn round(region: &Region, globe: &Globe) -> Option<Area> {
+/// A change of a planet in a region of its frame. None when that is farther
+/// from its ground than columns reach.
+fn round(region: &Region, globe: &Globe) -> Option<Change> {
     let half = (region.max - region.min).length() * 0.5;
     let middle = (region.max + region.min) * 0.5;
     let reaches = middle.length() - half < globe.ball.radius + metres(i32::MAX);
-    // A thin one may be between two columns.
-    reaches.then(|| globe.around(middle, half + globe.ball.cell()))
+    let nearest = DVec3::ZERO.clamp(region.min, region.max);
+    let farthest = region.min.abs().max(region.max.abs());
+    reaches.then(|| Change {
+        // A thin one may be between two columns.
+        area: globe.around(middle, half + globe.ball.cell()),
+        heights: Some([nearest, farthest].map(|point| point.length() - globe.ball.radius)),
+    })
 }
 
 impl Terrain for Ground {

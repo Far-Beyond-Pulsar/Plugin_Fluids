@@ -81,7 +81,7 @@ fn an_endless_sea_keeps_its_level() {
     let ground = HeightField(|x: f64, _: f64| if x < 40.0 { -5.0 } else { 1.0 });
     let mut world = world(Settings::default());
     let sea = BodySpec {
-        endless: true,
+        supply: Supply::Endless,
         ..pool(WATER, [-64.0, -64.0], [64.0, 64.0], 0.0)
     };
     let sea = world.add_body(sea, &ground);

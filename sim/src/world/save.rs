@@ -220,7 +220,7 @@ impl World {
                         self.rests.insert(key, rest);
                         self.body_mut(id).expect("in use").put_back(key);
                         back.insert(key);
-                        if live && !spec.endless {
+                        if live && !spec.is_endless() {
                             run_out.push(key);
                         }
                     }

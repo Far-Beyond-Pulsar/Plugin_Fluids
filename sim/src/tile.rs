@@ -349,6 +349,8 @@ pub struct Tile {
     pub(crate) awake: bool,
     /// Steps in a row without a flux worth stepping.
     pub(crate) quiet: u32,
+    /// Steps it was no more than the swell of the endless body it is in.
+    pub(crate) calm: u32,
     /// The largest flux of the last step.
     pub(crate) largest: i32,
     /// The body this tile returns to when it settles.
@@ -393,6 +395,7 @@ impl Tile {
             ring,
             awake: false,
             quiet: 0,
+            calm: 0,
             largest: 0,
             home: None,
             revision: 0,

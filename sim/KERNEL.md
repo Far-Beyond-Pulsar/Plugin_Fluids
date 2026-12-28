@@ -130,6 +130,52 @@ push the water gives, and a crate and its waves come to rest.
 It is not a wall: fluid flows through the columns a solid fills to the bottom
 as soon as they hold any. A gate or a dam belongs to the ground.
 
+## Endless bodies
+
+One (`Supply::Endless`) keeps its level whatever is taken or added, and what it
+gave is what it owes.
+
+- **Its edge.** A tile beside one at rest lets its waves out (`Step::away`): the
+  face moves as fast as a wave of that height would, so none comes back. Any
+  other face at rest is a wall until the drop is `disturb`, and waves would run
+  to and fro between such walls for minutes. A wave higher than `swell` (0.1 m)
+  makes the next square a tile, so it runs on in full until it is that low. A
+  picture has the front of a big wave, and not the ripples behind it.
+- **Coming to rest.** A tile whose water stood within a quarter of `swell` of
+  the level for a second is part of the body again.
+
+## Seas
+
+A sea (`Supply::Sea`) is an endless body of any size, all of the plane
+or of a ball included. Making one reads no ground, and it costs nothing until
+something comes to it (`src/world/sea.rs`).
+
+- **What is in the world of it.** A square is looked at when a place, a solid
+  or a tile beside it asks, and rests in the world from then on. One that is as
+  the sea was made and that nothing came to for 512 steps is let go.
+  `World::sample` answers for the others without looking: the ground there is
+  not known, so its floor is infinitely deep.
+- **Edits of the ground** go through `World::dug`, with the heights between which
+  it changed. What they open below the level is dry at first when the sea was
+  not there, and a mine under the sea stays dry until something joins them. A
+  square with a dry hole below the level is a tile until it is full: at rest it
+  could not say so. Of a column that was dug or filled from bottom to top
+  nothing tells whether it was wet. It is taken to be as the nearest that is
+  sure. Ground that was only not known before goes through
+  `World::terrain_changed`, and the sea is there as if it always had been.
+- **Where its area ends** over ground below its level it would run out for ever.
+  `World::rim` names the squares its side goes through, and `World::side_at` what
+  is there: whoever makes a lake asks first. One that ground holds runs out only
+  where that is dug away. What lies still of it makes up for what ran out: a
+  small lake that is all in motion goes down as any water does.
+- **What a save has of it** is the sea itself and what is not as it was made.
+- **What is drawn of it.** Whoever draws a sea draws all of it, so its water is
+  not in the triangles of `World::patches`. `World::changes` tells column by
+  column how much higher or lower the sea is in a tile and where there is none
+  (`src/world/shown.rs`). Water is the sea's surface while it stands within 2 m
+  of the level and nothing is between them; beyond that it falls, and is in the
+  triangles. The room under a sea's bed is told too: an eye there is not in it.
+
 ## Mixtures
 
 A column stores its whole depth and, for each fluid other than the sheet's

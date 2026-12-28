@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 use editor_task_queue::TaskContext;
 use fluids_sim::{
     Amount, Area, Ball, BallId, BodyId, BodySpec, ContainerId, Contents, End, FluidId, Hull, Place, PortId, Saved,
-    Settings, Spot, Style, World,
+    Settings, Spot, Style, Supply, World,
 };
 use glam::Vec3;
 use parking_lot::{Condvar, Mutex, MutexGuard, RwLock};
@@ -23,12 +23,13 @@ use pulsar_liquids::Solid;
 use pulsar_scenedb::Entity;
 
 use crate::globes::Globes;
-use crate::ground::{Ground, Source};
+use crate::ground::{Change, Ground, Source};
 use crate::hulls::hull;
 use crate::kept::{self, Part, State};
-use crate::liquids::Squares;
+use crate::liquids::{Sea, Squares};
 use crate::online::{Follower, Heard, Teller};
 use crate::picture::{Painter, Picture};
+use crate::seas::Shores;
 
 /// Events kept for a game that does not collect them.
 const MOST_EVENTS: usize = 10_000;
@@ -110,9 +111,13 @@ pub enum Point {
 
 enum Placed {
     Body(BodyId),
+    /// A lake that is not the world's yet.
+    Lake(Shores),
     Port(PortId),
     Container(ContainerId),
-    Sensor { under: bool },
+    Sensor {
+        under: bool,
+    },
 }
 
 /// What a component can be asked without waiting for the fluid world.
@@ -213,7 +218,8 @@ pub(crate) fn is_same<'a>(a: &BodySpec, b: &BodySpec, ball: impl FnOnce(BallId) 
         ) => {
             // The ways are of unit length: what they reach is metres.
             let far = ball(*on).map_or(1.0, |ball| ball.radius);
-            let long = half[0].max(half[1]);
+            // All the way round is no farther than round.
+            let long = half[0].max(half[1]).min(far * std::f64::consts::PI);
             let reach = |way: &[f64; 3], metres: f64| way.map(|part| part * metres);
             on == other
                 && all_near(&reach(middle, far), &reach(there, far))
@@ -222,7 +228,7 @@ pub(crate) fn is_same<'a>(a: &BodySpec, b: &BodySpec, ball: impl FnOnce(BallId) 
         }
         _ => false,
     };
-    (a.fluid, a.endless) == (b.fluid, b.endless) && same_area && all_near(&[a.bottom, a.level], &[b.bottom, b.level])
+    (a.fluid, a.supply) == (b.fluid, b.supply) && same_area && all_near(&[a.bottom, a.level], &[b.bottom, b.level])
 }
 
 impl Simulation {
@@ -242,8 +248,15 @@ impl Simulation {
         if sources.is_some() || globes.is_some() {
             self.ground.set(sources, globes);
         }
-        for area in self.ground.changes(self.world.settings().cell) {
-            self.world.terrain_changed(&area, &self.ground);
+        let dug = self.ground.changes(self.world.settings().cell);
+        if !dug.is_empty() {
+            self.look_at_shores_again();
+        }
+        for Change { area, heights } in dug {
+            match heights {
+                Some(heights) => self.world.dug(&area, heights, &self.ground),
+                None => self.world.terrain_changed(&area, &self.ground),
+            }
         }
         if changes.is_empty() {
             return;
@@ -309,7 +322,7 @@ impl Simulation {
             Some((_, _, Placed::Body(body))) => drop(self.world.remove_body(body)),
             Some((_, _, Placed::Port(port))) => self.world.remove_port(port),
             Some((_, _, Placed::Container(container))) => drop(self.world.remove_container(container)),
-            Some((_, _, Placed::Sensor { .. })) | None => {}
+            Some((_, _, Placed::Sensor { .. } | Placed::Lake(_))) | None => {}
         }
         if let Some(thing) = thing {
             self.place(id, thing, None);
@@ -323,11 +336,13 @@ impl Simulation {
             Thing::Body(spec) => {
                 let ball = |ball| self.world.ball(ball);
                 let is_its = |id: &BodyId| self.world.spec(*id).is_some_and(|saved| is_same(saved, spec, ball));
-                let body = match self.unclaimed.iter().position(is_its) {
-                    Some(saved) => self.unclaimed.swap_remove(saved),
-                    None => self.world.add_body(spec.clone(), &self.ground),
-                };
-                Placed::Body(body)
+                match self.unclaimed.iter().position(is_its) {
+                    Some(saved) => Placed::Body(self.unclaimed.swap_remove(saved)),
+                    None => match Shores::of(spec, &self.world) {
+                        Some(shores) => Placed::Lake(shores),
+                        None => Placed::Body(self.world.add_body(spec.clone(), &self.ground)),
+                    },
+                }
             }
             // `connect` opens it.
             Thing::Port { .. } => {
@@ -349,6 +364,42 @@ impl Simulation {
             Thing::Sensor { .. } => Placed::Sensor { under: false },
         };
         self.things.insert(id.bits(), (id, thing, placed));
+    }
+
+    /// Takes over the lakes that turn out to stay where they are.
+    fn take_lakes(&mut self) {
+        for (_, thing, placed) in self.things.values_mut() {
+            if let (Thing::Body(spec), Placed::Lake(shores)) = (thing, &mut *placed)
+                && shores.look(spec, &self.world, &self.ground)
+            {
+                *placed = Placed::Body(self.world.add_body(spec.clone(), &self.ground));
+            }
+        }
+    }
+
+    /// The ground is another: it may hold those that it did not.
+    fn look_at_shores_again(&mut self) {
+        for (_, thing, placed) in self.things.values_mut() {
+            if let (Thing::Body(spec), Placed::Lake(shores @ Shores::Open)) = (thing, &mut *placed)
+                && let Some(anew) = Shores::of(spec, &self.world)
+            {
+                *shores = anew;
+            }
+        }
+    }
+
+    /// Takes over the lakes that the server says it has.
+    fn take_lakes_of(&mut self, heard: &[Heard]) {
+        let bodies: Vec<&BodySpec> = heard.iter().filter_map(Heard::spec).collect();
+        for (_, thing, placed) in self.things.values_mut() {
+            if let (Thing::Body(spec), Placed::Lake(_)) = (thing, &*placed)
+                && bodies
+                    .iter()
+                    .any(|body| is_same(body, spec, |ball| self.world.ball(ball)))
+            {
+                *placed = Placed::Body(self.world.add_body(spec.clone(), &self.ground));
+            }
+        }
     }
 
     /// Points every port at the containers there are now.
@@ -398,6 +449,7 @@ impl Simulation {
     /// A step of `seconds`, with room for what stands in the fluid. How deep
     /// that is follows the fluid, so it is measured again for each.
     fn step(&mut self, seconds: f64) {
+        self.take_lakes();
         self.world.displace(&self.hulls, &self.ground);
         self.world.advance(seconds, &self.ground);
         self.follower.look(&mut self.world, &self.ground);
@@ -412,6 +464,7 @@ impl Simulation {
                 self.world.fill_container(*container, holds.clone());
             }
         }
+        self.take_lakes_of(&heard);
         self.follower.hear(&mut self.world, &self.ground, heard);
     }
 
@@ -458,6 +511,32 @@ impl Simulation {
     /// changed.
     pub(crate) fn parts(&self, before: &BTreeMap<Part, State>) -> BTreeMap<Part, State> {
         kept::parts(&self.world, self.rebuilt, before)
+    }
+
+    /// The seas in the world.
+    fn seas(&self) -> impl Iterator<Item = Sea> {
+        self.things
+            .values()
+            .filter_map(|(object, thing, placed)| match (thing, placed) {
+                (Thing::Body(spec), Placed::Body(_)) if spec.supply == Supply::Sea => Some(Sea {
+                    object: *object,
+                    area: spec.area,
+                    level: spec.level,
+                }),
+                _ => None,
+            })
+    }
+
+    /// The object of each sea.
+    fn sea_objects(&self) -> HashMap<BodyId, Entity> {
+        let bodies = self
+            .things
+            .values()
+            .filter_map(|(object, thing, placed)| match (thing, placed) {
+                (Thing::Body(spec), Placed::Body(body)) if spec.supply == Supply::Sea => Some((*body, *object)),
+                _ => None,
+            });
+        bodies.collect()
     }
 
     /// Tells what containers hold and sensors see.
@@ -743,7 +822,12 @@ impl Shared {
     fn survey(&self) {
         let now = {
             let simulation = self.simulation.lock();
-            self.squares.read().since(simulation.rebuilt, &simulation.world)
+            let squares = self.squares.read();
+            if simulation.failures >= MOST_FAILURES {
+                Some(Squares::default())
+            } else {
+                squares.since(simulation.rebuilt, &simulation.world, simulation.seas())
+            }
         };
         if let Some(now) = now {
             *self.squares.write() = now;
@@ -788,7 +872,10 @@ impl Shared {
     /// Makes the surface as it is `now`, in game time.
     fn paint(&self, now: f64) {
         if let Some(picture) = self
-            .with(|simulation| simulation.painter.paint(&simulation.world, now))
+            .with(|simulation| {
+                let seas = simulation.sea_objects();
+                simulation.painter.paint(&simulation.world, &seas, now)
+            })
             .flatten()
         {
             *self.picture.lock() = Some(picture);
@@ -860,5 +947,61 @@ pub fn run(shared: &Shared, draws: bool, ctx: &TaskContext) {
         *shared.done.lock() = frames;
         shared.finished.notify_all();
         ctx.tick(started.elapsed());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// One that is not would be made again every frame.
+    #[test]
+    fn a_sea_is_the_same_as_itself() {
+        let id = BallId(3);
+        let ball = Ball::new(1000.0, 9.81, Settings::default().cell);
+        for area in [Area::PLANE, Area::whole(id)] {
+            let sea = BodySpec {
+                fluid: FluidId(0),
+                area,
+                bottom: -100.0,
+                level: 0.0,
+                supply: Supply::Sea,
+            };
+            let higher = BodySpec {
+                level: 0.1,
+                ..sea.clone()
+            };
+            assert!(is_same(&sea, &sea.clone(), |_| Some(&ball)));
+            assert!(!is_same(&sea, &higher, |_| Some(&ball)));
+        }
+    }
+
+    /// A player who joins after its shore was dug away finds it open.
+    #[test]
+    fn a_lake_that_the_server_has_is_here_too() {
+        let lake = BodySpec {
+            fluid: FluidId(0),
+            area: Area::Flat {
+                min: [-10.0; 2],
+                max: [10.0; 2],
+            },
+            bottom: -5.0,
+            level: 0.0,
+            supply: Supply::Sea,
+        };
+        let mut simulation = Simulation::default();
+        let object = pulsar_scenedb::World::new().spawn();
+        simulation.change(object, Some(Thing::Body(lake.clone())));
+        for _ in 0..30 {
+            simulation.step(1.0 / 30.0);
+        }
+        assert_eq!(simulation.seas().count(), 0, "no ground holds it");
+
+        let mut server = new_world();
+        let id = server.add_body(lake, &Ground::default());
+        let standing = server.stands(id);
+        simulation.hear(vec![Heard::Fluid, Heard::Body(id, standing)]);
+        assert_eq!(simulation.seas().count(), 1);
+        assert_eq!(simulation.world.bodies().count(), 1);
     }
 }

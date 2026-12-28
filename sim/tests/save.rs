@@ -38,7 +38,7 @@ fn what_nobody_touched_is_not_saved() {
     let mut world = world(Settings::default());
     world.add_body(pool(WATER, [0.0, 0.0], [120.0, 200.0], 0.0), &ground);
     let sea = BodySpec {
-        endless: true,
+        supply: Supply::Endless,
         ..pool(WATER, [200.0, 0.0], [400.0, 200.0], 0.0)
     };
     world.add_body(sea, &HeightField(|_, _| -9.0));
@@ -230,7 +230,7 @@ fn an_endless_sea_keeps_only_where_it_was_changed() {
     });
     let mut world = world(Settings::default());
     let sea = BodySpec {
-        endless: true,
+        supply: Supply::Endless,
         ..pool(WATER, [0.0, 0.0], [288.0, 640.0], 0.0)
     };
     world.add_body(sea, &ground);
@@ -245,9 +245,7 @@ fn an_endless_sea_keeps_only_where_it_was_changed() {
     settle(&mut world, &ground, 60_000);
     let saved = world.saved();
     println!("{} of {} squares", saved.squares.len(), world.stats().squares_at_rest);
-    // The channel is in 6. A few that settled a hair off the sea's level are
-    // bodies of their own.
-    assert!((6..20).contains(&saved.squares.len()), "{}", saved.squares.len());
+    assert_eq!(saved.squares.len(), 3, "the channel is in 3");
     let mut other = again(&world, &ground);
     settle(&mut other, &ground, 60_000);
     assert!((surface(&other, 300.0, 105.0, 0.0)).abs() < 0.01);

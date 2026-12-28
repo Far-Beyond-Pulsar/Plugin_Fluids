@@ -53,7 +53,7 @@ pub fn pool(fluid: FluidId, min: [f64; 2], max: [f64; 2], level: f64) -> BodySpe
         area: Area::Flat { min, max },
         bottom: -1000.0,
         level,
-        endless: false,
+        supply: Supply::Own,
     }
 }
 

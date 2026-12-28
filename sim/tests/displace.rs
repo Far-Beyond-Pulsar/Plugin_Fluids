@@ -98,6 +98,62 @@ fn a_solid_that_moves_pushes_a_wave_ahead_and_leaves_a_trough() {
     assert_exact(&world);
 }
 
+/// The water a boat 3 m long and half a metre deep goes through at `speed`,
+/// m/s, for 24 m: how white it is at most in its track, and far from it.
+fn whitened_at(speed: f64) -> [f32; 2] {
+    let ground = Ground(|x, y| {
+        let inside = (0.0..48.0).contains(&x) && (0.0..32.0).contains(&y);
+        if inside { open(0.0) } else { Vec::new() }
+    });
+    let mut world = world(Settings::default());
+    world.add_body(pool(WATER, [0.0, 0.0], [48.0, 32.0], 2.0), &ground);
+    let cell = world.settings().cell.metres();
+    let mut stern = 8.0;
+    while stern < 32.0 {
+        let covered = |i: i32| {
+            let [from, to] = [i, i + 1].map(|i| f64::from(i) * cell);
+            (to.min(stern + 3.0) - from.max(stern)).max(0.0) / cell
+        };
+        let columns = (0..(48.0 / cell) as i32)
+            .filter(|&i| covered(i) > 0.0)
+            .flat_map(|i| [31, 32].map(|j| ([i, j], covered(i))))
+            .map(|(cell, share)| HullColumn {
+                cell: cell.into(),
+                bottom: 1.5,
+                top: 4.0,
+                share: share as f32,
+            })
+            .collect();
+        world.displace(&[Hull { columns }], &ground);
+        world.step(&ground);
+        stern += speed / 30.0;
+    }
+    assert_exact(&world);
+    let frame = Frame::over([0.0; 3]);
+    let patches = |key| world.patches(key, &frame, Style::Smooth);
+    let vertices: Vec<Vertex> = world
+        .squares_in_use()
+        .flat_map(patches)
+        .flat_map(|patch| patch.vertices)
+        .collect();
+    let within = |rows: std::ops::Range<f64>| {
+        let there = vertices.iter().filter(|vertex| {
+            let [x, y] = [0, 1].map(|axis| f64::from(vertex.at[axis]));
+            (24.0..32.0).contains(&x) && rows.contains(&y)
+        });
+        there.map(|vertex| vertex.foam).fold(0.0, f32::max)
+    };
+    [within(14.0..18.0), within(26.0..32.0)]
+}
+
+#[test]
+fn a_fast_boat_leaves_white_water_and_a_slow_one_does_not() {
+    let [[fast, beside], [slow, _]] = [12.0, 0.5].map(whitened_at);
+    println!("{fast} at 12 m/s, {beside} beside it, {slow} at half a metre a second");
+    assert!(fast > 0.5 && beside < 0.05, "{fast}, {beside} beside it");
+    assert!(slow < 0.15, "{slow}");
+}
+
 #[test]
 fn a_solid_at_rest_lets_the_fluid_sleep_and_dry_ones_cost_nothing() {
     let ground = Ground(tank);

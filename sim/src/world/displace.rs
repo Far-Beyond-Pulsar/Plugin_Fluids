@@ -50,6 +50,7 @@ impl World {
         }
         let mut stands: Vec<(Cell, i32, i32)> = Vec::new();
         for hull in hulls {
+            self.look_under(hull, terrain);
             self.measure(hull, &mut stands);
         }
         let mut sunk: HashMap<(u32, usize), Box<Ints>> = HashMap::new();
@@ -150,21 +151,26 @@ impl World {
         Some(sheet.floor[at(i, j)])
     }
 
-    /// Gives a sheet its solids, and wakes its tile if they moved.
+    /// Gives a sheet its solids, and wakes its tile if they moved. Water falls
+    /// into the hole one leaves behind: white after a fast one, and hardly for
+    /// one that drifts, whose hole fills as it goes.
     fn sink(&mut self, slot: u32, sheet: usize, depths: Option<Box<Ints>>) {
         let wake = self.limits.wake as u32;
         let tile = self.tile_mut(slot);
         let own: &mut Sheet = &mut tile.sheets[sheet];
-        let was = |cell: usize| own.sunk(cell);
-        let moved = match &depths {
-            Some(depths) => (0..CELLS).any(|cell| depths[cell].abs_diff(was(cell)) > wake),
-            None => (0..CELLS).any(|cell| was(cell) as u32 > wake),
-        };
+        let left = |cell: usize| own.sunk(cell) - depths.as_ref().map_or(0, |depths| depths[cell]);
+        let left: [i32; CELLS] = std::array::from_fn(left);
+        let moved = left.iter().any(|left| left.unsigned_abs() > wake);
         if moved || tile.awake || depths.is_none() {
             tile.sheets[sheet].sunk = depths;
         }
         if moved {
             self.wake(slot);
+            let landed = &mut self.tile_mut(slot).sheets[sheet].flow_mut().landed;
+            for (landed, left) in landed.iter_mut().zip(left) {
+                let hole = left.max(0) as f32;
+                *landed += 0.5 * hole * hole;
+            }
         }
     }
 }

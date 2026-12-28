@@ -364,6 +364,17 @@ pub(crate) enum Heard {
     Container(Entity, Contents),
 }
 
+impl Heard {
+    /// The body it is of, or that a square is part of.
+    pub fn spec(&self) -> Option<&BodySpec> {
+        match self {
+            Self::Body(_, standing) => Some(&standing.as_ref()?.spec),
+            Self::Square(_, square) => Some(&square.as_ref()?.body.as_ref()?.1.spec),
+            _ => None,
+        }
+    }
+}
+
 /// Reads a message. `Ok(None)`: what it is of is not here yet.
 fn read(scene: &World, key: u64, piece: &[u8]) -> Result<Option<Heard>, String> {
     let unreadable = || "unreadable".to_string();
@@ -603,7 +614,7 @@ impl Follower {
 mod tests {
     use std::cell::Cell;
 
-    use fluids_sim::{Area, CellSize, HeightField, Land};
+    use fluids_sim::{Area, CellSize, HeightField, Land, Supply};
 
     use super::*;
 
@@ -630,7 +641,7 @@ mod tests {
             },
             bottom: -10.0,
             level: 4.0,
-            endless: false,
+            supply: Supply::Own,
         };
         world.add_body(spec, ground);
         world

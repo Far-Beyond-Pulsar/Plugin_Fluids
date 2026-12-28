@@ -20,7 +20,7 @@ use super::World;
 use crate::area::Area;
 use crate::body::Rest;
 use crate::fluid::FluidId;
-use crate::grid::{Frame, Grid, Joint, Lie};
+use crate::grid::{Cell, Frame, Grid, Joint, Lie, Spot};
 use crate::kernel::{CELLS, FALL, Floats, GRAVITY, Ints, N, STRIDE, at};
 use crate::tile::{Around, Edge, LinkEnd, NONE, Tile, TileKey};
 use crate::units::{SOLID, depth, metres};
@@ -102,6 +102,14 @@ pub struct Footprint {
 }
 
 impl Footprint {
+    /// Whether an area may be within `reach` metres of a place on its ground.
+    pub fn is_by(&self, area: &Area, spot: Spot, reach: f64) -> bool {
+        let cell = self.grid.cell.metres();
+        let [x, y] = [0, 1].map(|axis| (spot.at[axis] / cell).floor() as i32);
+        let key = TileKey::of(Cell { land: spot.land, x, y });
+        self.grid.may_meet(area, (reach / cell).ceil() as i32)(key)
+    }
+
     /// Whether there may be fluid in an area: a square of it that touches the
     /// area has some.
     pub fn is_in(&self, area: &Area) -> bool {
@@ -172,7 +180,8 @@ impl World {
     }
 
     /// The surface in a square, as it is in `frame`. On a ball that is one of
-    /// a square nearby ([`Self::frame`]).
+    /// a square nearby ([`Self::frame`]). That of a sea is not in it
+    /// ([`Self::changes`]).
     pub fn patches(&self, key: TileKey, frame: &Frame, style: Style) -> Vec<Patch> {
         // A dry layer too: it draws the shores of the squares after it.
         let layers: Vec<_> = match self.by_key.get(&key) {
@@ -446,6 +455,13 @@ impl World {
     fn patch(&self, key: TileKey, layer: Layer<'_>, frame: &Frame) -> Patch {
         let view = self.view(key, layer);
         let mut mesh = self.mesh(key, layer, frame);
+        let of_sea = self.of_sea(key, layer, &view);
+        // Quads whose fluid is a sea's at every corner that has any.
+        let seas: [u64; N + 1] = std::array::from_fn(|j| {
+            let own = |row: usize| view.wet[row] & !of_sea[row];
+            let either = own(j) | own(j + 1);
+            !(either | either >> 1)
+        });
         let wet: u32 = view.wet.iter().map(|row| row.count_ones()).sum();
         let level: u32 = view.level.iter().map(|row| row.count_ones()).sum();
         mesh.patch.vertices.reserve((wet - level) as usize);
@@ -457,15 +473,21 @@ impl World {
         let mut apart = [0u64; N + 1];
         for (&[j, i], across) in &mouths {
             apart[j] |= 1 << i;
+            // The sea into another layer, unless it falls there.
+            let falls = |to: &Column| corners(i, j).iter().any(|&from| mesh.falls(view.column(from), *to));
+            if seas[j] >> i & 1 == 1 && !across.iter().flatten().any(falls) {
+                continue;
+            }
             mesh.parts(&view, i, j, across);
         }
-        let level = quads_within(&view.level);
+        let mut level = quads_within(&view.level);
+        level.iter_mut().zip(&seas).for_each(|(quads, seas)| *quads &= !seas);
         let mut left = level;
         let wet = quads_within(&view.wet);
         for j in 0..=N {
             let either = view.wet[j] | view.wet[j + 1];
             let mut any = (either | either >> 1) & QUADS;
-            any &= !(level[j] | apart[j]);
+            any &= !(level[j] | apart[j] | seas[j]);
             while left[j] != 0 {
                 let i = left[j].trailing_zeros() as usize;
                 mesh.level(&view, [i, j], largest(&mut left, i, j, mesh.widest));
@@ -792,7 +814,7 @@ impl Point {
         Self { depth, ..self }
     }
 
-    fn mean(points: impl Iterator<Item = Self>) -> Option<Self> {
+    pub(super) fn mean(points: impl Iterator<Item = Self>) -> Option<Self> {
         let (mut sums, mut flow, mut foam, mut count) = ([0i64; 3], [0.0; 2], 0.0, 0);
         for point in points {
             for (sum, part) in sums.iter_mut().zip([point.height, point.depth, point.rise]) {
