@@ -14,8 +14,8 @@ use std::time::{Duration, Instant};
 
 use editor_task_queue::TaskContext;
 use fluids_sim::{
-    Amount, Area, Ball, BallId, BodyId, BodySpec, ContainerId, Contents, End, FluidId, Hull, Place, PortId, Saved,
-    Settings, Spot, Style, Supply, World,
+    AirSample, Amount, Area, Ball, BallId, Block, BodyId, BodySpec, ContainerId, Contents, End, Filled, FluidId, Hull,
+    Place, PortId, Saved, Settings, Spot, Style, Supply, World,
 };
 use glam::Vec3;
 use parking_lot::{Condvar, Mutex, MutexGuard, RwLock};
@@ -45,6 +45,14 @@ const PATIENCE: Duration = Duration::from_micros(300);
 /// Failures after which the fluid stays still.
 const MOST_FAILURES: u32 = 3;
 
+/// Metres around what gives gas in which it is known where doors are before
+/// there is any.
+const NEAR: f64 = 8.0;
+/// Steps between two looks at the doors.
+const DOORS_EVERY: u64 = 3;
+/// Steps between two times a flame lights what burns.
+const LIGHT_EVERY: u64 = 10;
+
 /// What a component puts in the fluid world.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Thing {
@@ -66,6 +74,17 @@ pub enum Thing {
         owner: Entity,
         at: Spot,
     },
+    /// Gas that is there when play begins, between two heights.
+    Gas {
+        gas: FluidId,
+        area: Area,
+        heights: [f64; 2],
+    },
+    /// It lights what burns there.
+    Flame {
+        at: Spot,
+        radius: f64,
+    },
 }
 
 impl Thing {
@@ -76,7 +95,10 @@ impl Thing {
         let at = |a: Place, b: Place| near(a.at, b.at) && a.radius == b.radius;
         let same_end = |a: &Point, b: &Point| match (a, b) {
             (Point::Ground(a), Point::Ground(b)) => at(*a, *b),
-            (Point::Object(a, place), Point::Object(b, other)) => a == b && at(*place, *other),
+            (Point::Air(a, gas), Point::Air(b, other)) => at(*a, *b) && gas == other,
+            (Point::Object(a, place, gas), Point::Object(b, there, other)) => {
+                a == b && at(*place, *there) && gas == other
+            }
             _ => a == b,
         };
         match (self, other) {
@@ -90,6 +112,7 @@ impl Thing {
                 },
             ) => same_end(from, a) && same_end(to, b) && rate == other,
             (Self::Sensor { owner, at }, Self::Sensor { owner: other, at: b }) => owner == other && near(*at, *b),
+            (Self::Flame { at, radius }, Self::Flame { at: b, radius: other }) => near(*at, *b) && radius == other,
             _ => self == other,
         }
     }
@@ -101,8 +124,11 @@ pub enum Point {
     /// Outside the world, where there is no end of this fluid.
     Outside(FluidId),
     Ground(Place),
-    /// The container on an object, or the ground there when it has none.
-    Object(Entity, Place),
+    /// The air there: what is taken from it is this gas, or any.
+    Air(Place, Option<FluidId>),
+    /// The container on an object, or when it has none the ground there, or
+    /// the air for one of these gases.
+    Object(Entity, Place, Option<Option<FluidId>>),
     /// A container component.
     Container(Entity),
     /// The container on an object.
@@ -118,6 +144,11 @@ enum Placed {
     Sensor {
         under: bool,
     },
+    Gas {
+        /// It is not in the air yet.
+        due: bool,
+    },
+    Flame,
 }
 
 /// What a component can be asked without waiting for the fluid world.
@@ -127,8 +158,9 @@ pub enum Reading {
         capacity: Amount,
         contents: Contents,
     },
-    /// What is in the column at the sensor.
-    Sensor(Option<Felt>),
+    /// What is in the column at the sensor, and in the air there if any gas is
+    /// near.
+    Sensor(Option<Felt>, Option<AirSample>),
 }
 
 /// The fluid at a point.
@@ -159,8 +191,13 @@ pub struct Simulation {
     /// Bodies that came back with a saved game, until their components claim
     /// them.
     unclaimed: Vec<BodyId>,
+    /// It is a saved world, and the components of the level are being placed:
+    /// the air has the gas they begin with.
+    came_back: bool,
     /// What floats or stands in the fluid.
     hulls: Vec<Hull>,
+    /// Metres a second along the plane's two axes.
+    wind: [f32; 2],
     painter: Painter,
     /// A step failed halfway: the world is made again before the next.
     broken: bool,
@@ -179,7 +216,9 @@ impl Default for Simulation {
             things: BTreeMap::new(),
             containers: HashMap::new(),
             unclaimed: Vec::new(),
+            came_back: false,
             hulls: Vec::new(),
+            wind: [0.0; 2],
             painter: Painter::default(),
             broken: false,
             rebuilt: 0,
@@ -312,7 +351,10 @@ impl Simulation {
                 return;
             }
             (Some((_, old @ Thing::Sensor { .. }, _)), Some(Thing::Sensor { .. }))
-            | (Some((_, old @ Thing::Port { .. }, _)), Some(Thing::Port { .. })) => {
+            | (Some((_, old @ Thing::Port { .. }, _)), Some(Thing::Port { .. }))
+            // Gas that is out stays out: none comes with a move.
+            | (Some((_, old @ Thing::Gas { .. }, _)), Some(Thing::Gas { .. }))
+            | (Some((_, old @ Thing::Flame { .. }, _)), Some(Thing::Flame { .. })) => {
                 *old = thing.expect("matched above");
                 return;
             }
@@ -322,7 +364,7 @@ impl Simulation {
             Some((_, _, Placed::Body(body))) => drop(self.world.remove_body(body)),
             Some((_, _, Placed::Port(port))) => self.world.remove_port(port),
             Some((_, _, Placed::Container(container))) => drop(self.world.remove_container(container)),
-            Some((_, _, Placed::Sensor { .. } | Placed::Lake(_))) | None => {}
+            Some((_, _, Placed::Sensor { .. } | Placed::Lake(_) | Placed::Gas { .. } | Placed::Flame)) | None => {}
         }
         if let Some(thing) = thing {
             self.place(id, thing, None);
@@ -362,6 +404,8 @@ impl Simulation {
                 Placed::Container(container)
             }
             Thing::Sensor { .. } => Placed::Sensor { under: false },
+            Thing::Gas { .. } => Placed::Gas { due: !self.came_back },
+            Thing::Flame { .. } => Placed::Flame,
         };
         self.things.insert(id.bits(), (id, thing, placed));
     }
@@ -373,6 +417,72 @@ impl Simulation {
                 && shores.look(spec, &self.world, &self.ground)
             {
                 *placed = Placed::Body(self.world.add_body(spec.clone(), &self.ground));
+            }
+        }
+    }
+
+    /// Lets out the gas that the level begins with, where the ground is known.
+    fn let_gas_out(&mut self) {
+        for (_, thing, placed) in self.things.values_mut() {
+            let (Thing::Gas { gas, area, heights }, Placed::Gas { due }) = (thing, placed) else {
+                continue;
+            };
+            // Walls may still be loading: without them it would be all over.
+            if !*due || !self.ground.is_under(area, self.world.settings().cell) {
+                continue;
+            }
+            match self.world.fill_air(area, *heights, *gas, &self.ground) {
+                Filled::NotYet => {}
+                Filled::With(_) => *due = false,
+                Filled::TooLarge => {
+                    *due = false;
+                    tracing::warn!(
+                        "a body of {} is too large to be one: gas is for rooms and streets",
+                        crate::fluids::name(*gas)
+                    );
+                }
+            }
+        }
+    }
+
+    /// What moves and is solid where gas is, or may soon be.
+    fn look_at_doors(&mut self) {
+        // As often as the air moves.
+        if !self.world.steps_taken().is_multiple_of(DOORS_EVERY) {
+            return;
+        }
+        let mut blocks: Vec<Block> = self.world.air().map(|brick| brick.block()).collect();
+        let near = |place: Spot| Block {
+            land: place.land,
+            min: place.at.map(|along| along - NEAR),
+            max: place.at.map(|along| along + NEAR),
+        };
+        for (_, thing, _) in self.things.values() {
+            match thing {
+                Thing::Port {
+                    to: Point::Air(place, _) | Point::Object(_, place, Some(_)),
+                    ..
+                } => {
+                    blocks.push(near(place.at));
+                }
+                Thing::Flame { at, .. } => blocks.push(near(*at)),
+                _ => {}
+            }
+        }
+        let doors = self.ground.doors(blocks);
+        self.world.set_doors(doors, &self.ground);
+    }
+
+    /// Lights what burns at the level's flames.
+    fn light(&mut self) {
+        if !self.world.steps_taken().is_multiple_of(LIGHT_EVERY) {
+            return;
+        }
+        for (_, thing, _) in self.things.values() {
+            if let Thing::Flame { at, radius } = thing
+                && *radius >= 0.0
+            {
+                self.world.ignite(*at, *radius, &self.ground);
             }
         }
     }
@@ -434,9 +544,11 @@ impl Simulation {
         Some(match point {
             Point::Outside(fluid) => End::Outside(fluid),
             Point::Ground(place) => End::Place(place),
-            Point::Object(owner, place) => match self.containers.get(&owner) {
-                Some(container) => End::Container(*container),
-                None => End::Place(place),
+            Point::Air(place, gas) => End::Air(place, gas),
+            Point::Object(owner, place, gas) => match (self.containers.get(&owner), gas) {
+                (Some(container), _) => End::Container(*container),
+                (None, Some(gas)) => End::Air(place, gas),
+                (None, None) => End::Place(place),
             },
             Point::ContainerOf(owner) => End::Container(*self.containers.get(&owner)?),
             Point::Container(id) => match self.things.get(&id.bits())?.2 {
@@ -450,6 +562,9 @@ impl Simulation {
     /// that is follows the fluid, so it is measured again for each.
     fn step(&mut self, seconds: f64) {
         self.take_lakes();
+        self.let_gas_out();
+        self.look_at_doors();
+        self.light();
         self.world.displace(&self.hulls, &self.ground);
         self.world.advance(seconds, &self.ground);
         self.follower.look(&mut self.world, &self.ground);
@@ -473,6 +588,8 @@ impl Simulation {
     fn rebuild(&mut self, saved: Option<Saved>) {
         let old = std::mem::replace(&mut self.world, new_world());
         self.unclaimed.clear();
+        self.came_back = saved.is_some();
+        self.world.set_wind(self.wind);
         if let Some(saved) = saved {
             let ids = self.world.restore(saved, &self.ground).into_values();
             // They claim theirs in the order they were made in.
@@ -497,6 +614,7 @@ impl Simulation {
 
     /// Lets go of what was saved and is of nothing in the level.
     fn all_placed(&mut self) {
+        self.came_back = false;
         for body in std::mem::take(&mut self.unclaimed) {
             self.world.remove_body(body);
         }
@@ -580,7 +698,7 @@ impl Simulation {
                             submerged: now,
                         });
                     }
-                    Reading::Sensor(felt)
+                    Reading::Sensor(felt, self.world.air_at(*at))
                 }
                 _ => continue,
             };
@@ -600,6 +718,7 @@ struct Inbox {
     sources: Option<Vec<Source>>,
     globes: Option<Arc<Globes>>,
     solids: Option<Vec<Solid>>,
+    wind: Option<Vec3>,
     /// What the server said.
     heard: Vec<Heard>,
     /// Game time not simulated yet, in seconds.
@@ -681,6 +800,11 @@ impl Shared {
         self.inbox.lock().solids = Some(solids);
     }
 
+    /// The level's wind from now on, metres a second.
+    pub fn set_wind(&self, wind: Vec3) {
+        self.inbox.lock().wind = Some(wind);
+    }
+
     /// `seconds` of game time went by. Returns what it is now.
     pub fn frame(&self, seconds: f64) -> f64 {
         let mut inbox = self.inbox.lock();
@@ -714,7 +838,7 @@ impl Shared {
         if simulation.failures >= MOST_FAILURES {
             return None;
         }
-        let (saved, all_placed, changes, sources, globes, solids, heard) = {
+        let (saved, all_placed, changes, sources, globes, solids, wind, heard) = {
             let mut inbox = self.inbox.lock();
             (
                 inbox.saved.take(),
@@ -723,6 +847,7 @@ impl Shared {
                 inbox.sources.take(),
                 inbox.globes.take(),
                 inbox.solids.take(),
+                inbox.wind.take(),
                 std::mem::take(&mut inbox.heard),
             )
         };
@@ -736,6 +861,11 @@ impl Shared {
             }
             if !heard.is_empty() {
                 simulation.hear(heard);
+            }
+            if let Some(wind) = wind {
+                let wind = [wind.x, wind.z];
+                simulation.wind = wind;
+                simulation.world.set_wind(wind);
             }
             if let Some(solids) = solids {
                 let cell = simulation.world.settings().cell.metres();
@@ -810,7 +940,7 @@ impl Shared {
     pub(crate) fn contents(&self, id: Entity) -> Option<Contents> {
         match self.readings.lock().get(&id)? {
             Reading::Container { contents, .. } => Some(contents.clone()),
-            Reading::Sensor(_) => None,
+            Reading::Sensor(..) => None,
         }
     }
 
@@ -837,16 +967,32 @@ impl Shared {
     /// Moves up to `amount` and returns what moved. An error when an end is
     /// not there, and on a player's machine: the server moves fluid.
     pub fn transfer(&self, from: Point, to: Point, amount: Amount) -> Result<Contents, String> {
-        if self.follows.load(Ordering::Relaxed) {
-            return Err("only the server moves fluid: do it in an event that runs on the server".into());
-        }
-        self.with(|simulation| {
+        self.act(|simulation| {
             let missing = || "there is no fluid container there".to_string();
             let from = simulation.end(from).ok_or_else(missing)?;
             let to = simulation.end(to).ok_or_else(missing)?;
             Ok(simulation.world.transfer(from, to, amount, &simulation.ground))
-        })
-        .unwrap_or_else(|| Err("the fluid simulation is not running".into()))
+        })?
+    }
+
+    /// Lights what burns within `radius` metres of a point. Whether anything
+    /// did.
+    pub fn ignite(&self, at: Spot, radius: f64) -> Result<bool, String> {
+        self.act(|simulation| simulation.world.ignite(at, radius, &simulation.ground))
+    }
+
+    /// Puts out what burns there.
+    pub fn put_out(&self, at: Spot, radius: f64) -> Result<(), String> {
+        self.act(|simulation| simulation.world.put_out(at, radius))
+    }
+
+    /// What a script does to the fluid world: on the server.
+    fn act<R>(&self, work: impl FnOnce(&mut Simulation) -> R) -> Result<R, String> {
+        if self.follows.load(Ordering::Relaxed) {
+            return Err("only the server moves fluid: do it in an event that runs on the server".into());
+        }
+        self.with(work)
+            .ok_or_else(|| "the fluid simulation is not running".into())
     }
 
     /// What a container holds or a sensor sees.

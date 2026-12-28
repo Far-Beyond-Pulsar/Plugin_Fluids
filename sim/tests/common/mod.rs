@@ -5,6 +5,12 @@ use fluids_sim::*;
 
 pub const WATER: FluidId = FluidId(0);
 pub const OIL: FluidId = FluidId(1);
+/// Warm, and as heavy as air once it is not.
+pub const SMOKE: FluidId = FluidId(2);
+/// Heavier than air.
+pub const POISON: FluidId = FluidId(3);
+/// Lighter than air, and it burns.
+pub const METHANE: FluidId = FluidId(4);
 
 pub fn fluids() -> Fluids {
     let oil = Fluid {
@@ -12,8 +18,31 @@ pub fn fluids() -> Fluids {
         density: 900.0,
         viscosity: 1.0e-4,
         chezy: 40.0,
+        is_gas: false,
+        warmth: 0.0,
+        burns: Some(Burning {
+            into: SMOKE,
+            makes: 1500.0,
+            rate: 1.0e-4,
+            spreads: 0.3,
+        }),
     };
-    Fluids::new(vec![Fluid::water(), oil])
+    let methane = Fluid {
+        burns: Some(Burning {
+            into: SMOKE,
+            makes: 6.0,
+            rate: 3.0,
+            spreads: 5.0,
+        }),
+        ..Fluid::gas("methane", 0.67, 0.0)
+    };
+    Fluids::new(vec![
+        Fluid::water(),
+        oil,
+        Fluid::gas("smoke", 1.2, 300.0),
+        Fluid::gas("poison", 3.0, 0.0),
+        methane,
+    ])
 }
 
 pub fn world(settings: Settings) -> World {
@@ -103,12 +132,14 @@ pub fn again(world: &World, terrain: &dyn Terrain) -> World {
         balls: Default::default(),
         bodies: Default::default(),
         squares: Default::default(),
+        bricks: Default::default(),
     };
     let kept = world.saved();
     saved.balls.clone_from(&kept.balls);
     let mut bytes = Vec::new();
     kept.bodies.values().for_each(|body| body.write(&mut bytes));
     kept.squares.values().for_each(|square| square.write(&mut bytes));
+    kept.bricks.values().for_each(|brick| brick.write(&mut bytes));
     let mut from = &bytes[..];
     for id in kept.bodies.keys() {
         saved.bodies.insert(*id, SavedBody::read(&mut from).expect("a body"));
@@ -118,7 +149,17 @@ pub fn again(world: &World, terrain: &dyn Terrain) -> World {
             .squares
             .insert(*key, SavedSquare::read(&mut from).expect("a square"));
     }
-    println!("{} squares in {} bytes", kept.squares.len(), bytes.len());
+    for key in kept.bricks.keys() {
+        saved
+            .bricks
+            .insert(*key, SavedBrick::read(*key, &mut from).expect("a brick"));
+    }
+    println!(
+        "{} squares, {} bricks in {} bytes",
+        kept.squares.len(),
+        kept.bricks.len(),
+        bytes.len()
+    );
     assert!(from.is_empty(), "{} bytes are left over", from.len());
     assert_eq!(saved, kept, "what is read is what was written");
     let mut new = World::new(world.settings().clone(), world.fluids().clone());

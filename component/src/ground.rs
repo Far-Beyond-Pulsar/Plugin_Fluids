@@ -9,7 +9,9 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use fluids_sim::{Area, Ball, Cell, CellRect, CellSize, Columns, Land, SOLID, Span, Terrain, depth, metres};
+use fluids_sim::{
+    Area, Ball, Block, Cell, CellRect, CellSize, Columns, Door, Land, Pane, SOLID, Span, Spot, Terrain, depth, metres,
+};
 use glam::DVec3;
 use pulsar_solids::round::{FACES, RoundArea};
 use pulsar_solids::{ColumnArea, PlacedSource, Region, SolidColumns, SolidSource};
@@ -62,6 +64,8 @@ pub struct Ground {
     heard: Vec<u64>,
     /// Sources came or went since the last [`Self::changes`].
     replaced: bool,
+    /// The scene said what is solid in it. Before, no wall is known.
+    is_told: bool,
 }
 
 impl Ground {
@@ -85,6 +89,7 @@ impl Ground {
         if let Some(sources) = sources {
             self.sources = sources.into_iter().map(|(_, placed)| (placed.source, 0)).collect();
             self.replaced = true;
+            self.is_told = true;
         }
         let globes = &self.globes;
         let is_globe =
@@ -118,35 +123,84 @@ impl Ground {
         changes
     }
 
-    /// A rectangle of columns on a planet.
-    fn columns_of(&self, globe: &Globe, area: CellRect, out: &mut Columns) -> bool {
+    /// A rectangle of columns on a planet, and what of them.
+    fn columns_of(&self, globe: &Globe, area: CellRect, cell: CellSize, what: What, out: &mut Columns) -> bool {
+        // Gas has narrower columns than what lies on the ground.
+        let ball = globe.ball.with_cell(cell);
         // Those past a face's side are the next face's, and a face at a time
         // is asked for.
-        let cells: Vec<Cell> = area.cells().map(|cell| globe.ball.nearest_column(cell)).collect();
+        let cells: Vec<Cell> = area.cells().map(|cell| ball.nearest_column(cell)).collect();
         let mut faces: BTreeMap<Land, Face> = BTreeMap::new();
         for cell in &cells {
             faces.entry(cell.land).or_insert_with(|| Face::at(*cell)).hold(*cell);
         }
         for face in faces.values_mut() {
-            let area = face.area(&globe.ball);
+            let area = face.area(&ball);
             let mut solids = SolidColumns::default();
             let others =
                 |(source, _): &(Arc<dyn SolidSource>, u64)| source.columns_around(&globe.place, &area, &mut solids);
-            let known = self.sources.iter().all(others) && globe.source.round_columns(&area, &mut solids);
+            let known =
+                self.is_told && self.sources.iter().all(others) && globe.source.round_columns(&area, &mut solids);
             if !known || solids.is_empty() {
                 return false;
             }
-            solids.open(area.len(), |open| {
-                face.columns.push(
-                    open.iter()
-                        .map(|span| open_span(span.map(|far| far - globe.ball.radius))),
-                );
-            });
+            if let What::Open = what {
+                let metres_of = |index: i32| f64::from(index) * ball.cell();
+                let block = Block {
+                    land: face.land,
+                    min: [metres_of(face.min[0]), metres_of(face.min[1]), -DEEP],
+                    max: [metres_of(face.max[0] + 1), metres_of(face.max[1] + 1), DEEP],
+                };
+                self.stand_panes(&block, cell, |column, [low, high]| {
+                    let [x, y] = column;
+                    let land = face.land;
+                    if let Some(index) = face.index(Cell { land, x, y }) {
+                        solids.add(index, low + ball.radius, high + ball.radius);
+                    }
+                });
+            }
+            what.of(&mut solids, area.len(), ball.radius, &mut face.columns);
         }
         for cell in cells {
             out.push(faces[&cell.land].column(cell).iter().copied());
         }
         true
+    }
+}
+
+/// Metres over and under a planet's ground at which something thin may stand.
+const DEEP: f64 = 2000.0;
+
+/// What of a column is asked for.
+#[derive(Clone, Copy)]
+enum What {
+    Open,
+    Solid,
+}
+
+impl What {
+    /// The spans of `count` columns, as heights over `zero`.
+    fn of(self, solids: &mut SolidColumns, count: usize, zero: f64, out: &mut Columns) {
+        match self {
+            Self::Open => solids.open(count, |open| {
+                out.push(open.iter().map(|span| open_span(span.map(|height| height - zero))));
+            }),
+            Self::Solid => {
+                let mut spans: Vec<Span> = Vec::new();
+                solids.solid(count, |solids| {
+                    spans.clear();
+                    for solid in solids {
+                        let [floor, ceiling] = [solid.bottom, solid.top].map(|height| depth(height - zero));
+                        match spans.last_mut() {
+                            // One stands on the other.
+                            Some(below) if below.ceiling >= floor => below.ceiling = below.ceiling.max(ceiling),
+                            _ => spans.push(Span { floor, ceiling }),
+                        }
+                    }
+                    out.push(spans.iter().copied());
+                });
+            }
+        }
     }
 }
 
@@ -222,7 +276,19 @@ impl Face {
         area
     }
 
-    fn column(&self, Cell { x, y, .. }: Cell) -> &[Span] {
+    fn column(&self, cell: Cell) -> &[Span] {
+        self.columns.column(self.index(cell).expect("one that was asked for"))
+    }
+
+    /// Which of the area's columns one of the face's is.
+    fn index(&self, Cell { x, y, .. }: Cell) -> Option<usize> {
+        let is_in = [x, y]
+            .into_iter()
+            .enumerate()
+            .all(|(axis, index)| (self.min[axis]..=self.max[axis]).contains(&index));
+        if !is_in {
+            return None;
+        }
         let (size, mut wide, mut place) = (self.size(), 0, [0; 2]);
         for (axis, index) in [x, y].into_iter().enumerate() {
             let (along, back) = self.lies[axis];
@@ -232,7 +298,7 @@ impl Face {
                 wide = size[axis] as usize;
             }
         }
-        self.columns.column(place[1] * wide + place[0])
+        Some(place[1] * wide + place[0])
     }
 }
 
@@ -263,31 +329,170 @@ fn round(region: &Region, globe: &Globe) -> Option<Change> {
     })
 }
 
-impl Terrain for Ground {
-    fn columns(&self, area: CellRect, cell: CellSize, out: &mut Columns) -> bool {
+impl Ground {
+    /// A rectangle of columns, and what of them. False while something of it
+    /// is still loading.
+    fn read(&self, area: CellRect, cell: CellSize, what: What, out: &mut Columns) -> bool {
         if let Some((ball, _)) = area.land.on_ball() {
             return self
                 .globes
                 .get(ball)
-                .is_some_and(|globe| self.columns_of(globe, area, out));
+                .is_some_and(|globe| self.columns_of(globe, area, cell, what, out));
         }
         let width = cell.metres();
+        let first = area.min;
         let area = ColumnArea {
             min: area.min.map(|index| f64::from(index) * width),
             cell: width,
             size: area.size,
         };
         let mut solids = SolidColumns::default();
-        // Nothing can rest where nothing is solid, and what will be may still
-        // be loading: the fluid waits for it.
-        let known = self
-            .sources
-            .iter()
-            .all(|(source, _)| source.columns(&area, &mut solids))
-            && !solids.is_empty();
+        let mut sources = self.sources.iter();
+        let known = self.is_told
+            && sources.all(|(source, _)| source.columns(&area, &mut solids))
+            // Nothing can rest where nothing is solid, and what will be may
+            // still be loading: a liquid waits for it. A gas needs no ground.
+            && (matches!(what, What::Solid) || !solids.is_empty());
+        if known && matches!(what, What::Open) {
+            let [w, h] = area.size.map(|size| size as i32);
+            let far = |axis: usize, count: i32| area.min[axis] + f64::from(count) * width;
+            let block = Block {
+                land: Land::PLANE,
+                min: [far(0, 0), far(1, 0), f64::NEG_INFINITY],
+                max: [far(0, w), far(1, h), f64::INFINITY],
+            };
+            self.stand_panes(&block, cell, |column, [low, high]| {
+                let [x, y] = [0, 1].map(|axis| column[axis] - first[axis]);
+                if (0..w).contains(&x) && (0..h).contains(&y) {
+                    solids.add((y * w + x) as usize, low, high);
+                }
+            });
+        }
         if known {
-            solids.open(area.len(), |open| out.push(open.iter().copied().map(open_span)));
+            what.of(&mut solids, area.len(), 0.0, out);
         }
         known
+    }
+
+    /// Calls `stand` with the columns that a wall or a window thinner than one
+    /// stands in: their middles may miss it.
+    fn stand_panes(&self, block: &Block, cell: CellSize, mut stand: impl FnMut([i32; 2], [f64; 2])) {
+        let mut panes = Vec::new();
+        self.panes(block, cell.metres(), &mut panes);
+        for pane in panes {
+            pane.columns(cell.metres(), &mut stand);
+        }
+    }
+
+    /// A box over some ground, as a box of the world that holds it.
+    fn region(&self, block: &Block) -> Option<Region> {
+        let Some((ball, _)) = block.land.on_ball() else {
+            return Some(Region {
+                min: to_world(block.min).into(),
+                max: to_world(block.max).into(),
+            });
+        };
+        let globe = self.globes.get(ball)?;
+        let corner = |index: usize| {
+            let at = [0, 1, 2].map(|axis| [block.min, block.max][index >> axis & 1][axis]);
+            let point = globe.ball.point(Spot { land: block.land, at });
+            globe.place.to_world(point.into())
+        };
+        let first = corner(0);
+        let around = Region { min: first, max: first };
+        Some((1..8).map(corner).fold(around, |around, at| Region {
+            min: around.min.min(at),
+            max: around.max.max(at),
+        }))
+    }
+
+    /// Whether the ground under the middle of an area is there: what of it is
+    /// solid is known then, as far as a level tells.
+    pub fn is_under(&self, area: &Area, cell: CellSize) -> bool {
+        let Area::Flat { min, max } = area else {
+            // A planet is its own ground.
+            return true;
+        };
+        let middle = [0, 1].map(|axis| (min[axis] + max[axis]) * 0.5 / cell.metres());
+        let one = CellRect {
+            land: Land::PLANE,
+            min: middle.map(|index| index.floor() as i32),
+            size: [1; 2],
+        };
+        self.columns(one, cell, &mut Columns::default())
+    }
+
+    /// What is solid and moves near some boxes, as gas runs into it.
+    pub fn doors(&self, blocks: impl IntoIterator<Item = Block>) -> Vec<Door> {
+        // One question for each ground: it is asked again every step.
+        let mut regions: BTreeMap<Land, Region> = BTreeMap::new();
+        for block in blocks {
+            let Some(region) = self.region(&block) else { continue };
+            let all = regions.entry(block.land).or_insert(region);
+            all.min = all.min.min(region.min);
+            all.max = all.max.max(region.max);
+        }
+        let mut doors = Vec::new();
+        for (land, region) in regions {
+            let mut movers = Vec::new();
+            for (source, _) in &self.sources {
+                source.movers(&region, &mut movers);
+            }
+            let globe = land.on_ball().map(|(ball, _)| self.globes.get(ball));
+            doors.extend(movers.iter().map(|mover| match globe.flatten() {
+                None => Door {
+                    land,
+                    middle: to_sim(mover.centre.to_array()),
+                    half: mover.half.map(|half| to_sim(half.as_dvec3().to_array())),
+                },
+                Some(globe) => {
+                    let middle = globe.place.to_local(mover.centre).to_array();
+                    let back = globe.place.rotation.inverse();
+                    let half = mover.half.map(|half| (back * half.as_dvec3()).to_array());
+                    Door {
+                        land,
+                        middle: globe.ball.place_on(land, middle),
+                        half: half.map(|half| globe.ball.turn_on(land, middle, half)),
+                    }
+                }
+            }));
+        }
+        // On a planet that turns, a shut door is not in the very same place in
+        // each frame, and is no other door.
+        let near = |metres: f64| (metres * 256.0).round() / 256.0;
+        for door in &mut doors {
+            door.middle = door.middle.map(near);
+            door.half = door.half.map(|half| half.map(near));
+        }
+        doors
+    }
+}
+
+impl Terrain for Ground {
+    fn columns(&self, area: CellRect, cell: CellSize, out: &mut Columns) -> bool {
+        self.read(area, cell, What::Open, out)
+    }
+
+    fn solids(&self, area: CellRect, cell: CellSize, out: &mut Columns) -> bool {
+        self.read(area, cell, What::Solid, out)
+    }
+
+    fn panes(&self, around: &Block, width: f64, out: &mut Vec<Pane>) {
+        let Some(region) = self.region(around) else { return };
+        let mut panels = Vec::new();
+        for (source, _) in &self.sources {
+            source.panels(&region, width as f32, &mut panels);
+        }
+        let globe = around.land.on_ball().and_then(|(ball, _)| self.globes.get(ball));
+        out.extend(panels.iter().map(|panel| {
+            Pane(panel.corners.map(|corner| {
+                match globe {
+                    None => to_sim(corner.to_array()),
+                    Some(globe) => globe
+                        .ball
+                        .place_on(around.land, globe.place.to_local(corner).to_array()),
+                }
+            }))
+        }));
     }
 }

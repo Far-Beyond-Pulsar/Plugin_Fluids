@@ -23,7 +23,8 @@ pub enum FluidPortKind {
 
 /// Moves fluid at a steady rate, as far as there is some and there is room.
 /// An end on an object with a Fluid Container is that container, and else
-/// the ground there.
+/// the ground there, or the air when the fluid is a gas: a chimney, a leak, a
+/// fan that airs a room.
 #[engine_class(category = "Fluids", clone, debug, serialize, deserialize)]
 #[category("Port", category_color = "#3BA7D9")]
 #[serde(default)]
@@ -32,7 +33,10 @@ pub struct FluidPortComponent {
     pub enabled: bool,
     #[property(category = "Port")]
     pub kind: FluidPortKind,
-    /// What a spring gives: water, oil, honey or lava.
+    /// What a spring gives: water, oil, honey, lava, smoke, steam, poison,
+    /// methane or fog. A drain and a pump take whatever lies on the ground,
+    /// unless this is a gas: then they take that out of the air, and with
+    /// "air" any gas.
     #[property(category = "Port")]
     pub fluid: String,
     #[property(min = 0.0, max = 1000000.0, step = 10.0, category = "Port")]
@@ -68,7 +72,11 @@ impl FluidPortComponent {}
 
 impl InFluid for FluidPortComponent {
     fn thing(&self, scene: &mut Scene<'_>) -> Result<Thing, Not> {
-        let here = scene.end_at(scene.owner, self.radius)?;
+        let gas = match self.kind {
+            FluidPortKind::Rain => None,
+            _ => fluids::gas(&self.fluid),
+        };
+        let here = scene.end_at(scene.owner, self.radius, gas)?;
         let outside = || fluids::named(&self.fluid).map(Point::Outside);
         let mut rate = f64::from(self.litres_per_second.max(0.0)) / 1000.0;
         let (from, to) = match self.kind {
@@ -79,7 +87,7 @@ impl InFluid for FluidPortComponent {
                 let target = scene
                     .object(&self.target)
                     .ok_or_else(|| format!("no object is called \"{}\"", self.target))?;
-                (here, scene.end_at(target, self.radius)?)
+                (here, scene.end_at(target, self.radius, gas)?)
             }
             FluidPortKind::Rain => {
                 rate = scene.rain()? * f64::from(self.catchment_m2.max(0.0));

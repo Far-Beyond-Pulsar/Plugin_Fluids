@@ -3,9 +3,9 @@
 //! else.
 //!
 //! Before the game is saved ([`keep`]) the session writes it into objects of
-//! its own: one with the bodies, and one for each region of 4 x 4 squares, so
-//! that only regions that changed are written again. The next session that
-//! finds such objects ([`found`]) begins with what they say. Squares are
+//! its own: one with the bodies, and one for each region of 4 x 4 squares with
+//! the air over them, so that only regions that changed are written again. The
+//! next session that finds such objects ([`found`]) begins with what they say. Squares are
 //! copied here on the tick, and encoded when the component is.
 
 use std::collections::BTreeMap;
@@ -16,7 +16,8 @@ use base64::Engine as _;
 use base64::prelude::BASE64_STANDARD;
 use engine_class_derive::{engine_class, world_component};
 use fluids_sim::{
-    Ball, BallId, BodyId, FluidId, Saved, SavedBody, SavedSquare, Settings, TileKey, World as FluidWorld,
+    Ball, BallId, BodyId, BrickKey, FluidId, Land, Saved, SavedBody, SavedBrick, SavedSquare, Settings, TileKey,
+    World as FluidWorld,
 };
 use pulsar_scene_model::attachments::{self, NewInstance};
 use pulsar_scene_model::world_ext::{SceneWorldExt, SpawnObject};
@@ -28,8 +29,12 @@ use crate::fluids;
 
 /// Squares along a region, as a power of two.
 const REGION: u32 = 2;
+/// And along one of the air's, which are 8 m on every world.
+const AIR_REGION: u32 = 3;
 /// The first byte of what is encoded: a later layout has another.
-const LAYOUT: u8 = 1;
+const LAYOUT: u8 = 2;
+/// The layout before there was gas.
+const WITHOUT_AIR: u8 = 1;
 
 /// Part of what a saved game knows of the fluid. The fluid session makes,
 /// writes and removes these; no level has one.
@@ -64,6 +69,8 @@ struct Kept {
     bodies: BTreeMap<BodyId, SavedBody>,
     /// Each with the number it had in that world.
     squares: BTreeMap<TileKey, (u64, Arc<SavedSquare>)>,
+    /// Bricks of air, likewise.
+    bricks: BTreeMap<BrickKey, (u64, Arc<SavedBrick>)>,
 }
 
 impl fmt::Debug for State {
@@ -72,6 +79,7 @@ impl fmt::Debug for State {
             .field("part", &self.0.part)
             .field("bodies", &self.0.bodies.len())
             .field("squares", &self.0.squares.len())
+            .field("bricks", &self.0.bricks.len())
             .finish()
     }
 }
@@ -102,6 +110,11 @@ impl From<State> for Packed {
         for (key, (_, square)) in &kept.squares {
             key.write(&mut data);
             square.write(&mut data);
+        }
+        data.extend((kept.bricks.len() as u32).to_le_bytes());
+        for (key, (_, brick)) in &kept.bricks {
+            key.write(&mut data);
+            brick.write(&mut data);
         }
         let balls = kept.balls.iter();
         Self {
@@ -143,7 +156,11 @@ impl Packed {
         let ids: Vec<FluidId> = self.fluids.iter().map(|name| fluids::known(name)).collect();
         let now = |id: FluidId| ids.get(usize::from(id.0)).copied().unwrap_or(FluidId(0));
         let data = BASE64_STANDARD.decode(&self.data).ok()?;
-        let from = &mut data.strip_prefix(&[LAYOUT])?;
+        let (&layout, from) = data.split_first()?;
+        if !matches!(layout, WITHOUT_AIR | LAYOUT) {
+            return None;
+        }
+        let from = &mut &*from;
         for _ in 0..word(from)? {
             let id = BodyId(word(from)?);
             let mut body = SavedBody::read(from)?;
@@ -155,6 +172,13 @@ impl Packed {
             let mut square = SavedSquare::read(from)?;
             square.rename(now);
             kept.squares.insert(key, (0, Arc::new(square)));
+        }
+        let bricks = if layout == LAYOUT { word(from)? } else { 0 };
+        for _ in 0..bricks {
+            let key = BrickKey::read(from)?;
+            let mut brick = SavedBrick::read(key, from)?;
+            brick.rename(|gas| Some(now(gas)));
+            kept.bricks.insert(key, (0, Arc::new(brick)));
         }
         Some(kept)
     }
@@ -178,6 +202,10 @@ pub(crate) fn parts(world: &FluidWorld, made: u32, before: &BTreeMap<Part, State
     let mut parts = BTreeMap::new();
     let bodies: BTreeMap<_, _> = world.changed_bodies().collect();
     let ball = |id: BallId| Some((id, *world.ball(id)?));
+    let at = |region, land: Land| Kept {
+        balls: land.on_ball().and_then(|(id, _)| ball(id)).into_iter().collect(),
+        ..of(region)
+    };
     if !bodies.is_empty() {
         let on = bodies.values().filter_map(|body| ball(body.spec.area.ball()?));
         let balls = on.collect();
@@ -198,21 +226,27 @@ pub(crate) fn parts(world: &FluidWorld, made: u32, before: &BTreeMap<Part, State
                 None => continue,
             },
         };
-        let kept = parts.entry(region).or_insert_with(|| Kept {
-            balls: key.land.on_ball().and_then(|(id, _)| ball(id)).into_iter().collect(),
-            ..of(region)
-        });
+        let kept = parts.entry(region).or_insert_with(|| at(region, key.land));
         kept.squares.insert(key, (number, square));
     }
-    let same = |a: &Kept, b: &Kept| {
-        // A square whose number is the same is the same.
-        let numbers = |kept: &Kept| {
-            kept.squares
-                .iter()
-                .map(|(key, kept)| (*key, kept.0))
-                .collect::<Vec<_>>()
+    for (key, number) in world.changed_bricks() {
+        let square = key.square;
+        let region = Some((square.land.number(), [square.x >> AIR_REGION, square.y >> AIR_REGION]));
+        let old = before.get(&region).filter(|old| old.0.made == Some(made));
+        let brick = match old.and_then(|old| old.0.bricks.get(&key)) {
+            Some((was, brick)) if *was == number => brick.clone(),
+            _ => Arc::new(world.saved_brick(key)),
         };
-        a.made == b.made && a.balls == b.balls && a.bodies == b.bodies && numbers(a) == numbers(b)
+        let kept = parts.entry(region).or_insert_with(|| at(region, square.land));
+        kept.bricks.insert(key, (number, brick));
+    }
+    let same = |a: &Kept, b: &Kept| {
+        // What has the same number is the same.
+        a.made == b.made
+            && a.balls == b.balls
+            && a.bodies == b.bodies
+            && have_same_numbers(&a.squares, &b.squares)
+            && have_same_numbers(&a.bricks, &b.bricks)
     };
     parts
         .into_iter()
@@ -221,6 +255,10 @@ pub(crate) fn parts(world: &FluidWorld, made: u32, before: &BTreeMap<Part, State
             _ => (part, State(Arc::new(kept))),
         })
         .collect()
+}
+
+fn have_same_numbers<K: PartialEq, V>(a: &BTreeMap<K, (u64, V)>, b: &BTreeMap<K, (u64, V)>) -> bool {
+    a.len() == b.len() && a.iter().zip(b).all(|((a, (was, _)), (b, (is, _)))| a == b && was == is)
 }
 
 /// The objects there are, each with its component's instance.
@@ -243,9 +281,10 @@ pub(crate) fn found(world: &World, cell: f64) -> Option<Saved> {
         balls: BTreeMap::new(),
         bodies: BTreeMap::new(),
         squares: BTreeMap::new(),
+        bricks: BTreeMap::new(),
     };
     for (_, State(kept)) in objects(world).into_values() {
-        if kept.bodies.is_empty() && kept.squares.is_empty() {
+        if kept.bodies.is_empty() && kept.squares.is_empty() && kept.bricks.is_empty() {
             continue;
         }
         if kept.cell != cell {
@@ -263,6 +302,10 @@ pub(crate) fn found(world: &World, cell: f64) -> Option<Saved> {
         saved
             .squares
             .extend(squares.map(|(key, (_, square))| (*key, SavedSquare::clone(square))));
+        let bricks = kept.bricks.iter();
+        saved
+            .bricks
+            .extend(bricks.map(|(key, (_, brick))| (*key, SavedBrick::clone(brick))));
     }
     Some(saved)
 }

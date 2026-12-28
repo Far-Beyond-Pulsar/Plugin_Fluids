@@ -67,6 +67,8 @@ impl BodiesAtRest {
             .filter(|(.., at)| !globes.is_coming(at.w_axis.truncate()));
         let bodies: BTreeMap<u64, BodySpec> = here
             .filter_map(|(instance, body, at)| Some((instance, body.spec(&globes, at).ok()?)))
+            // A gas has no surface.
+            .filter(|(_, spec)| !fluids::is_gas(spec.fluid))
             .collect();
         let ball = |id| globes.get(id).map(|globe| &globe.ball);
         self.shown.retain(|instance, shown| {

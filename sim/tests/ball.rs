@@ -20,9 +20,10 @@ struct Hills<F> {
 }
 
 impl<F: Fn(Vector) -> f64> Terrain for Hills<F> {
-    fn columns(&self, area: CellRect, _: CellSize, out: &mut Columns) -> bool {
+    fn columns(&self, area: CellRect, cell: CellSize, out: &mut Columns) -> bool {
+        let ball = self.ball.with_cell(cell);
         for cell in area.cells() {
-            out.push([Span::open(depth((self.height)(self.ball.way_of(cell))))]);
+            out.push([Span::open(depth((self.height)(ball.way_of(cell))))]);
         }
         true
     }
@@ -423,4 +424,54 @@ fn a_ball_that_goes_takes_its_fluid_and_nothing_else() {
     // And one may come in its place.
     world.set_ball(ID, 90.0, 3.7);
     assert!(world.ball(ID).is_some_and(|ball| ball.radius == 90.0));
+}
+
+/// Heavy gas let go where faces meet lies on the ground there as anywhere.
+#[test]
+fn gas_spreads_over_the_sides_of_faces() {
+    let places = [[1.0, 0.0, 0.0], [1.0, 0.02, 1.0], [1.0, 1.0, 0.98]].map(unit);
+    let mut found = Vec::new();
+    for place in places {
+        let (mut world, hills) = on(|_| 0.0);
+        let ball = *world.ball(ID).expect("made");
+        let spot = ball.spot(ID, place.map(|part| part * (RADIUS + 0.5)));
+        let to = End::Air(Place { at: spot, radius: 2.0 }, None);
+        let given = Amount::from_m3(20.0);
+        assert_eq!(world.transfer(End::Outside(POISON), to, given, &hills).total(), given);
+        for _ in 0..240 {
+            world.step(&hills);
+        }
+        assert_exact(&world);
+        let (mut middle, mut all, mut wide) = ([0.0; 3], 0.0, 0.0f64);
+        for brick in world.air() {
+            let block = brick.block();
+            for (cell, _, parts) in brick.pockets() {
+                let holds = f64::from(parts.sum::<f32>());
+                let own = [cell % 8, cell / 8 % 8, cell / 64];
+                let at = [0, 1, 2].map(|k| block.min[k] + own[k] as f64 + 0.5);
+                let point = ball.point(Spot { land: block.land, at });
+                let off: f64 = (0..3).map(|k| (point[k] - place[k] * RADIUS).powi(2)).sum();
+                wide += holds * off;
+                middle = [0, 1, 2].map(|k| middle[k] + holds * point[k]);
+                all += holds;
+            }
+        }
+        let middle = middle.map(|part| part / all);
+        let off = (0..3)
+            .map(|k| (middle[k] - place[k] * RADIUS).powi(2))
+            .sum::<f64>()
+            .sqrt();
+        let wide = (wide / all).sqrt();
+        println!(
+            "{place:.2?}: {all:.1} m3, {off:.2} m off, {wide:.1} m wide, {:?}",
+            world.air_stats()
+        );
+        assert!(off < 1.5, "it went to one side: {off}");
+        found.push(wide);
+    }
+    // A corner's cells are smaller, so it lies a little less wide there.
+    assert!(
+        found.iter().all(|wide| (wide / found[0] - 1.0).abs() < 0.35),
+        "{found:?}"
+    );
 }
