@@ -624,6 +624,8 @@ pub struct Shared {
     crossings: Mutex<Vec<Crossing>>,
     /// The surface to draw from now on, if it changed.
     picture: Mutex<Option<Picture>>,
+    /// Bodies are no longer seen at rest ([`crate::at_rest`]).
+    shown: AtomicBool,
     /// The level's planets where they are in this frame.
     globes: RwLock<Arc<Globes>>,
     /// Where there is fluid at all, as of the last frame.
@@ -883,6 +885,15 @@ impl Shared {
     /// The surface, if it is not what it was at the last call.
     pub fn picture(&self) -> Option<Picture> {
         self.picture.lock().take()
+    }
+
+    /// From now on what is seen of the fluid is this world's, or nothing is.
+    pub(crate) fn show(&self) {
+        self.shown.store(true, Ordering::Relaxed);
+    }
+
+    pub(crate) fn is_shown(&self) -> bool {
+        self.shown.load(Ordering::Relaxed)
     }
 
     /// The level ended: its ground is gone, and with it what lay on it.
