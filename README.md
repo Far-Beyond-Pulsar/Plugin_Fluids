@@ -235,8 +235,7 @@ Where the ground drops away the surface leaves the lip at the speed of the flow
 and falls in an arc, with a front, a back and an end. Foam comes from where a
 fall lands and where flows meet, and fades. A wall under water steeper than
 about 56 degrees counts as a drop. The surface itself is drawn from above only,
-as the water plugin's rivers are. There is no spray in the air. Lava does not
-glow.
+as the water plugin's rivers are. There is no spray in the air.
 
 Smoke, steam and flames go to the fog plugin in the same way, as `LiveMedium`s
 (`helio_fog_api`): what the air is at points half a metre apart, in blocks of 8 m,
@@ -271,8 +270,12 @@ its whole box, and the ground hides what lies under it (`fluids_component::at_re
 Phase F1 (pond and bucket) is built and was tried in the editor on an RTX 3060, in a
 mesh and in a voxel level. Phase F2 (looks right) is built. Phase F3 (whole world) is built: fluids are
 saved with a game, players see the server's, and planets, seas and lakes have them. Phase F4 (air and weather)
-is built: one wind, and clouds that are collected, made and rained out. Phase F5 (gas and fire) is built. Of
-what makes a game's fluids its own the fluids themselves are built; its rules and its events are not.
+is built: one wind, and clouds that are collected, made and rained out. Phase F5 (gas and fire) is built.
+Phase F6 (a game's own) is built: its fluids, the rules of a level and the events.
+
+How to use it, and how it works, is on the website: the
+[guide](https://pulsarnative.com/docs/guides/game-dev/fluids) and the
+[developer page](https://pulsarnative.com/docs/engine-dev/gameplay/fluids).
 
 | Crate | Path | What |
 |---|---|---|
