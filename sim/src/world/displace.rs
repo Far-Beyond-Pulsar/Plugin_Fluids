@@ -13,9 +13,10 @@ use std::collections::HashMap;
 
 use super::World;
 use crate::fluid::FluidId;
+use crate::grid::Cell;
 use crate::kernel::{CELLS, Ints, at};
 use crate::terrain::Terrain;
-use crate::tile::{Sheet, TileKey};
+use crate::tile::{Edge, Sheet, TileKey};
 use crate::units::depth;
 
 /// A solid, by the columns it covers. It is measured as one, against the mean
@@ -28,20 +29,13 @@ pub struct Hull {
 /// What of a solid is over one column of ground.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct HullColumn {
-    /// The column, in cells of the world.
-    pub cell: [i32; 2],
+    /// One past its face's sides is the column of the next face there.
+    pub cell: Cell,
     /// Metres.
     pub bottom: f64,
     pub top: f64,
     /// The part of the column's area it covers, from 0 to 1.
     pub share: f32,
-}
-
-/// A column of the world as a tile has it.
-fn place([x, y]: [i32; 2]) -> (TileKey, usize, usize) {
-    let key = TileKey::of_cell(x, y);
-    let [ox, oy] = key.origin();
-    (key, (x - ox) as usize + 1, (y - oy) as usize + 1)
 }
 
 impl World {
@@ -54,13 +48,13 @@ impl World {
         if hulls.is_empty() && self.displaced.is_empty() {
             return;
         }
-        let mut stands: Vec<([i32; 2], i32, i32)> = Vec::new();
+        let mut stands: Vec<(Cell, i32, i32)> = Vec::new();
         for hull in hulls {
             self.measure(hull, &mut stands);
         }
         let mut sunk: HashMap<(u32, usize), Box<Ints>> = HashMap::new();
         for (cell, bottom, deep) in stands {
-            let (key, i, j) = place(cell);
+            let (key, [i, j]) = TileKey::holding(cell);
             if self.rests.get(&key).is_some_and(|rest| rest.floor(i, j).is_some()) && deep > self.limits.disturb {
                 self.enter(key, FluidId(0), terrain);
             }
@@ -88,18 +82,25 @@ impl World {
 
     /// The columns of `hull` that are in fluid, each with the height of the
     /// solid's bottom there and how deep it stands.
-    fn measure(&self, hull: &Hull, stands: &mut Vec<([i32; 2], i32, i32)>) {
-        let covered: HashMap<[i32; 2], i32> = hull
+    fn measure(&self, hull: &Hull, stands: &mut Vec<(Cell, i32, i32)>) {
+        let column = |cell: Cell| self.grid.column(cell);
+        let covered: HashMap<Cell, i32> = hull
             .columns
             .iter()
-            .map(|column| (column.cell, depth(column.bottom)))
+            .filter_map(|own| Some((column(own.cell)?, depth(own.bottom))))
             .collect();
         let (mut sum, mut count) = (0i64, 0i64);
-        for (&[x, y], &bottom) in &covered {
-            for beside in [[x - 1, y], [x + 1, y], [x, y - 1], [x, y + 1]] {
-                if covered.contains_key(&beside) {
+        for (&cell, &bottom) in &covered {
+            for edge in Edge::ALL {
+                let [x, y] = edge.step();
+                let beside = Cell {
+                    x: cell.x + x,
+                    y: cell.y + y,
+                    ..cell
+                };
+                let Some(beside) = column(beside).filter(|beside| !covered.contains_key(beside)) else {
                     continue;
-                }
+                };
                 if let Some(level) = self.level_at(beside, bottom) {
                     sum += i64::from(level);
                     count += 1;
@@ -112,20 +113,23 @@ impl World {
         let level = (sum / count) as i32;
         for column in &hull.columns {
             let (bottom, top) = (depth(column.bottom), depth(column.top));
-            let Some(floor) = self.floor_at(column.cell, bottom) else {
+            let Some(cell) = self.grid.column(column.cell) else {
+                continue;
+            };
+            let Some(floor) = self.floor_at(cell, bottom) else {
                 continue;
             };
             let deep = level.min(top).saturating_sub(bottom.max(floor)).max(0);
             let deep = (deep as f32 * column.share.clamp(0.0, 1.0)) as i32;
             if deep > 0 {
-                stands.push((column.cell, bottom, deep));
+                stands.push((cell, bottom, deep));
             }
         }
     }
 
     /// Where the fluid of a column stands, or `None` where it is dry.
-    fn level_at(&self, cell: [i32; 2], z: i32) -> Option<i32> {
-        let (key, i, j) = place(cell);
+    fn level_at(&self, cell: Cell, z: i32) -> Option<i32> {
+        let (key, [i, j]) = TileKey::holding(cell);
         if let Some(rest) = self.rests.get(&key) {
             let floor = rest.floor(i, j)?;
             return Some(self.body(rest.body)?.level).filter(|&level| level > floor);
@@ -136,8 +140,8 @@ impl World {
     }
 
     /// The ground of a column fluid is known in.
-    fn floor_at(&self, cell: [i32; 2], z: i32) -> Option<i32> {
-        let (key, i, j) = place(cell);
+    fn floor_at(&self, cell: Cell, z: i32) -> Option<i32> {
+        let (key, [i, j]) = TileKey::holding(cell);
         if let Some(rest) = self.rests.get(&key) {
             return rest.floor(i, j);
         }

@@ -8,6 +8,7 @@
 //!   changed.
 //! - [`simulation`]: the fluid world with everything the level put in it, on
 //!   its own thread and clock.
+//! - [`globes`]: the planets of the level, where fluid goes all the way round.
 //! - [`ground`]: what is solid in the level, as that world asks for it.
 //! - [`liquids`]: the fluid as whatever floats or swims asks for it.
 //! - [`hulls`]: what floats or stands in it, by the columns it covers.
@@ -24,6 +25,7 @@ pub mod body;
 pub mod container;
 pub mod events;
 pub mod fluids;
+pub mod globes;
 pub mod ground;
 pub mod hulls;
 pub mod kept;

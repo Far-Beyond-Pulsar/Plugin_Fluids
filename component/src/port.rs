@@ -5,7 +5,7 @@ use pulsar_reflection::Reflectable;
 use serde::{Deserialize, Serialize};
 
 use crate::fluids;
-use crate::session::{InFluid, Scene};
+use crate::session::{InFluid, Not, Scene};
 use crate::simulation::{Point, Thing};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Reflectable, Default)]
@@ -60,8 +60,8 @@ impl Default for FluidPortComponent {
 impl FluidPortComponent {}
 
 impl InFluid for FluidPortComponent {
-    fn thing(&self, scene: &mut Scene<'_>) -> Result<Thing, String> {
-        let here = scene.end_at(scene.owner, self.radius);
+    fn thing(&self, scene: &mut Scene<'_>) -> Result<Thing, Not> {
+        let here = scene.end_at(scene.owner, self.radius)?;
         let outside = || fluids::named(&self.fluid).map(Point::Outside);
         let (from, to) = match self.kind {
             FluidPortKind::Spring => (outside()?, here),
@@ -71,7 +71,7 @@ impl InFluid for FluidPortComponent {
                 let target = scene
                     .object(&self.target)
                     .ok_or_else(|| format!("no object is called \"{}\"", self.target))?;
-                (here, scene.end_at(target, self.radius))
+                (here, scene.end_at(target, self.radius)?)
             }
         };
         Ok(Thing::Port {

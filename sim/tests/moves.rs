@@ -142,7 +142,6 @@ fn a_thousand_random_moves_and_edits_stay_exact() {
         }
     });
     let mut world = world(Settings::default());
-    let cell = world.settings().cell;
     world.add_body(pool(WATER, [0.0, 0.0], [40.0, 40.0], 0.1), &ground);
     world.add_body(pool(OIL, [44.0, 0.0], [70.0, 40.0], -0.2), &ground);
     let tanks = [
@@ -169,7 +168,13 @@ fn a_thousand_random_moves_and_edits_stay_exact() {
             4 => {
                 let (x, y, r) = (random(70.0), random(40.0), 0.5 + random(3.0));
                 holes.borrow_mut().push((x, y, r, random(3.0) - 1.8));
-                world.terrain_changed(cells([x - r, y - r], [x + r, y + r], cell), &ground);
+                world.terrain_changed(
+                    &Area::Flat {
+                        min: [x - r, y - r],
+                        max: [x + r, y + r],
+                    },
+                    &ground,
+                );
             }
             _ => {
                 let other = place(random(70.0), random(40.0), 0.0, 1.0);

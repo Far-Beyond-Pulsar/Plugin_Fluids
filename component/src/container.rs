@@ -8,8 +8,7 @@ use glam::Vec3;
 use pulsar_scenedb::{Entity, World, component_methods};
 
 use crate::fluids;
-use crate::ground::to_sim;
-use crate::session::{FluidLink, InFluid, Scene};
+use crate::session::{FluidLink, InFluid, Not, Scene};
 use crate::simulation::{Point, Reading, Thing};
 
 /// Holds fluid. Scripts fill it and pour it out, and ports on its object, or
@@ -78,7 +77,7 @@ impl FluidContainerComponent {
 }
 
 impl InFluid for FluidContainerComponent {
-    fn thing(&self, scene: &mut Scene<'_>) -> Result<Thing, String> {
+    fn thing(&self, scene: &mut Scene<'_>) -> Result<Thing, Not> {
         Ok(Thing::Container {
             owner: scene.owner,
             capacity: litres(self.capacity_litres),
@@ -96,7 +95,7 @@ fn at(world: &World, container: Entity, point: Vec3) -> Result<Point, String> {
         return Err("the point is not a place".into());
     }
     Ok(Point::Ground(Place {
-        at: to_sim(point.as_dvec3().to_array()),
+        at: FluidLink::of(world, container)?.globes().spot(point.as_dvec3()),
         radius: f64::from(component.mouth_radius),
     }))
 }

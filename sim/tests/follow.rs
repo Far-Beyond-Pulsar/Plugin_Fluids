@@ -111,8 +111,13 @@ fn level(ground: &dyn Terrain) -> World {
 }
 
 fn breaks(world: &mut World, ground: &dyn Terrain) {
-    let cell = world.settings().cell;
-    world.terrain_changed(cells([64.0, 28.0], [65.0, 36.0], cell), ground);
+    world.terrain_changed(
+        &Area::Flat {
+            min: [64.0, 28.0],
+            max: [65.0, 36.0],
+        },
+        ground,
+    );
 }
 
 #[test]

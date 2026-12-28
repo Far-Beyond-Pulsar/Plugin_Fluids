@@ -5,6 +5,7 @@
 //! something disturbs it the world makes tiles, which take their part of the
 //! amount with them; when they settle back at the level they return it.
 
+use crate::area::Area;
 use crate::contents::Contents;
 use crate::fluid::FluidId;
 use crate::kernel::{CELLS, Ints, N, at};
@@ -16,14 +17,12 @@ use crate::units::{Amount, HEIGHT_LIMIT};
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct BodyId(pub u32);
 
-/// What a body is made from: fluid standing at `level` in every column of a
-/// box, over whatever ground is there.
+/// What a body is made from: fluid standing at `level` in every column of an
+/// area, over whatever ground is there.
 #[derive(Clone, Debug, PartialEq)]
 pub struct BodySpec {
     pub fluid: FluidId,
-    /// The box's corners on the ground, in metres.
-    pub min: [f64; 2],
-    pub max: [f64; 2],
+    pub area: Area,
     /// Below this height nothing is filled, so a cave under a lake stays dry.
     pub bottom: f64,
     pub level: f64,

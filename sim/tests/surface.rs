@@ -14,7 +14,7 @@ type Triangle = [[f64; 3]; 3];
 fn triangles(world: &World) -> Vec<Triangle> {
     let mut out = Vec::new();
     for key in world.squares_in_use() {
-        for patch in world.patches(key, ORIGIN, Style::Smooth) {
+        for patch in world.patches(key, &Frame::over(ORIGIN), Style::Smooth) {
             for corners in patch.triangles {
                 out.push(corners.map(|corner| {
                     let [x, y, z] = patch.vertices[corner as usize].at.map(f64::from);
@@ -317,7 +317,13 @@ fn a_stamp_changes_with_what_is_drawn_and_only_then() {
         let mut all: Vec<_> = world.squares_in_use().collect();
         all.sort_unstable();
         all.into_iter()
-            .map(|key| (key, world.stamp(key), world.patches(key, ORIGIN, Style::Smooth)))
+            .map(|key| {
+                (
+                    key,
+                    world.stamp(key),
+                    world.patches(key, &Frame::over(ORIGIN), Style::Smooth),
+                )
+            })
             .collect::<Vec<_>>()
     };
     let (mut before, revision) = (look(&world), world.revision());
@@ -349,7 +355,7 @@ fn a_stamp_changes_with_what_is_drawn_and_only_then() {
 fn vertices(world: &World) -> Vec<Vertex> {
     let patches = world
         .squares_in_use()
-        .flat_map(|key| world.patches(key, ORIGIN, Style::Smooth));
+        .flat_map(|key| world.patches(key, &Frame::over(ORIGIN), Style::Smooth));
     patches.flat_map(|patch| patch.vertices).collect()
 }
 
@@ -487,7 +493,7 @@ fn blocks_stand_at_whole_steps_with_sides_down_to_what_is_lower() {
     let mut blocks: Vec<Triangle> = Vec::new();
     let mut steps = 0;
     for key in world.squares_in_use() {
-        for patch in world.patches(key, ORIGIN, Style::Blocks) {
+        for patch in world.patches(key, &Frame::over(ORIGIN), Style::Blocks) {
             // Behind a mere step is all the water below it. A fall whitens on
             // its way down: what is left of its clear part, 0.45 at the top,
             // is e times less each 2 m.

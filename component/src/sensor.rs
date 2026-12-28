@@ -1,14 +1,12 @@
 //! What tells a game that something is in fluid.
 
 use engine_class_derive::{engine_class, world_component};
-use fluids_sim::Sample;
 use glam::Vec3;
 use pulsar_scenedb::{Entity, World, component_methods};
 
 use crate::fluids;
-use crate::ground::to_world;
-use crate::session::{FluidLink, InFluid, Scene};
-use crate::simulation::{Reading, Thing};
+use crate::session::{FluidLink, InFluid, Not, Scene};
+use crate::simulation::{Felt, Reading, Thing};
 
 /// A point of the object that knows the fluid it is in. It tells the object's
 /// scripts when it goes under and when it surfaces.
@@ -36,18 +34,18 @@ impl Default for FluidSensorComponent {
 impl FluidSensorComponent {}
 
 impl InFluid for FluidSensorComponent {
-    fn thing(&self, scene: &mut Scene<'_>) -> Result<Thing, String> {
+    fn thing(&self, scene: &mut Scene<'_>) -> Result<Thing, Not> {
         Ok(Thing::Sensor {
             owner: scene.owner,
-            at: scene.point(self.offset),
+            at: scene.spot(self.offset)?,
         })
     }
 }
 
 /// The fluid the sensor is under, if it is.
-fn over(world: &World, sensor: Entity) -> Result<Option<Sample>, String> {
+fn over(world: &World, sensor: Entity) -> Result<Option<Felt>, String> {
     match FluidLink::of(world, sensor)?.reading(sensor) {
-        Some(Reading::Sensor(sample)) => Ok(sample.filter(|sample| sample.under > 0.0)),
+        Some(Reading::Sensor(felt)) => Ok(felt.filter(|felt| felt.under > 0.0)),
         _ => Err("the fluid sensor is not in play".into()),
     }
 }
@@ -63,20 +61,18 @@ impl FluidSensorComponent {
     /// Metres it is under the surface, 0 when it is not.
     #[world_method(pure, category = "Fluids")]
     fn metres_under(world: &World, entity: Entity) -> Result<f64, String> {
-        Ok(over(world, entity)?.map_or(0.0, |sample| sample.under))
+        Ok(over(world, entity)?.map_or(0.0, |felt| felt.under))
     }
 
     /// The name of the fluid it is in, or nothing.
     #[world_method(pure, category = "Fluids")]
     fn fluid(world: &World, entity: Entity) -> Result<String, String> {
-        Ok(over(world, entity)?.map_or_else(String::new, |sample| fluids::name(sample.fluid)))
+        Ok(over(world, entity)?.map_or_else(String::new, |felt| fluids::name(felt.fluid)))
     }
 
     /// How the fluid it is in flows, in metres a second.
     #[world_method(pure, category = "Fluids")]
     fn flow(world: &World, entity: Entity) -> Result<Vec3, String> {
-        let [x, y] = over(world, entity)?.map_or([0.0; 2], |sample| sample.velocity);
-        let flow = to_world([f64::from(x), f64::from(y), 0.0]);
-        Ok(Vec3::from_array(flow.map(|v| v as f32)))
+        Ok(over(world, entity)?.map_or(Vec3::ZERO, |felt| felt.flow))
     }
 }

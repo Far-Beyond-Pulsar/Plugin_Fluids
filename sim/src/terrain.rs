@@ -5,6 +5,7 @@
 //! of a building adds spans. Whoever owns solids (voxels, meshes) implements
 //! [`Terrain`]; the fluid world never knows which.
 
+use crate::grid::{Cell, Land};
 use crate::units::{CellSize, HEIGHT_LIMIT, SOLID, depth};
 
 /// Open space in a column between a floor and a ceiling, in depth units.
@@ -31,10 +32,26 @@ impl Span {
 }
 
 /// A rectangle of columns, in cells: from `min`, `size` cells along each axis.
+/// On a face of a ball it may reach past the sides ([`crate::Ball::way_of`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CellRect {
+    pub land: Land,
     pub min: [i32; 2],
     pub size: [u32; 2],
+}
+
+impl CellRect {
+    /// The rectangle's columns, in the order [`Columns`] takes them.
+    pub fn cells(self) -> impl Iterator<Item = Cell> {
+        let [w, h] = self.size.map(|size| size as i32);
+        (0..h).flat_map(move |j| {
+            (0..w).map(move |i| Cell {
+                land: self.land,
+                x: self.min[0] + i,
+                y: self.min[1] + j,
+            })
+        })
+    }
 }
 
 /// The spans of a rectangle's columns, row by row (x fastest).
@@ -109,15 +126,9 @@ impl<F: Fn(f64, f64) -> f64> Terrain for HeightField<F> {
     }
 }
 
-/// Calls `visit` with the centre of each column of `area`, in the order
-/// [`Columns`] takes them.
+/// Calls `visit` with the centre of each column of `area`, a part of the plane,
+/// in the order [`Columns`] takes them.
 pub fn for_each_centre(area: CellRect, cell: CellSize, mut visit: impl FnMut(f64, f64)) {
-    let size = cell.metres();
-    for j in 0..area.size[1] {
-        for i in 0..area.size[0] {
-            let x = (f64::from(area.min[0]) + f64::from(i) + 0.5) * size;
-            let y = (f64::from(area.min[1]) + f64::from(j) + 0.5) * size;
-            visit(x, y);
-        }
-    }
+    let middle = |index: i32| (f64::from(index) + 0.5) * cell.metres();
+    area.cells().for_each(|cell| visit(middle(cell.x), middle(cell.y)));
 }

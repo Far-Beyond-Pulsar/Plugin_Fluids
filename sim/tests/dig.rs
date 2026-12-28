@@ -33,7 +33,6 @@ fn a_dug_channel_drains_the_pond() {
         }
     });
     let mut world = world(Settings::default());
-    let cell = world.settings().cell;
     let pond = world.add_body(pool(WATER, [2.0, 2.0], [30.0, 30.0], -0.5), &ground);
     let start = world.body_contents(pond).expect("made").total();
     for _ in 0..30 {
@@ -44,7 +43,10 @@ fn a_dug_channel_drains_the_pond() {
     for metre in 21..=40 {
         dug.set(f64::from(metre));
         world.terrain_changed(
-            cells([f64::from(metre) - 1.0, 15.0], [f64::from(metre), 17.0], cell),
+            &Area::Flat {
+                min: [f64::from(metre) - 1.0, 15.0],
+                max: [f64::from(metre), 17.0],
+            },
             &ground,
         );
         for _ in 0..10 {
@@ -81,11 +83,16 @@ fn filling_a_pond_with_earth_pushes_the_water_out_and_loses_none() {
         soak: 0.0,
         ..Settings::default()
     });
-    let cell = world.settings().cell;
     let pond = world.add_body(pool(WATER, [0.0, 0.0], [32.0, 32.0], -0.2), &ground);
     let start = world.body_contents(pond).expect("made").total();
     filled.set(true);
-    world.terrain_changed(cells([16.0, 6.0], [26.0, 26.0], cell), &ground);
+    world.terrain_changed(
+        &Area::Flat {
+            min: [16.0, 6.0],
+            max: [26.0, 26.0],
+        },
+        &ground,
+    );
     assert_exact(&world);
     for _ in 0..600 {
         world.step(&ground);
@@ -103,9 +110,9 @@ fn an_edit_that_changes_nothing_wakes_nothing() {
     let mut world = world(Settings::default());
     world.add_body(pool(WATER, [0.0, 0.0], [32.0, 32.0], -0.2), &ground);
     world.terrain_changed(
-        CellRect {
-            min: [-100, -100],
-            size: [400, 400],
+        &Area::Flat {
+            min: [-50.0; 2],
+            max: [150.0; 2],
         },
         &ground,
     );
@@ -127,9 +134,9 @@ fn a_body_waits_for_ground_it_does_not_know() {
     assert_eq!(world.stats().squares_at_rest, 0);
     ground.0.set(true);
     world.terrain_changed(
-        CellRect {
-            min: [0, 0],
-            size: [64, 64],
+        &Area::Flat {
+            min: [0.0; 2],
+            max: [32.0; 2],
         },
         &ground,
     );
@@ -148,10 +155,7 @@ fn a_change_of_everything_costs_what_the_world_holds() {
     assert!(world.body_contents(pond).expect("made").is_empty(), "it waits");
     loaded.set(true);
     // Every cell there can be: walking them would never end.
-    let everywhere = CellRect {
-        min: [-(1 << 30); 2],
-        size: [(1 << 31) - 1; 2],
-    };
+    let everywhere = &Area::PLANE;
     world.terrain_changed(everywhere, &ground);
     let volume = world.body_contents(pond).expect("made").total().m3();
     assert!((volume - 1024.0).abs() < 1.0e-6, "{volume}");
