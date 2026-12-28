@@ -1,7 +1,7 @@
 //! What a fluid body looks like while its level is edited: its surface at
 //! rest, level over its whole box. The ground in the scene hides what lies
 //! under it, so the shore shows where it will be. In play the fluid world
-//! draws the body instead ([`crate::picture`]).
+//! draws the body instead ([`crate::picture`]), once it has its first picture.
 
 use std::collections::BTreeMap;
 use std::f64::consts::FRAC_PI_2;
@@ -30,7 +30,8 @@ use crate::simulation::is_same;
 const SAG: f64 = 0.01;
 const MOST_CUTS: f64 = 128.0;
 
-/// Keeps a surface in the scene for every enabled body that is not in play.
+/// Keeps a surface in the scene for every enabled body that no fluid world
+/// draws.
 #[derive(Default)]
 pub struct BodiesAtRest {
     /// By the body's instance.
@@ -51,7 +52,10 @@ impl BodiesAtRest {
         // Every body each frame: a move of its object, or of one above it,
         // leaves no change to look for on the body.
         let bodies: Vec<_> = enabled_components::<FluidBodyComponent>(world)
-            .filter(|(instance, _, body)| body.enabled && world.get::<FluidLink>(*instance).is_none())
+            .filter(|(instance, _, body)| {
+                let link = world.get::<FluidLink>(*instance);
+                body.enabled && !link.is_some_and(|link| link.shared().is_shown())
+            })
             .filter_map(|(instance, owner, body)| Some((instance.bits(), body.clone(), world_matrix_of(world, owner)?)))
             .collect();
         if bodies.is_empty() && self.shown.is_empty() {

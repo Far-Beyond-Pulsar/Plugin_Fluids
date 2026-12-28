@@ -669,6 +669,15 @@ fn a_body_is_seen_before_play_begins() {
     scene.world.get_mut::<FluidBodyComponent>(instance).unwrap().enabled = true;
     assert_eq!(seen(&mut scene).len(), 1);
 
+    // Nobody waits for the fluid world here, and the body is seen all along.
+    let mut frames = 0;
+    while seen(&mut scene).iter().any(|(_, across)| *across == size) {
+        frames += 1;
+        assert!(frames < 2000, "the fluid world never draws it");
+        tick_live_components(&mut scene.world, &level.hub, 1.0 / 60.0, 1, &mut level.state);
+        assert_eq!(seen(&mut scene).len(), 1, "in frame {frames} of play");
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
     std::mem::swap(&mut scene.world, &mut level.world);
     level.play(0.1);
     std::mem::swap(&mut scene.world, &mut level.world);

@@ -188,11 +188,15 @@ pub struct FluidSession {
 impl FluidSession {
     fn start(kind: SessionKind, style: Style) -> Self {
         let shared = Arc::new(Shared::drawn(style));
+        let draws = kind != SessionKind::Headless;
+        if !draws {
+            shared.show();
+        }
         let worker = shared.clone();
         let thread = editor_task_queue::spawn_service(
             ServiceDescription::new("Fluid simulation", "fluids", "Pulsar-Fluids", ThreadRole::Service)
                 .owner("fluids_plugin"),
-            move |ctx| crate::simulation::run(&worker, kind != SessionKind::Headless, ctx),
+            move |ctx| crate::simulation::run(&worker, draws, ctx),
         )
         .inspect_err(|error| tracing::error!("could not start the fluid thread: {error}"))
         .ok();
@@ -225,6 +229,8 @@ impl FluidSession {
         let cell = fluids_sim::Settings::default().cell.metres();
         if let Some(saved) = kept::found(world, cell) {
             self.shared.restore(saved);
+            // It may not be as the level has it.
+            self.shared.show();
             self.came_back = true;
         }
     }
@@ -261,6 +267,7 @@ impl FluidSession {
 
     /// Puts the surface in the scene, an object a part.
     fn draw(&mut self, world: &mut World, picture: Picture) {
+        self.shared.show();
         self.drawn.retain(|part, (object, _)| {
             let stays = picture.surfaces.contains_key(part) && world.is_alive(*object);
             if !stays && world.is_alive(*object) {
