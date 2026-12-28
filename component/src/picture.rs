@@ -4,10 +4,11 @@ use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
 use fluids_sim::{
-    Ball, BallId, BodyId, FluidId, Frame, Patch, SeaChange, SeaPoint, Stamp, Style, TileKey, Vertex, World,
+    Ball, BallId, BodyId, FluidId, Frame, Land, Patch, SeaChange, SeaPoint, Spot, Stamp, Style, TileKey, Vertex, World,
 };
 use glam::{DMat3, DMat4, DQuat, DVec3};
 use helio_fog_api::LiveMedium;
+use helio_light_api::LiveLight;
 use helio_water_api::{ChangePoint, ChangedSquare, LiveSurface, SurfaceChange, SurfaceVertex};
 use pulsar_scene_model::Transform;
 use pulsar_scene_model::hierarchy_transform::from_matrix;
@@ -33,6 +34,8 @@ pub enum Of {
     /// The bits of the sea's object.
     Sea(u64),
     Air(Cube),
+    /// What glows in it.
+    Light(Cube),
 }
 
 /// What is to be seen of a part.
@@ -43,6 +46,8 @@ pub enum Shown {
     Change(SurfaceChange),
     /// Smoke, and what glows in it.
     Medium(LiveMedium),
+    /// What a flame gives its surroundings.
+    Light(LiveLight),
 }
 
 /// Where a part is.
@@ -68,6 +73,17 @@ impl Site {
                 }
             }
         };
+        Self { ball, place }
+    }
+
+    /// A place along its ground's axes and up. It has no way round.
+    pub(crate) fn at(ball: Option<&Ball>, land: Land, at: [f64; 3]) -> Self {
+        let position = ball.map_or_else(|| to_world(at), |ball| ball.point(Spot { land, at }));
+        let place = Placement {
+            position: DVec3::from_array(position),
+            ..Placement::IDENTITY
+        };
+        let ball = land.on_ball().map(|(ball, _)| ball);
         Self { ball, place }
     }
 
@@ -189,6 +205,9 @@ impl Painter {
         }
         for (cube, site, medium) in self.puffs.media(world) {
             picture.parts.insert((0, Of::Air(cube)), (site, Shown::Medium(medium)));
+        }
+        for (cube, site, light) in self.puffs.lights(world) {
+            picture.parts.insert((0, Of::Light(cube)), (site, Shown::Light(light)));
         }
         Some(picture)
     }

@@ -27,6 +27,7 @@ pulsar_liquids = { workspace = true }
 helio-water-api = { path = "../../water/api", default-features = false }
 # Smoke and flames go to whoever draws fog.
 helio-fog-api = { workspace = true }
+helio-light-api = { path = "../../lights/api", default-features = false }
 engine_class_derive = { workspace = true }
 pulsar_reflection = { workspace = true }
 pulsar_scenedb = { workspace = true }

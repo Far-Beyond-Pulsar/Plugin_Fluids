@@ -54,7 +54,9 @@ shuts what it stands in, and the gas goes on when it no longer does. The wind of
 scene (`pulsar_air`) blows it along outside and through open rooms.
 
 Oil and methane burn, and turn into smoke. A fire warms the air, so its smoke rises,
-and it goes out where its smoke leaves it nothing to breathe.
+and it goes out where its smoke leaves it nothing to breathe. Its flames light what is
+around them, and what stands in between throws a shadow. Its smoke shades the ground
+from the sun, out to 256 m from the camera.
 
 How a gas looks is finer than the half metre it is worked out at: wisps tear it apart, go
 where it goes and take nothing from it. A fluid file says how much (`look.wisps`, 0 to 1).
@@ -70,7 +72,6 @@ What it does not do:
 - Nothing tells an object that gas came to it: its script asks its Fluid Sensor.
 - A thin wall that leans more than 20 degrees may leak.
 - There are at most 96 blocks of 8 m with gas at a time. Past them it goes with the wind.
-- Smoke throws no shadow on the ground, and a flame does not light the walls: put a light in it.
 
 ## Rules of a level
 
@@ -248,6 +249,11 @@ so smoke is not seen through a wall. What a gas looks like is in
 under a ceiling. Methane is as clear as air. A block takes a tenth of a
 millisecond on the fluid thread while its gas moves, ten times a second (one
 thread of a cloud Xeon, 28 December 2026), and nothing once it is still.
+
+The light the flames give goes to the lights plugin, as `LiveLight`s (`helio_light_api`):
+one a block, as bright as what glows in it less what the smoke around it keeps, from
+the middle of that and as wide. Flames near each other are one where there would be
+more than 32.
 
 The level setting "Show Fluids As Blocks" (World Settings, Fluids) shows the
 same fluid as blocks: flat tops at eighths of a cell and upright sides. Nothing

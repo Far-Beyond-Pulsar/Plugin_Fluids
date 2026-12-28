@@ -14,6 +14,8 @@ requires = [
   { id = "pulsar.water.api", optional = true },
   # And who draws the smoke and the flames.
   { id = "pulsar.fog.api", optional = true },
+  # And who lights the walls with them.
+  { id = "pulsar.lights.api", optional = true },
 ]
 
 # The plugin's root crate (the package in this directory): the one place it

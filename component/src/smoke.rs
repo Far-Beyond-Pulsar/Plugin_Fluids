@@ -1,13 +1,15 @@
 //! What is in the fluid world's air, made ready to draw on the fluid thread:
 //! smoke, steam and flames as media given at points
-//! ([`helio_fog_api::LiveMedium`]).
+//! ([`helio_fog_api::LiveMedium`]), and the light the flames give
+//! ([`helio_light_api::LiveLight`]).
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
 use fluids_sim::{AirValues, BRICK_POINTS, Ball, BrickKey, Spot, World};
-use glam::{DMat3, DQuat, DVec3};
+use glam::{DMat3, DQuat, DVec3, Vec3};
 use helio_fog_api::{LiveMedium, MediumBlock, MediumPoint};
+use helio_light_api::LiveLight;
 use pulsar_solids::Placement;
 
 use crate::fluids;
@@ -27,6 +29,15 @@ const LEAST: f32 = 1.0e-4;
 const BENDS: f64 = 0.1;
 /// Metres of a brick, along its ground's axes and up.
 const BRICK: f64 = fluids_sim::BRICK_CELLS as f64;
+/// Metres from one of a brick's points to the next.
+const APART: f64 = BRICK / BRICK_POINTS as f64;
+/// The most lights all flames together give. Where there are more of them,
+/// those near each other are one.
+const MOST_LIGHTS: usize = 32;
+/// Bricks across which flames may become one light.
+const WIDEST_LIGHT: i32 = 64;
+/// Candela of a flame that lights nothing.
+const DIMMEST: f32 = 0.05;
 
 const _: () = assert!(BRICK_POINTS == MediumBlock::OWN);
 
@@ -45,6 +56,11 @@ impl Cube {
             .into_iter()
             .find(|side| bends(*side) <= BENDS)
             .unwrap_or(1);
+        Self::of(key, side)
+    }
+
+    /// The one `side` bricks long that a brick is in.
+    fn of(key: BrickKey, side: i32) -> Self {
         let mut first = key;
         for index in [&mut first.square.x, &mut first.square.y, &mut first.floor] {
             *index -= index.rem_euclid(side);
@@ -103,6 +119,80 @@ impl Cube {
     }
 }
 
+/// What glows in a place, added up over its points.
+#[derive(Clone, Copy, Debug, Default)]
+struct Glow {
+    /// The light they give a metre.
+    light: Vec3,
+    /// The brightness of each times itself: how far apart what glows is.
+    squares: f32,
+    /// How much a metre of the smoke in it stops, by the brightness there.
+    stops: f32,
+    /// Where they are, by brightness, along their ground's axes and up.
+    places: DVec3,
+}
+
+impl Glow {
+    /// Of a brick's points, `x` fastest, then `y`.
+    fn of(key: BrickKey, points: &[Seen]) -> Self {
+        let first = DVec3::from([key.square.x, key.square.y, key.floor].map(|index| f64::from(index) * BRICK));
+        let mut all = Self::default();
+        for (index, point) in points.iter().enumerate() {
+            let light = Vec3::new(point[4], point[5], point[6]);
+            let bright = light.element_sum() / 3.0;
+            if bright <= LEAST {
+                continue;
+            }
+            let side = BRICK_POINTS;
+            let at = [index % side, index / side % side, index / side / side].map(|along| (along as f64 + 0.5) * APART);
+            all.add(&Self {
+                light,
+                squares: bright * bright,
+                stops: bright * point[3],
+                places: (first + DVec3::from(at)) * f64::from(bright),
+            });
+        }
+        all
+    }
+
+    fn add(&mut self, other: &Self) {
+        self.light += other.light;
+        self.squares += other.squares;
+        self.stops += other.stops;
+        self.places += other.places;
+    }
+
+    fn brightness(&self) -> f32 {
+        self.light.element_sum() / 3.0
+    }
+
+    /// The middle of it.
+    fn middle(&self) -> [f64; 3] {
+        (self.places / f64::from(self.brightness())).to_array()
+    }
+
+    /// As one ball that glows evenly: what of its light gets out of it, and how
+    /// large it is.
+    fn shines(&self) -> LiveLight {
+        let bright = self.brightness();
+        let cell = APART.powi(3) as f32;
+        let room = bright * bright / self.squares * cell;
+        let radius = (room * 3.0 / (4.0 * std::f32::consts::PI)).cbrt();
+        // A way through a ball is four thirds of its radius long on average.
+        let depth = self.stops / bright * radius * 4.0 / 3.0;
+        let gets_out = if depth > 1.0e-3 {
+            -(-depth).exp_m1() / depth
+        } else {
+            1.0
+        };
+        LiveLight {
+            intensity: (self.light * cell * gets_out).to_array(),
+            radius,
+            is_surface: false,
+        }
+    }
+}
+
 /// A brick as it was last looked at.
 struct Puff {
     revision: u64,
@@ -110,6 +200,7 @@ struct Puff {
     /// Its own points, in the engine's axes: what they scatter and stop, the
     /// light they give, and how they move and how torn they are.
     points: [Points; 3],
+    glow: Glow,
     block: Option<MediumBlock>,
 }
 
@@ -178,6 +269,7 @@ impl Puffs {
                 revision: *revision,
                 values: own.clone(),
                 points: thirds(&points),
+                glow: Glow::of(*key, &points),
                 block: None,
             };
             self.bricks.insert(*key, puff);
@@ -227,6 +319,20 @@ impl Puffs {
         })
     }
 
+    /// The lights that what glows gives, and where.
+    pub fn lights(&self, world: &World) -> Vec<(Cube, Site, LiveLight)> {
+        let glows = self.bricks.iter().map(|(key, puff)| (*key, puff.glow));
+        let glows: BTreeMap<BrickKey, Glow> = glows.filter(|(_, glow)| glow.squares > 0.0).collect();
+        let lights = in_few(&glows).into_iter().map(|(cube, glow)| {
+            let ball = ball_of(world, cube.first);
+            let site = Site::at(ball, cube.first.square.land, glow.middle());
+            (cube, site, glow.shines())
+        });
+        lights
+            .filter(|(_, _, light)| light.intensity.iter().any(|part| *part > DIMMEST))
+            .collect()
+    }
+
     /// A brick with the points around it, if there is anything to be seen.
     fn block(&self, key: BrickKey, at: [u32; 3]) -> Option<MediumBlock> {
         let own = self.bricks.get(&key)?;
@@ -270,6 +376,21 @@ impl Puffs {
         };
         let flow = grid(2);
         Some(MediumBlock { at, points, glow, flow })
+    }
+}
+
+/// What glows in bricks near each other is one, where there is much of it.
+fn in_few(glows: &BTreeMap<BrickKey, Glow>) -> BTreeMap<Cube, Glow> {
+    let mut side = 1;
+    loop {
+        let mut few: BTreeMap<Cube, Glow> = BTreeMap::new();
+        for (key, glow) in glows {
+            few.entry(Cube::of(*key, side)).or_default().add(glow);
+        }
+        if few.len() <= MOST_LIGHTS || side >= WIDEST_LIGHT {
+            return few;
+        }
+        side *= 2;
     }
 }
 
@@ -320,7 +441,9 @@ fn thirds(points: &[Seen]) -> [Points; 3] {
 
 #[cfg(test)]
 mod tests {
-    use fluids_sim::{Amount, BallId, CellRect, CellSize, Columns, End, FluidId, Land, Place, Settings, Span, Terrain};
+    use fluids_sim::{
+        Amount, BallId, CellRect, CellSize, Columns, End, FluidId, Land, Place, Settings, Span, Terrain, TileKey,
+    };
     use glam::Mat3;
 
     use super::*;
@@ -539,5 +662,55 @@ mod tests {
         println!("{} bricks in {:?}", world.air_stats().bricks, start.elapsed());
         let blocks: usize = puffs.media(&world).map(|(_, _, medium)| medium.blocks.len()).sum();
         assert_eq!(blocks, world.air_stats().bricks);
+    }
+
+    #[test]
+    fn a_fire_gives_the_light_of_its_flames_from_where_they_are() {
+        let mut world = world();
+        let at = Spot::from([20.5, -11.5, 1.5]);
+        puff(&mut world, "methane", at, 3.0, 40.0);
+        assert!(world.ignite(at, 4.0, &Level));
+        let mut puffs = Puffs::default();
+        puffs.look(&world);
+        let mut flames = Glow::default();
+        for puff in puffs.bricks.values() {
+            flames.add(&puff.glow);
+        }
+        let lights = puffs.lights(&world);
+        let (mut given, mut middle) = (0.0, DVec3::ZERO);
+        for (_, site, light) in &lights {
+            assert!(light.radius > 0.3 && light.radius < 4.0, "{light:?}");
+            given += light.intensity[0];
+            middle += site.place.position * f64::from(light.intensity[0]);
+        }
+        middle /= f64::from(given);
+        let all = flames.light.x * APART.powi(3) as f32;
+        let off = middle.distance(DVec3::from_array(to_world(at.at)));
+        println!("{} lights, {given} cd of {all}, {off} m off", lights.len());
+        assert!(given > 0.2 * all && given <= all);
+        assert!(off < 1.5, "{off} m off");
+    }
+
+    #[test]
+    fn many_fires_are_as_bright_in_fewer_lights() {
+        let glow = |x: i32| {
+            let key = BrickKey {
+                square: TileKey {
+                    land: Land::PLANE,
+                    x,
+                    y: 0,
+                },
+                floor: 0,
+            };
+            let mut points = vec![[0.0; 12]; BRICK_POINTS.pow(3)];
+            points[0][4..7].copy_from_slice(&[9.0, 6.0, 3.0]);
+            (key, Glow::of(key, &points))
+        };
+        for fires in [3, 100] {
+            let few = in_few(&(0..fires).map(glow).collect());
+            assert!(few.len() <= MOST_LIGHTS && few.len() >= MOST_LIGHTS.min(fires as usize) / 2);
+            let given: f32 = few.values().map(|glow| glow.shines().intensity[0]).sum();
+            assert!((given / (fires as f32 * 9.0 / 8.0) - 1.0).abs() < 1.0e-3, "{given}");
+        }
     }
 }
