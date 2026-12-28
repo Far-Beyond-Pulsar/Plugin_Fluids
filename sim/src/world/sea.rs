@@ -32,6 +32,9 @@ use crate::units::{Amount, depth};
 const KEPT_FOR: u64 = 512;
 /// The most squares an edit is looked at in: some two hundred metres each way.
 const MOST_DUG: usize = 256;
+/// The most squares a sea that ends somewhere may be in: four kilometres each
+/// way. A larger one is not looked at for where it ends.
+pub const LARGEST_LAKE: usize = 1 << 16;
 
 /// What of the seas of a world was looked at. Their wet squares are at rest in
 /// the world.
@@ -272,6 +275,33 @@ impl World {
         self.seas.dry.remove(&key);
         if !self.seas.ids.is_empty() && self.is_beside_a_tile(key) {
             self.seas.due.insert(key);
+        }
+    }
+
+    /// Lets lakes out over their sides, where the ground of an area no longer
+    /// holds them. The ground beside a lake is none of its own, so nothing
+    /// else finds that out.
+    pub(super) fn open_shores(&mut self, area: &Area, terrain: &dyn Terrain) {
+        for id in self.seas.ids.clone() {
+            let spec = self.sea(id).spec.clone();
+            let ends = {
+                let (meets, whole) = (self.grid.may_meet(&spec.area, 1), self.grid.holds(&spec.area));
+                let ends = |key: &TileKey| meets(*key) && !key.ringed().cells().all(&whole);
+                match self.grid.squares(area, 1, MOST_DUG) {
+                    Some(squares) => squares.into_iter().filter(ends).collect(),
+                    None => {
+                        let rim = self.rim(&spec.area, LARGEST_LAKE).unwrap_or_default();
+                        rim.into_iter().filter(self.reads(area)).collect::<Vec<_>>()
+                    }
+                }
+            };
+            for key in ends {
+                let is_at_rest = !self.by_key.contains_key(&key) && self.look(key, terrain);
+                let is_its = self.rests.get(&key).is_some_and(|rest| rest.body == id);
+                if is_at_rest && is_its && self.side_at(&spec, key, terrain) == Some(Side::Open) {
+                    self.enter(key, spec.fluid, terrain);
+                }
+            }
         }
     }
 

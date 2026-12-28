@@ -714,6 +714,7 @@ impl World {
                 self.enter(key, FluidId(0), terrain);
             }
         }
+        self.open_shores(area, terrain);
     }
 
     /// The squares in use that read the ground of an area, of a large one by

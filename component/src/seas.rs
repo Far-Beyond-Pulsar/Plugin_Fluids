@@ -11,7 +11,7 @@
 //! makes up for what ran out: a flood for ever. So the fluid world has a lake
 //! only from when it knows that ground holds it all around ([`Shores`]).
 
-use fluids_sim::{Area, BodySpec, Side, Supply, Terrain, TileKey, World as Fluid};
+use fluids_sim::{Area, BodySpec, LARGEST_LAKE, Side, Supply, Terrain, TileKey, World as Fluid};
 use glam::DVec3;
 use pulsar_liquids::{Liquids, Pool, Surface};
 use pulsar_scenedb::{Entity, World};
@@ -25,8 +25,6 @@ const DEEP: f64 = 10_000.0;
 /// How far from a planet's middle, in metres, water round it may have its own.
 const SAME_MIDDLE: f64 = 0.01;
 
-/// The most squares a lake may be in: four kilometres each way.
-const LARGEST_LAKE: usize = 1 << 16;
 /// How many of them are looked at in a step.
 const LOOKED_AT: usize = 4;
 

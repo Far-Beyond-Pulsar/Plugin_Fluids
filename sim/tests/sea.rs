@@ -223,6 +223,43 @@ fn a_canal_brings_the_sea_inland() {
     assert_exact(&world);
 }
 
+/// A lake in a tank of its own size, on a plain. Its walls are none of it.
+#[test]
+fn a_lake_runs_out_where_its_side_goes() {
+    // The side of the lake is at the end of a square of the grid, and in one.
+    for half in [4.0, 8.0] {
+        for is_dug in [true, false] {
+            let tank = move |x: f64, y: f64| {
+                let out = x.abs().max(y.abs());
+                if out > half && out < half + 1.0 { 2.0 } else { 0.0 }
+            };
+            let is_wall = move |x: f64, y: f64| x > half && x < half + 1.0 && y.abs() < half;
+            let broken = HeightField(move |x, y| if is_wall(x, y) { 0.0 } else { tank(x, y) });
+            let mut world = world(Settings::default());
+            let lake = BodySpec {
+                supply: Supply::Sea,
+                ..pool(WATER, [-half; 2], [half; 2], 1.4)
+            };
+            world.add_body(lake, &HeightField(tank));
+            let wall = Area::Flat {
+                min: [half, -half],
+                max: [half + 1.0, half],
+            };
+            if is_dug {
+                world.dug(&wall, [0.0, 2.0], &broken);
+            } else {
+                world.terrain_changed(&wall, &broken);
+            }
+            for _ in 0..300 {
+                world.step(&broken);
+            }
+            assert!(surface(&world, half + 6.0, 0.0, 0.05) > 0.05, "{half} m, dug: {is_dug}");
+            assert_eq!(surface(&world, -half - 6.0, 0.0, 0.05), f64::NEG_INFINITY);
+            assert_exact(&world);
+        }
+    }
+}
+
 #[test]
 fn a_boat_wakes_only_the_water_around_it() {
     let ground = HeightField(coast);
