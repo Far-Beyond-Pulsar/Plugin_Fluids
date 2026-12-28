@@ -33,7 +33,7 @@ macro_rules! tells {
         }
     )*};
 }
-tells!(SUBMERGED, SURFACED, FILLED, POURED, FULL, EMPTY);
+tells!(SUBMERGED, SURFACED, GAS_CAME, GAS_LEFT, FILLED, POURED, FULL, EMPTY);
 
 pub(crate) fn build(p: &mut pulsar_plugins::PluginBuilder) {
     // Each component joins the session's fluid world when it begins play and

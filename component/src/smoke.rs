@@ -6,7 +6,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
-use fluids_sim::{AirValues, BRICK_POINTS, Ball, BrickKey, Spot, World};
+use fluids_sim::{AirValues, BRICK_POINTS, Ball, BrickKey, Land, Spot, World};
 use glam::{DMat3, DQuat, DVec3, Vec3};
 use helio_fog_api::{LiveMedium, MediumBlock, MediumPoint};
 use helio_light_api::LiveLight;
@@ -14,6 +14,7 @@ use pulsar_solids::Placement;
 
 use crate::fluids;
 use crate::ground::to_world;
+use crate::lights::{Shines, in_few};
 use crate::picture::Site;
 
 /// Of a point: what it scatters and stops a metre, the light it gives and how
@@ -28,16 +29,9 @@ const LEAST: f32 = 1.0e-4;
 /// is flat.
 const BENDS: f64 = 0.1;
 /// Metres of a brick, along its ground's axes and up.
-const BRICK: f64 = fluids_sim::BRICK_CELLS as f64;
+pub(crate) const BRICK: f64 = fluids_sim::BRICK_CELLS as f64;
 /// Metres from one of a brick's points to the next.
 const APART: f64 = BRICK / BRICK_POINTS as f64;
-/// The most lights all flames together give. Where there are more of them,
-/// those near each other are one.
-const MOST_LIGHTS: usize = 32;
-/// Bricks across which flames may become one light.
-const WIDEST_LIGHT: i32 = 64;
-/// Candela of a flame that lights nothing.
-const DIMMEST: f32 = 0.05;
 
 const _: () = assert!(BRICK_POINTS == MediumBlock::OWN);
 
@@ -60,12 +54,17 @@ impl Cube {
     }
 
     /// The one `side` bricks long that a brick is in.
-    fn of(key: BrickKey, side: i32) -> Self {
+    pub(crate) fn of(key: BrickKey, side: i32) -> Self {
         let mut first = key;
         for index in [&mut first.square.x, &mut first.square.y, &mut first.floor] {
             *index -= index.rem_euclid(side);
         }
         Self { first, side }
+    }
+
+    /// The ground it is over.
+    pub(crate) fn land(&self) -> Land {
+        self.first.square.land
     }
 
     /// The brick's place in it, in the engine's axes.
@@ -155,6 +154,12 @@ impl Glow {
         all
     }
 
+    fn brightness(&self) -> f32 {
+        self.light.element_sum() / 3.0
+    }
+}
+
+impl Shines for Glow {
     fn add(&mut self, other: &Self) {
         self.light += other.light;
         self.squares += other.squares;
@@ -162,18 +167,13 @@ impl Glow {
         self.places += other.places;
     }
 
-    fn brightness(&self) -> f32 {
-        self.light.element_sum() / 3.0
-    }
-
-    /// The middle of it.
     fn middle(&self) -> [f64; 3] {
         (self.places / f64::from(self.brightness())).to_array()
     }
 
     /// As one ball that glows evenly: what of its light gets out of it, and how
     /// large it is.
-    fn shines(&self) -> LiveLight {
+    fn light(&self) -> LiveLight {
         let bright = self.brightness();
         let cell = APART.powi(3) as f32;
         let room = bright * bright / self.squares * cell;
@@ -188,6 +188,7 @@ impl Glow {
         LiveLight {
             intensity: (self.light * cell * gets_out).to_array(),
             radius,
+            is_surface: false,
         }
     }
 }
@@ -319,17 +320,10 @@ impl Puffs {
     }
 
     /// The lights that what glows gives, and where.
-    pub fn lights(&self, world: &World) -> Vec<(Cube, Site, LiveLight)> {
+    pub fn lights(&self) -> impl Iterator<Item = (Cube, Spot, LiveLight)> + use<> {
         let glows = self.bricks.iter().map(|(key, puff)| (*key, puff.glow));
         let glows: BTreeMap<BrickKey, Glow> = glows.filter(|(_, glow)| glow.squares > 0.0).collect();
-        let lights = in_few(&glows).into_iter().map(|(cube, glow)| {
-            let ball = ball_of(world, cube.first);
-            let site = Site::at(ball, cube.first.square.land, glow.middle());
-            (cube, site, glow.shines())
-        });
-        lights
-            .filter(|(_, _, light)| light.intensity.iter().any(|part| *part > DIMMEST))
-            .collect()
+        in_few(&glows)
     }
 
     /// A brick with the points around it, if there is anything to be seen.
@@ -375,21 +369,6 @@ impl Puffs {
         };
         let flow = grid(2);
         Some(MediumBlock { at, points, glow, flow })
-    }
-}
-
-/// What glows in bricks near each other is one, where there is much of it.
-fn in_few(glows: &BTreeMap<BrickKey, Glow>) -> BTreeMap<Cube, Glow> {
-    let mut side = 1;
-    loop {
-        let mut few: BTreeMap<Cube, Glow> = BTreeMap::new();
-        for (key, glow) in glows {
-            few.entry(Cube::of(*key, side)).or_default().add(glow);
-        }
-        if few.len() <= MOST_LIGHTS || side >= WIDEST_LIGHT {
-            return few;
-        }
-        side *= 2;
     }
 }
 
@@ -446,6 +425,7 @@ mod tests {
     use glam::Mat3;
 
     use super::*;
+    use crate::lights::MOST;
 
     /// Level ground, on a plane or all the way round.
     struct Level;
@@ -675,16 +655,16 @@ mod tests {
         for puff in puffs.bricks.values() {
             flames.add(&puff.glow);
         }
-        let lights = puffs.lights(&world);
+        let lights: Vec<_> = puffs.lights().collect();
         let (mut given, mut middle) = (0.0, DVec3::ZERO);
-        for (_, site, light) in &lights {
+        for (_, spot, light) in &lights {
             assert!(light.radius > 0.3 && light.radius < 4.0, "{light:?}");
             given += light.intensity[0];
-            middle += site.place.position * f64::from(light.intensity[0]);
+            middle += DVec3::from_array(spot.at) * f64::from(light.intensity[0]);
         }
         middle /= f64::from(given);
         let all = flames.light.x * APART.powi(3) as f32;
-        let off = middle.distance(DVec3::from_array(to_world(at.at)));
+        let off = middle.distance(DVec3::from_array(at.at));
         println!("{} lights, {given} cd of {all}, {off} m off", lights.len());
         assert!(given > 0.2 * all && given <= all);
         assert!(off < 1.5, "{off} m off");
@@ -706,9 +686,9 @@ mod tests {
             (key, Glow::of(key, &points))
         };
         for fires in [3, 100] {
-            let few = in_few(&(0..fires).map(glow).collect());
-            assert!(few.len() <= MOST_LIGHTS && few.len() >= MOST_LIGHTS.min(fires as usize) / 2);
-            let given: f32 = few.values().map(|glow| glow.shines().intensity[0]).sum();
+            let few: Vec<_> = in_few(&(0..fires).map(glow).collect()).collect();
+            assert!(few.len() <= MOST && few.len() >= MOST.min(fires as usize) / 2);
+            let given: f32 = few.iter().map(|(_, _, light)| light.intensity[0]).sum();
             assert!((given / (fires as f32 * 9.0 / 8.0) - 1.0).abs() < 1.0e-3, "{given}");
         }
     }

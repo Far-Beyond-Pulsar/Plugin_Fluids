@@ -14,7 +14,7 @@ const TRACE: f32 = 0.001;
 
 /// A point of the object that knows the fluid it is in, and what gas is in the
 /// air there. It tells the object's scripts when it goes under and when it
-/// surfaces.
+/// surfaces, and when a gas comes to it and is gone again.
 #[engine_class(category = "Fluids", clone, debug, serialize, deserialize)]
 #[category("Sensor", category_color = "#3BA7D9")]
 #[serde(default)]
@@ -24,6 +24,10 @@ pub struct FluidSensorComponent {
     /// The point, in the object's space.
     #[property(category = "Sensor")]
     pub offset: [f32; 3],
+    /// The part of the air that a gas has to be for its coming to be told: 0.02
+    /// is where smoke starts to sting. It is gone at half of that.
+    #[property(min = 0.001, max = 1.0, step = 0.005, category = "Sensor")]
+    pub gas_from: f32,
 }
 
 impl Default for FluidSensorComponent {
@@ -31,6 +35,7 @@ impl Default for FluidSensorComponent {
         Self {
             enabled: true,
             offset: [0.0; 3],
+            gas_from: 0.02,
         }
     }
 }
@@ -43,6 +48,7 @@ impl InFluid for FluidSensorComponent {
         Ok(Thing::Sensor {
             owner: scene.owner,
             at: scene.spot(self.offset)?,
+            gas_from: self.gas_from.clamp(TRACE, 1.0),
         })
     }
 }

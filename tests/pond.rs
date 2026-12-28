@@ -442,6 +442,45 @@ fn a_sensor_tells_when_it_goes_under_and_surfaces() {
 }
 
 #[test]
+fn a_sensor_tells_which_gas_comes_and_goes() {
+    let mut level = Level::new();
+    let vent = level.object("Vent", [16.0, 0.5, 8.0]);
+    level.attach(
+        vent,
+        FluidPortComponent {
+            fluid: "poison".into(),
+            litres_per_second: 2000.0,
+            ..Default::default()
+        },
+    );
+    let miner = level.object("Miner", [16.0, 1.0, 8.0]);
+    level.attach(miner, FluidSensorComponent::default());
+    let told = Arc::new(Mutex::new(Vec::new()));
+    let _subscriptions: Vec<_> = [events::GAS_CAME, events::GAS_LEFT]
+        .into_iter()
+        .map(|event| {
+            let id = level
+                .hub
+                .register(event.descriptor(), pulsar_events::EventCategory::Physics)
+                .unwrap();
+            let told = told.clone();
+            level.hub.bus().subscribe_dyn(
+                id,
+                SubscribeOptions::channel(Channel::Entity(miner.bits())),
+                move |said| told.lock().unwrap().push((event, said.fields[2].clone())),
+            )
+        })
+        .collect();
+    level.play(3.0);
+    let poison = DynValue::Str("poison".into());
+    assert_eq!(*told.lock().unwrap(), [(events::GAS_CAME, poison.clone())]);
+    level.world.get_mut::<Transform>(miner).unwrap().get_mut().position[0] = 60.0;
+    level.play(0.2);
+    let all = [(events::GAS_CAME, poison.clone()), (events::GAS_LEFT, poison)];
+    assert_eq!(*told.lock().unwrap(), all);
+}
+
+#[test]
 fn a_pump_fills_the_tank_it_names_and_a_drain_empties_it() {
     let mut level = Level::new();
     level.pond();

@@ -32,6 +32,7 @@ pub mod globes;
 pub mod ground;
 pub mod hulls;
 pub mod kept;
+mod lights;
 pub mod liquids;
 pub mod online;
 #[cfg(feature = "editor")]

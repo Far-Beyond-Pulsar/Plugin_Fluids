@@ -25,7 +25,7 @@ exact amount between two ends and return what really moved.
 | Fluid Body | A pond, a lake, a sea: fluid standing at the object's height over whatever ground is in a box under it. With a gas, the open air in the box is full of it |
 | Fluid Port | A spring, a drain, or a pump to the object it names, at a steady rate: also a chimney, a leak, or a fan that airs a room; or the rain that falls around, while the clouds over it rain |
 | Fluid Container | A bucket or a tank. Scripts call `fill_from`, `fill_from_air`, `pour_at`, `pour_into`, `fill_from_clouds`, `pour_into_clouds`, `litres`, `litres_of`, `room`, `contents`, `fluid_number`, `fluid_text`. Raises `filled`, `poured`, `full` and `empty` on its object |
-| Fluid Sensor | Raises `submerged` and `surfaced` on its object. Scripts call `is_submerged`, `metres_under`, `fluid`, `flow`, and for the air there `gas`, `gas_share`, `warmth`; for either `share_of`, `fluid_number`, `fluid_text` |
+| Fluid Sensor | Raises `submerged` and `surfaced` on its object, and `gas_came` and `gas_left` with the gas's name. Scripts call `is_submerged`, `metres_under`, `fluid`, `flow`, and for the air there `gas`, `gas_share`, `warmth`; for either `share_of`, `fluid_number`, `fluid_text` |
 | Fluid Fire | Keeps what burns around it alight: oil on the ground, methane in the air. Scripts call `ignite_at`, `put_out_at` |
 
 A port on an object with a container, or aimed at one, uses the container and
@@ -68,8 +68,6 @@ What it does not do:
 - A door holds gas, not water.
 - Water that fills a room does not push the gas out of it: what has no room left is lost, and accounted as `buried`.
 - The wind does not reach gas on a planet.
-- Lava lights nothing by itself; put a Fluid Fire on it.
-- Nothing tells an object that gas came to it: its script asks its Fluid Sensor.
 - A thin wall that leans more than 20 degrees may leak.
 - There are at most 96 blocks of 8 m with gas at a time. Past them it goes with the wind.
 
@@ -254,6 +252,12 @@ The light the flames give goes to the lights plugin, as `LiveLight`s (`helio_lig
 one a block, as bright as what glows in it less what the smoke around it keeps, from
 the middle of that and as wide. Flames near each other are one where there would be
 more than 32.
+
+A liquid gives light by itself where its file says so (`look.glow`): lava does, and a slime
+or a potion of the game's own may. The water plugin draws it brighter the deeper it is.
+`look.crust` is how much of that light dark plates keep that cool on it: they drift with it and
+break up where it flows. What is left lights the scene as discs that lie in the surface and shine up
+(`fluids_component::lights`), one a block or fewer, 32 at most.
 
 The level setting "Show Fluids As Blocks" (World Settings, Fluids) shows the
 same fluid as blocks: flat tops at eighths of a cell and upright sides. Nothing
