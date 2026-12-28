@@ -22,7 +22,7 @@ exact amount between two ends and return what really moved.
 | Component | What it does |
 |---|---|
 | Fluid Body | A pond, a lake, a sea: fluid standing at the object's height over whatever ground is in a box under it |
-| Fluid Port | A spring, a drain, or a pump to the object it names, at a steady rate |
+| Fluid Port | A spring, a drain, or a pump to the object it names, at a steady rate; or the rain that falls around, while the clouds over it rain |
 | Fluid Container | A bucket or a tank. Scripts call `fill_from`, `pour_at`, `pour_into`, `litres`, `room`, `contents` |
 | Fluid Sensor | Raises `submerged` and `surfaced` on its object. Scripts call `is_submerged`, `metres_under`, `fluid`, `flow` |
 

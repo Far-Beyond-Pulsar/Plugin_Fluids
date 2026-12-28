@@ -17,6 +17,8 @@ pub enum FluidPortKind {
     Drain,
     /// Fluid here goes to the target.
     Pump,
+    /// The rain that falls around comes here, while the clouds over it rain.
+    Rain,
 }
 
 /// Moves fluid at a steady rate, as far as there is some and there is room.
@@ -35,6 +37,10 @@ pub struct FluidPortComponent {
     pub fluid: String,
     #[property(min = 0.0, max = 1000000.0, step = 10.0, category = "Port")]
     pub litres_per_second: f32,
+    /// The ground whose rain comes here, in square metres: 1 mm of rain on
+    /// each is a litre.
+    #[property(min = 0.0, max = 100000000.0, step = 100.0, category = "Port")]
+    pub catchment_m2: f32,
     /// Metres around the object it takes from or gives to.
     #[property(min = 0.0, max = 50.0, step = 0.1, category = "Port")]
     pub radius: f32,
@@ -50,6 +56,7 @@ impl Default for FluidPortComponent {
             kind: FluidPortKind::Spring,
             fluid: fluids::DEFAULT.into(),
             litres_per_second: 100.0,
+            catchment_m2: 1000.0,
             radius: 0.5,
             target: String::new(),
         }
@@ -63,6 +70,7 @@ impl InFluid for FluidPortComponent {
     fn thing(&self, scene: &mut Scene<'_>) -> Result<Thing, Not> {
         let here = scene.end_at(scene.owner, self.radius)?;
         let outside = || fluids::named(&self.fluid).map(Point::Outside);
+        let mut rate = f64::from(self.litres_per_second.max(0.0)) / 1000.0;
         let (from, to) = match self.kind {
             FluidPortKind::Spring => (outside()?, here),
             // Outside takes any fluid.
@@ -73,11 +81,11 @@ impl InFluid for FluidPortComponent {
                     .ok_or_else(|| format!("no object is called \"{}\"", self.target))?;
                 (here, scene.end_at(target, self.radius)?)
             }
+            FluidPortKind::Rain => {
+                rate = scene.rain()? * f64::from(self.catchment_m2.max(0.0));
+                (Point::Outside(fluids::named(fluids::DEFAULT)?), here)
+            }
         };
-        Ok(Thing::Port {
-            from,
-            to,
-            rate: f64::from(self.litres_per_second.max(0.0)) / 1000.0,
-        })
+        Ok(Thing::Port { from, to, rate })
     }
 }
