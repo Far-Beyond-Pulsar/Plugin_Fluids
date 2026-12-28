@@ -8,6 +8,8 @@ fn liquid(density: f32, viscosity: f32, glide: f32, color: [f32; 3], extinction:
         density,
         viscosity,
         glide,
+        // Only water does.
+        dries: 0.0,
         look: Look {
             color,
             extinction,

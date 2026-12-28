@@ -20,22 +20,20 @@ use pulsar_world_registry::{
 /// in the same frame.
 const STEP: System = System::new("pulsar.fluids.step", session::step).after(&[COMPONENTS]);
 
-// What a sensor tells scripts. Class-scoped, so they are link-time
+// What the components tell scripts. Class-scoped, so they are link-time
 // registrations.
-inventory::submit! {
-    ComponentEventRegistration {
-        class_name: events::SENSOR,
-        descriptor: || events::descriptor(events::SUBMERGED),
-        declaration: || events::declaration(events::SUBMERGED),
-    }
+macro_rules! tells {
+    ($($event:ident),*) => {$(
+        inventory::submit! {
+            ComponentEventRegistration {
+                class_name: events::$event.class,
+                descriptor: || events::$event.descriptor(),
+                declaration: || events::$event.declaration(),
+            }
+        }
+    )*};
 }
-inventory::submit! {
-    ComponentEventRegistration {
-        class_name: events::SENSOR,
-        descriptor: || events::descriptor(events::SURFACED),
-        declaration: || events::declaration(events::SURFACED),
-    }
-}
+tells!(SUBMERGED, SURFACED, FILLED, POURED, FULL, EMPTY);
 
 pub(crate) fn build(p: &mut pulsar_plugins::PluginBuilder) {
     // Each component joins the session's fluid world when it begins play and

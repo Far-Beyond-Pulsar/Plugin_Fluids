@@ -118,7 +118,7 @@ impl Ground {
                 continue;
             }
             own.extend(regions.iter().map(|region| globe.place.around(region)));
-            changes.extend(own.iter().filter_map(|region| round(region, globe)));
+            changes.extend(own.iter().filter_map(|region| round(region, globe, cell)));
         }
         changes
     }
@@ -316,7 +316,7 @@ fn flat(region: &Region, cell: CellSize) -> Change {
 
 /// A change of a planet in a region of its frame. None when that is farther
 /// from its ground than columns reach.
-fn round(region: &Region, globe: &Globe) -> Option<Change> {
+fn round(region: &Region, globe: &Globe, cell: CellSize) -> Option<Change> {
     let half = (region.max - region.min).length() * 0.5;
     let middle = (region.max + region.min) * 0.5;
     let reaches = middle.length() - half < globe.ball.radius + metres(i32::MAX);
@@ -324,7 +324,7 @@ fn round(region: &Region, globe: &Globe) -> Option<Change> {
     let farthest = region.min.abs().max(region.max.abs());
     reaches.then(|| Change {
         // A thin one may be between two columns.
-        area: globe.around(middle, half + globe.ball.cell()),
+        area: globe.around(middle, half + cell.metres()),
         heights: Some([nearest, farthest].map(|point| point.length() - globe.ball.radius)),
     })
 }

@@ -21,6 +21,9 @@ pub struct Fluid {
     /// Of a gas, how many kelvin warmer than the air it comes from outside
     /// the world: smoke rises for as long as it is warm.
     pub warmth: f32,
+    /// Of a liquid, how fast it dries up: 1 as the world says
+    /// ([`Settings::dry`](crate::Settings::dry)), 0 never.
+    pub dries: f32,
     /// What it burns to, if it does.
     pub burns: Option<Burning>,
 }
@@ -49,6 +52,7 @@ impl Fluid {
             chezy: 40.0,
             is_gas: true,
             warmth,
+            dries: 0.0,
             burns: None,
         }
     }
@@ -61,6 +65,7 @@ impl Fluid {
             chezy: 40.0,
             is_gas: false,
             warmth: 0.0,
+            dries: 1.0,
             burns: None,
         }
     }

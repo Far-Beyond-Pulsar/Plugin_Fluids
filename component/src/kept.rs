@@ -16,7 +16,7 @@ use base64::Engine as _;
 use base64::prelude::BASE64_STANDARD;
 use engine_class_derive::{engine_class, world_component};
 use fluids_sim::{
-    Ball, BallId, BodyId, BrickKey, FluidId, Land, Saved, SavedBody, SavedBrick, SavedSquare, Settings, TileKey,
+    Ball, BallId, BodyId, BrickKey, CellSize, FluidId, Land, Saved, SavedBody, SavedBrick, SavedSquare, TileKey,
     World as FluidWorld,
 };
 use pulsar_scene_model::attachments::{self, NewInstance};
@@ -139,7 +139,7 @@ impl From<Packed> for State {
 
 impl Packed {
     fn open(&self) -> Option<Kept> {
-        let size = Settings::default().cell;
+        let size = CellSize::nearest(self.cell);
         let ball = |&(id, radius, gravity): &(u32, f64, f64)| {
             let is_one = id < BallId::END && radius >= 1.0 && radius.is_finite() && gravity.is_finite();
             is_one.then(|| (BallId(id), Ball::new(radius, gravity, size)))
@@ -274,10 +274,10 @@ pub(crate) fn is_here(world: &World) -> bool {
     world.query::<&FluidStateComponent>().next().is_some()
 }
 
-/// What the scene's objects say, for a world with columns `cell` metres wide.
-pub(crate) fn found(world: &World, cell: f64) -> Option<Saved> {
+/// What the scene's objects say, for a world with columns of this width.
+pub(crate) fn found(world: &World, cell: CellSize) -> Option<Saved> {
     let mut saved = Saved {
-        cell: Settings::default().cell,
+        cell,
         balls: BTreeMap::new(),
         bodies: BTreeMap::new(),
         squares: BTreeMap::new(),
@@ -287,10 +287,11 @@ pub(crate) fn found(world: &World, cell: f64) -> Option<Saved> {
         if kept.bodies.is_empty() && kept.squares.is_empty() && kept.bricks.is_empty() {
             continue;
         }
-        if kept.cell != cell {
+        if kept.cell != cell.metres() {
             tracing::error!(
-                "the saved fluid has columns of {} m and not {cell} m: every body is full again",
-                kept.cell
+                "the saved fluid has columns of {} m and not {} m: every body is full again",
+                kept.cell,
+                cell.metres()
             );
             return None;
         }

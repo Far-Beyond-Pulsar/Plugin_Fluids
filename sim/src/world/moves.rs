@@ -25,6 +25,15 @@ pub struct PortId(u32);
 pub(super) struct Container {
     pub capacity: Amount,
     pub contents: Contents,
+    /// The fluids it takes, in order. None: every one.
+    pub takes: Option<Vec<FluidId>>,
+}
+
+impl Container {
+    fn refuses(&self, fluid: FluidId) -> bool {
+        let takes = self.takes.as_ref();
+        takes.is_some_and(|takes| takes.binary_search(&fluid).is_err())
+    }
 }
 
 pub(super) struct Port {
@@ -92,6 +101,7 @@ impl World {
         let container = Container {
             capacity,
             contents: Contents::default(),
+            takes: None,
         };
         ContainerId(put(&mut self.containers, container))
     }
@@ -144,6 +154,30 @@ impl World {
         if let Some(container) = self.containers.get_mut(id.0 as usize).and_then(Option::as_mut) {
             container.capacity = capacity;
         }
+    }
+
+    /// Makes a container take these fluids alone, or with `None` any. What it
+    /// holds of others stays.
+    pub fn set_takes(&mut self, id: ContainerId, takes: Option<Vec<FluidId>>) {
+        if let Some(container) = self.containers.get_mut(id.0 as usize).and_then(Option::as_mut) {
+            container.takes = takes.map(|mut takes| {
+                takes.sort_unstable();
+                takes
+            });
+        }
+    }
+
+    /// Whether a container takes nothing of what an end has: most of that is
+    /// a fluid it refuses.
+    fn is_refused(&self, from: End, by: &Container) -> bool {
+        let main = match from {
+            _ if by.takes.is_none() => None,
+            End::Outside(fluid) => Some(fluid),
+            End::Container(id) => self.container(id).and_then(Contents::main),
+            End::Place(place) => self.sample(place.at).map(|sample| sample.fluid),
+            End::Air(_, only) => only,
+        };
+        main.is_some_and(|main| by.refuses(main))
     }
 
     /// Adds a port that moves `rate` cubic metres a second between two ends,
@@ -200,10 +234,11 @@ impl World {
     }
 
     /// Moves up to `amount` from one end to the other, and returns what moved:
-    /// less when there is less, or less room.
+    /// less when there is less, or less room, and only what the other end takes.
     pub fn transfer(&mut self, from: End, to: End, amount: Amount, terrain: &dyn Terrain) -> Contents {
         let room = match to {
             End::Container(id) => match self.containers.get(id.0 as usize).and_then(Option::as_ref) {
+                Some(container) if self.is_refused(from, container) => Amount::ZERO,
                 Some(container) => container.capacity - container.contents.total(),
                 None => Amount::ZERO,
             },
@@ -257,8 +292,16 @@ impl World {
             }
             End::Container(id) => {
                 if let Some(container) = self.containers.get_mut(id.0 as usize).and_then(Option::as_mut) {
+                    let mut refused = Contents::default();
+                    for (fluid, amount) in contents.clone().parts() {
+                        if container.refuses(fluid) {
+                            refused.add(fluid, amount);
+                            contents.add(fluid, -amount);
+                        }
+                    }
                     let taken = contents.take(container.capacity - container.contents.total());
                     container.contents.add_all(&taken);
+                    contents.add_all(&refused);
                 }
                 contents
             }
@@ -312,7 +355,8 @@ impl World {
     }
 
     /// The body every one of these columns rests in, when so small a change
-    /// would not show: then the body's amount changes and nothing moves.
+    /// would not show: then the body's amount changes and nothing moves. Where
+    /// nothing flows no change is too large.
     fn still_body(&self, columns: &[Column], amount: Amount) -> Option<crate::body::BodyId> {
         let limits = &self.limits;
         let mut found = None;
@@ -332,8 +376,8 @@ impl World {
             }
         }
         let body = self.body(found?)?;
-        body.hardly_moved_by(amount, limits.amount_per_depth, limits.wake)
-            .then_some(found?)
+        let is_small = body.hardly_moved_by(amount, limits.amount_per_depth, limits.wake);
+        (is_small || !self.settings.flows).then_some(found?)
     }
 
     /// The sheet of a tile whose span in a column holds height `z`, else the
@@ -415,6 +459,10 @@ impl World {
         if let Some(id) = self.still_body(&columns, contents.total()) {
             contents.parts().for_each(|part| self.meet(part.0));
             self.body_mut(id).expect("found above").contents.add_all(&contents);
+            return Contents::default();
+        }
+        if !self.settings.flows {
+            self.ledger.soaked.add_all(&contents);
             return Contents::default();
         }
         let main = contents.main().expect("a give of something");

@@ -239,6 +239,10 @@ pub(crate) struct Air {
 }
 
 impl Air {
+    pub fn set_settings(&mut self, settings: AirSettings) {
+        self.settings = settings;
+    }
+
     pub fn new(settings: AirSettings) -> Self {
         Self {
             settings,

@@ -288,6 +288,32 @@ impl Sheet {
         drawn as i32
     }
 
+    /// Takes a depth of its own from each fluid in a column that is open above,
+    /// less where it holds others too, and tells what went.
+    pub(crate) fn dry(&mut self, cell: usize, depth: impl Fn(FluidId) -> i32, mut taken: impl FnMut(FluidId, i32)) {
+        let all = self.depth[cell];
+        if all == 0 || self.top(cell) >= self.ceiling[cell] {
+            return;
+        }
+        let share = |fluid, held: i32| {
+            let part = i64::from(depth(fluid)) * i64::from(held);
+            // Rounded up: the last of a fluid goes too.
+            ((part + i64::from(all) - 1) / i64::from(all)).min(i64::from(held)) as i32
+        };
+        let mut own = all;
+        for carried in &mut self.carried {
+            let held = carried.depth[cell];
+            own -= held;
+            let part = share(carried.fluid, held);
+            carried.depth[cell] -= part;
+            self.depth[cell] -= part;
+            taken(carried.fluid, part);
+        }
+        let part = share(self.fluid, own);
+        self.depth[cell] -= part;
+        taken(self.fluid, part);
+    }
+
     pub(crate) fn is_dry(&self) -> bool {
         self.depth.iter().all(|&h| h == 0)
     }

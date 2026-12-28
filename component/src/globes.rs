@@ -48,7 +48,8 @@ impl Globe {
     /// its frame.
     pub fn around(&self, middle: DVec3, reach: f64) -> Area {
         let far = middle.length();
-        if !(reach < far) {
+        let is_beside = reach < far;
+        if !is_beside {
             return Area::whole(self.id);
         }
         let out = middle / far;

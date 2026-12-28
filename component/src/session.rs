@@ -10,30 +10,30 @@ use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
 use editor_task_queue::{ServiceDescription, ServiceHandle, ThreadRole};
-use fluids_sim::{BodySpec, FluidId, Place, Spot, Style};
+use fluids_sim::{Amount, BodySpec, Contents, FluidId, Place, Spot};
 use glam::{DMat4, DVec3, Vec3};
 use helio_water_api::{LiveSurface, SurfaceChange};
 use pulsar_class::replication::has_authority;
 use pulsar_component_lifecycle::{ActorCx, SessionKind, SessionScope, WorldActor};
+use pulsar_events::gamma::DynValue;
 use pulsar_scene_model::hierarchy_transform::world_matrix_of;
 use pulsar_scene_model::world_ext::SceneWorldExt;
 use pulsar_scene_model::{Name, Transient, Visibility};
 use pulsar_scenedb::{Component, Entity, World};
 use pulsar_world_registry::SystemContext;
 
-use crate::events::Ids;
+use crate::events::{self, Ids};
+use crate::fluids;
 use crate::globes::Globes;
 use crate::ground::{self, Source};
 use crate::kept;
 use crate::picture::{Part, Picture, Shown, Site};
+use crate::rules::Rules;
 use crate::seas;
 use crate::simulation::{Point, Shared, Thing};
 use crate::{
     FluidBodyComponent, FluidContainerComponent, FluidFireComponent, FluidPortComponent, FluidSensorComponent,
 };
-
-/// The level's setting (World Settings) that shows its fluids as blocks.
-pub const BLOCKS_SETTING: &str = "fluids_as_blocks";
 
 /// Frames between looks for an object that is not there.
 const LOOK_AGAIN: u64 = 30;
@@ -52,6 +52,8 @@ pub(crate) trait InFluid: Component {
 pub(crate) enum Not {
     /// It may be on a planet that is still being made.
     Yet,
+    /// By the level's rules.
+    Now,
     Ever(String),
 }
 
@@ -66,6 +68,7 @@ pub(crate) struct Scene<'a> {
     world: &'a World,
     names: &'a mut Names,
     pub globes: &'a Globes,
+    pub rules: &'a Rules,
     /// The object the component is on.
     pub owner: Entity,
 }
@@ -105,7 +108,7 @@ impl Scene<'_> {
     /// What rains on the component's object: metres of water a second.
     pub fn rain(&mut self) -> Result<f64, Not> {
         let at = self.object_at(self.owner)?.w_axis.truncate();
-        Ok(self.names.rain(self.world, self.owner, at))
+        Ok(self.names.rain(self.world, self.owner, at) * self.rules.rain)
     }
 }
 
@@ -163,12 +166,13 @@ struct Member {
 impl Member {
     /// Tells the fluid world what the component puts there now. False while
     /// that is not known.
-    fn tell(&mut self, world: &World, names: &mut Names, globes: &Globes, shared: &Shared) -> bool {
+    fn tell(&mut self, world: &World, names: &mut Names, globes: &Globes, rules: &Rules, shared: &Shared) -> bool {
         let owner = self.owner;
         let mut scene = Scene {
             world,
             names,
             globes,
+            rules,
             owner,
         };
         let now = (self.describe)(world, self.instance, &mut scene);
@@ -202,6 +206,7 @@ pub struct FluidSession {
     names: Names,
     sources: Vec<Source>,
     globes: Arc<Globes>,
+    rules: Rules,
     wind: Vec3,
     /// The scene's [`kept`] objects are of this session's world.
     keeps: bool,
@@ -217,8 +222,8 @@ pub struct FluidSession {
 }
 
 impl FluidSession {
-    fn start(kind: SessionKind, style: Style) -> Self {
-        let shared = Arc::new(Shared::drawn(style));
+    fn start(kind: SessionKind, rules: Rules) -> Self {
+        let shared = Arc::new(Shared::by(rules.clone()));
         let draws = kind != SessionKind::Headless;
         if !draws {
             shared.show();
@@ -239,6 +244,7 @@ impl FluidSession {
             names: Names::default(),
             sources: Vec::new(),
             globes: Arc::default(),
+            rules,
             wind: Vec3::ZERO,
             keeps: false,
             came_back: false,
@@ -254,13 +260,17 @@ impl FluidSession {
     }
 
     /// Begins with the fluid of a saved game, if the scene has one.
-    fn come_back(&mut self, world: &World) {
+    fn come_back(&mut self, world: &mut World) {
         if self.keeps || !kept::is_here(world) {
             return;
         }
+        if !self.rules.saved {
+            // Of a game that was saved while the level said so.
+            kept::forget(world);
+            return;
+        }
         self.keeps = true;
-        let cell = fluids_sim::Settings::default().cell.metres();
-        if let Some(saved) = kept::found(world, cell) {
+        if let Some(saved) = kept::found(world, self.rules.world.cell) {
             self.shared.restore(saved);
             // It may not be as the level has it.
             self.shared.show();
@@ -268,8 +278,10 @@ impl FluidSession {
         }
     }
 
-    /// Writes what containers hold in their components.
+    /// Writes what containers hold in their components, and tells of it.
     fn settle(&mut self, world: &mut World) {
+        // What comes from the ground comes in whole depths of a column.
+        let least = self.rules.world.cell.amount_per_depth();
         for (instance, contents) in self.shared.poured() {
             let Some(mut container) = world.get_mut::<FluidContainerComponent>(instance) else {
                 continue;
@@ -277,9 +289,12 @@ impl FluidSession {
             container.hold(&contents);
             // The fluid world told this, so it is not told back.
             if let Some(member) = self.members.get_mut(&instance.bits())
-                && let Some(Ok(Thing::Container { holds, .. })) = &mut member.told
+                && let Some(Ok(Thing::Container { holds, capacity, .. })) = &mut member.told
             {
-                *holds = contents;
+                let held = std::mem::replace(holds, contents);
+                if let Some(ids) = &self.events {
+                    tell_of_change(ids, (member.owner, instance), *capacity, least, &held, holds);
+                }
             }
         }
     }
@@ -418,6 +433,38 @@ impl Drop for FluidSession {
     }
 }
 
+/// Tells what a container got and lost, and whether that filled or emptied it.
+/// With less room than the `least` that comes from the ground it is full.
+fn tell_of_change(
+    ids: &Ids,
+    (owner, container): (Entity, Entity),
+    capacity: Amount,
+    least: i64,
+    held: &Contents,
+    holds: &Contents,
+) {
+    let mut change = holds.clone();
+    for (fluid, amount) in held.parts() {
+        change.add(fluid, -amount);
+    }
+    for (fluid, amount) in change.parts() {
+        let event = if amount > Amount::ZERO {
+            events::FILLED
+        } else {
+            events::POURED
+        };
+        let says = [DynValue::Str(fluids::name(fluid)), DynValue::F64(amount.litres().abs())];
+        ids.publish(event, owner, container, &says);
+    }
+    let is_full = |contents: &Contents| (capacity - contents.total()).0 < least;
+    if is_full(holds) && !is_full(held) {
+        ids.publish(events::FULL, owner, container, &[]);
+    }
+    if holds.is_empty() && !held.is_empty() {
+        ids.publish(events::EMPTY, owner, container, &[]);
+    }
+}
+
 /// The session's fluid world, on every fluid component in play and on the
 /// objects of seas: how a component's methods reach it, and whatever floats.
 /// Never saved.
@@ -439,13 +486,13 @@ impl FluidLink {
 /// The session's fluid world, and the thread that it runs on.
 fn running(scope: &mut SessionScope) -> &mut FluidSession {
     let kind = scope.kind();
-    let blocks = scope.setting(BLOCKS_SETTING).and_then(serde_json::Value::as_bool);
-    let style = if blocks == Some(true) {
-        Style::Blocks
-    } else {
-        Style::Smooth
-    };
-    scope.get_or_insert_with(|| FluidSession::start(kind, style))
+    let rules = Rules::of(scope);
+    let session = scope.get_or_insert_with(|| FluidSession::start(kind, rules.clone()));
+    if session.rules != rules {
+        session.shared.set_rules(rules.clone());
+        session.rules = rules;
+    }
+    session
 }
 
 fn begin<T: InFluid>(world: &mut World, cx: &mut ActorCx<'_>, instance: Entity) {
@@ -465,7 +512,13 @@ fn begin<T: InFluid>(world: &mut World, cx: &mut ActorCx<'_>, instance: Entity) 
     if !pulsar_gravity::wells(world).is_empty() {
         session.look(world, level);
     }
-    member.tell(world, &mut session.names, &session.globes, &session.shared);
+    member.tell(
+        world,
+        &mut session.names,
+        &session.globes,
+        &session.rules,
+        &session.shared,
+    );
     session.members.insert(instance.bits(), member);
 }
 
@@ -548,7 +601,13 @@ pub fn step(ctx: &mut SystemContext<'_>) {
     let world: &World = ctx.world;
     session.names.frame += 1;
     for member in session.members.values_mut() {
-        all_told &= member.tell(world, &mut session.names, &session.globes, &session.shared);
+        all_told &= member.tell(
+            world,
+            &mut session.names,
+            &session.globes,
+            &session.rules,
+            &session.shared,
+        );
     }
     if all_told && session.is_idle() {
         stop(ctx.world, scope);
@@ -570,7 +629,12 @@ pub fn step(ctx: &mut SystemContext<'_>) {
     }
     if let Some(ids) = &session.events {
         for crossing in session.shared.crossings() {
-            ids.publish(crossing.owner, crossing.sensor, crossing.submerged);
+            let event = if crossing.submerged {
+                events::SUBMERGED
+            } else {
+                events::SURFACED
+            };
+            ids.publish(event, crossing.owner, crossing.sensor, &[]);
         }
     }
 }
@@ -584,6 +648,12 @@ pub fn before_save(world: &mut World, scope: &mut SessionScope) {
     };
     // The components of a level that was just loaded have not begun.
     if !session.keeps && kept::is_here(world) {
+        return;
+    }
+    if !session.rules.saved {
+        // What containers hold goes with whoever carries them.
+        kept::forget(world);
+        session.settle(world);
         return;
     }
     session.keeps = true;

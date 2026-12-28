@@ -26,8 +26,8 @@ use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use fluids_sim::{
-    Amount, BallId, BodyId, BodySpec, BrickKey, Contents, FluidId, SavedBrick, SavedSquare, Settings, Standing,
-    Terrain, TileKey, World as Fluid,
+    Amount, BallId, BodyId, BodySpec, BrickKey, Contents, FluidId, SavedBrick, SavedSquare, Standing, Terrain, TileKey,
+    World as Fluid,
 };
 use pulsar_scene_model::attachments;
 use pulsar_scene_model::world_ext::SceneWorldExt;
@@ -191,7 +191,7 @@ impl Teller {
         {
             left -= usize::from(self.tell_square(world, key, now, say) > 0);
         }
-        let seconds = now.saturating_sub(self.counted) as f64 / f64::from(Settings::default().steps_per_second);
+        let seconds = now.saturating_sub(self.counted) as f64 / f64::from(world.settings().steps_per_second);
         self.room = (self.room + seconds * MOVING_BYTES_PER_S).min(MOVING_BYTES_PER_S);
         self.air_room = (self.air_room + seconds * AIR_BYTES_PER_S).min(AIR_BYTES_PER_S);
         self.counted = now;
@@ -824,7 +824,7 @@ mod tests {
     };
 
     fn lake(ground: &dyn Terrain) -> Fluid {
-        let mut world = Fluid::new(Settings::default(), fluids::all());
+        let mut world = Fluid::new(fluids_sim::Settings::default(), fluids::all());
         assert_eq!(world.settings().cell, CellSize::default());
         let spec = BodySpec {
             fluid: FluidId(0),

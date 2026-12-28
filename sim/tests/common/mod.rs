@@ -20,6 +20,7 @@ pub fn fluids() -> Fluids {
         chezy: 40.0,
         is_gas: false,
         warmth: 0.0,
+        dries: 1.0,
         burns: Some(Burning {
             into: SMOKE,
             makes: 1500.0,

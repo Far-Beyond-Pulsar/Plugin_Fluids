@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 use editor_task_queue::TaskContext;
 use fluids_sim::{
     AirSample, Amount, Area, Ball, BallId, Block, BodyId, BodySpec, ContainerId, Contents, End, Filled, FluidId, Hull,
-    Place, PortId, Saved, Settings, Spot, Style, Supply, World,
+    Place, PortId, Saved, Settings, Spot, Supply, World,
 };
 use glam::Vec3;
 use parking_lot::{Condvar, Mutex, MutexGuard, RwLock};
@@ -30,6 +30,7 @@ use crate::kept::{self, Part, State};
 use crate::liquids::{Sea, Squares};
 use crate::online::{Follower, Heard, Ids, Teller};
 use crate::picture::{Painter, Picture};
+use crate::rules::Rules;
 use crate::seas::Shores;
 
 /// Events kept for a game that does not collect them.
@@ -68,6 +69,8 @@ pub enum Thing {
         /// The object it is on.
         owner: Entity,
         capacity: Amount,
+        /// What goes into it ([`fluids::those`]).
+        takes: String,
         /// What it holds when it is placed.
         holds: Contents,
     },
@@ -184,6 +187,7 @@ pub struct Crossing {
 
 pub struct Simulation {
     world: World,
+    rules: Rules,
     /// The fluids the world knows are those as of this ([`fluids::changes`]).
     fluids: u64,
     ground: Ground,
@@ -215,7 +219,8 @@ impl Default for Simulation {
     fn default() -> Self {
         Self {
             fluids: fluids::changes(),
-            world: new_world(),
+            world: new_world(&Rules::default()),
+            rules: Rules::default(),
             ground: Ground::default(),
             things: BTreeMap::new(),
             containers: HashMap::new(),
@@ -232,8 +237,8 @@ impl Default for Simulation {
     }
 }
 
-fn new_world() -> World {
-    World::new(Settings::default(), fluids::all())
+fn new_world(rules: &Rules) -> World {
+    World::new(rules.world.clone(), fluids::all())
 }
 
 fn is_near(a: f64, b: f64) -> bool {
@@ -279,11 +284,32 @@ impl Simulation {
         &self.world
     }
 
+    /// Goes by other rules from now on. With columns of another width, or when
+    /// fluid begins or ceases to flow, it is another world, with every body
+    /// full.
+    fn set_rules(&mut self, rules: Rules) {
+        let made = |settings: &Settings| (settings.cell, settings.flows);
+        let is_other = made(&rules.world) != made(self.world.settings());
+        self.world.set_settings(rules.world.clone());
+        if rules.style != self.painter.style {
+            self.painter = Painter::new(rules.style);
+        }
+        self.rules = rules;
+        if is_other {
+            self.rebuild(None);
+        }
+    }
+
     /// Tells the world of fluids that are new, or flow another way now.
     fn learn_fluids(&mut self) {
         let changes = fluids::changes();
         if std::mem::replace(&mut self.fluids, changes) != changes {
             self.world.set_fluids(fluids::all());
+            for (_, thing, placed) in self.things.values() {
+                if let (Thing::Container { takes, .. }, Placed::Container(container)) = (thing, placed) {
+                    self.world.set_takes(*container, fluids::those(takes));
+                }
+            }
         }
     }
 
@@ -357,8 +383,9 @@ impl Simulation {
     fn change(&mut self, id: Entity, thing: Option<Thing>) {
         // A container keeps what it holds, and a sensor what it told.
         match (self.things.get_mut(&id.bits()), &thing) {
-            (Some((_, old, Placed::Container(container))), Some(Thing::Container { capacity, .. })) => {
+            (Some((_, old, Placed::Container(container))), Some(Thing::Container { capacity, takes, .. })) => {
                 self.world.set_capacity(*container, *capacity);
+                self.world.set_takes(*container, fluids::those(takes));
                 *old = thing.expect("matched above");
                 return;
             }
@@ -405,6 +432,7 @@ impl Simulation {
             }
             Thing::Container {
                 capacity,
+                takes,
                 holds: at_first,
                 ..
             } => {
@@ -413,6 +441,7 @@ impl Simulation {
                     self.world
                         .transfer(End::Outside(fluid), End::Container(container), amount, &self.ground);
                 }
+                self.world.set_takes(container, fluids::those(takes));
                 Placed::Container(container)
             }
             Thing::Sensor { .. } => Placed::Sensor { under: false },
@@ -574,6 +603,9 @@ impl Simulation {
     /// that is follows the fluid, so it is measured again for each.
     fn step(&mut self, seconds: f64) {
         self.take_lakes();
+        if !self.rules.world.flows {
+            return;
+        }
         self.let_gas_out();
         self.look_at_doors();
         self.light();
@@ -598,7 +630,7 @@ impl Simulation {
     /// Makes the fluid world again, as it was `saved` or with its bodies full
     /// and nothing flowing. Containers have what they held.
     fn rebuild(&mut self, saved: Option<Saved>) {
-        let old = std::mem::replace(&mut self.world, new_world());
+        let old = std::mem::replace(&mut self.world, new_world(&self.rules));
         self.unclaimed.clear();
         self.came_back = saved.is_some();
         self.world.set_wind(self.wind);
@@ -721,6 +753,7 @@ impl Simulation {
 
 #[derive(Default)]
 struct Inbox {
+    rules: Option<Rules>,
     /// The world as it was saved, to begin with.
     saved: Option<Saved>,
     /// Every component there is of the level has been placed: what was saved
@@ -773,11 +806,16 @@ pub struct Shared {
 }
 
 impl Shared {
-    /// The fluid world of a session that draws it in this style.
-    pub fn drawn(style: Style) -> Self {
+    /// The fluid world of a session, by a level's rules.
+    pub fn by(rules: Rules) -> Self {
         let shared = Self::default();
-        shared.simulation.lock().painter = Painter::new(style);
+        shared.set_rules(rules);
         shared
+    }
+
+    /// The level's rules from now on.
+    pub fn set_rules(&self, rules: Rules) {
+        self.inbox.lock().rules = Some(rules);
     }
 
     /// Places, changes or takes away what a component puts in the world.
@@ -852,9 +890,10 @@ impl Shared {
         if simulation.failures >= MOST_FAILURES {
             return None;
         }
-        let (saved, all_placed, changes, sources, globes, solids, wind, heard) = {
+        let (rules, saved, all_placed, changes, sources, globes, solids, wind, heard) = {
             let mut inbox = self.inbox.lock();
             (
+                inbox.rules.take(),
                 inbox.saved.take(),
                 std::mem::take(&mut inbox.all_placed),
                 std::mem::take(&mut inbox.changes),
@@ -866,6 +905,9 @@ impl Shared {
             )
         };
         let result = catch_unwind(AssertUnwindSafe(|| {
+            if let Some(rules) = rules {
+                simulation.set_rules(rules);
+            }
             if simulation.broken || saved.is_some() {
                 simulation.rebuild(saved);
             }
@@ -1083,8 +1125,6 @@ impl Shared {
 pub fn run(shared: &Shared, draws: bool, ctx: &TaskContext) {
     profiling::set_thread_name("Pulsar-Fluids");
     ctx.set_phase("Simulating");
-    let settings = Settings::default();
-    let step = 1.0 / f64::from(settings.steps_per_second);
     loop {
         ctx.set_idle(true);
         let (mut seconds, now, frames) = {
@@ -1099,6 +1139,10 @@ pub fn run(shared: &Shared, draws: bool, ctx: &TaskContext) {
         };
         ctx.set_idle(false);
         let started = Instant::now();
+        let settings = shared
+            .with(|simulation| simulation.rules.world.clone())
+            .unwrap_or_default();
+        let step = 1.0 / f64::from(settings.steps_per_second);
         // The rest of a long hitch is dropped: catching up would make another.
         seconds = seconds.min(step * f64::from(settings.most_steps));
         loop {
@@ -1121,6 +1165,8 @@ pub fn run(shared: &Shared, draws: bool, ctx: &TaskContext) {
 
 #[cfg(test)]
 mod tests {
+    use fluids_sim::Settings;
+
     use super::*;
 
     /// One that is not would be made again every frame.
@@ -1166,7 +1212,7 @@ mod tests {
         }
         assert_eq!(simulation.seas().count(), 0, "no ground holds it");
 
-        let mut server = new_world();
+        let mut server = new_world(&Rules::default());
         let id = server.add_body(lake, &Ground::default());
         let standing = server.stands(id);
         simulation.hear(vec![Heard::Fluid, Heard::Body(id, standing)]);

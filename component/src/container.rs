@@ -32,6 +32,10 @@ pub struct FluidContainerComponent {
     /// of the air.
     #[property(category = "Container")]
     pub fluid: FluidName,
+    /// What goes into it: fluids by their names, files or tags, with commas
+    /// between them: "water, drinkable". Empty: any.
+    #[property(category = "Container")]
+    pub takes: String,
     /// Metres around a point it scoops from and pours over.
     #[property(min = 0.0, max = 50.0, step = 0.1, category = "Container")]
     pub mouth_radius: f32,
@@ -49,6 +53,7 @@ impl Default for FluidContainerComponent {
             capacity_litres: 10.0,
             start_litres: 0.0,
             fluid: fluids::DEFAULT.into(),
+            takes: String::new(),
             mouth_radius: 0.5,
             holds: None,
         }
@@ -89,6 +94,7 @@ impl InFluid for FluidContainerComponent {
         Ok(Thing::Container {
             owner: scene.owner,
             capacity: litres(self.capacity_litres),
+            takes: self.takes.clone(),
             holds: self.holds()?,
         })
     }

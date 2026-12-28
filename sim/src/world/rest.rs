@@ -672,7 +672,11 @@ impl World {
     /// below and above two heights. What opened below a sea in between is dry
     /// until its water gets there: a mine under it stays dry.
     pub fn dug(&mut self, area: &Area, heights: [f64; 2], terrain: &dyn Terrain) {
-        let known = self.dig(area, heights, terrain);
+        let known = if self.settings.flows {
+            self.dig(area, heights, terrain)
+        } else {
+            HashSet::new()
+        };
         self.ground_changed(area, known, terrain);
     }
 
@@ -705,6 +709,9 @@ impl World {
             if let Some(body) = &mut self.bodies[index] {
                 body.waiting = waiting;
             }
+        }
+        if !self.settings.flows {
+            return;
         }
         for key in self.squares_in(area) {
             if filled.contains(&key) || known.contains(&key) {
