@@ -10,7 +10,8 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use fluids_sim::{
-    Area, Ball, Block, Cell, CellRect, CellSize, Columns, Door, Land, Pane, SOLID, Span, Spot, Terrain, depth, metres,
+    Area, Ball, Block, Cell, CellRect, CellSize, Columns, Door, GroundChange, Land, Pane, SOLID, Span, Spot, Terrain,
+    depth, metres,
 };
 use glam::DVec3;
 use pulsar_solids::round::{FACES, RoundArea};
@@ -39,23 +40,8 @@ pub fn same(a: &[Source], b: &[Source]) -> bool {
             .all(|((name, a), (other, b))| name == other && a.id == b.id && Arc::ptr_eq(&a.source, &b.source))
 }
 
-/// A change of the ground.
-#[derive(Clone, Debug, PartialEq)]
-pub struct Change {
-    pub area: Area,
-    /// Between which heights it was dug or filled in. None where all of it is
-    /// other ground: it was not known before, or it moved.
-    pub heights: Option<[f64; 2]>,
-}
-
-impl From<Area> for Change {
-    fn from(area: Area) -> Self {
-        Self { area, heights: None }
-    }
-}
-
 /// The level's solid things, joined.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct Ground {
     /// Those that are no planet, and which of their changes were heard.
     sources: Vec<(Arc<dyn SolidSource>, u64)>,
@@ -98,7 +84,7 @@ impl Ground {
     }
 
     /// Where the ground changed since the last call.
-    pub fn changes(&mut self, cell: CellSize) -> Vec<Change> {
+    pub fn changes(&mut self, cell: CellSize) -> Vec<GroundChange> {
         let mut regions = Vec::new();
         for (source, cursor) in &mut self.sources {
             *cursor = source.changes(*cursor, &mut regions);
@@ -108,7 +94,7 @@ impl Ground {
         if everywhere {
             changes.push(Area::PLANE.into());
         } else {
-            changes.extend(regions.iter().map(|region| flat(region, cell)));
+            changes.extend(joined(&regions).iter().map(|region| flat(region, cell)));
         }
         for (globe, cursor) in self.globes.all().iter().zip(&mut self.heard) {
             let mut own = Vec::new();
@@ -118,7 +104,7 @@ impl Ground {
                 continue;
             }
             own.extend(regions.iter().map(|region| globe.place.around(region)));
-            changes.extend(own.iter().filter_map(|region| round(region, globe, cell)));
+            changes.extend(joined(&own).iter().filter_map(|region| round(region, globe, cell)));
         }
         changes
     }
@@ -302,10 +288,34 @@ impl Face {
     }
 }
 
-fn flat(region: &Region, cell: CellSize) -> Change {
+/// Changes that lie together as one, where that takes in little that did not
+/// change: a source may tell of one edit in a hundred pieces, and each costs
+/// a look at the fluid around it.
+fn joined(regions: &[Region]) -> Vec<Region> {
+    let volume = |region: &Region| (region.max - region.min).max(DVec3::ZERO).element_product();
+    let mut all: Vec<Region> = Vec::new();
+    for &(mut region) in regions {
+        // What it was joined with may now reach others.
+        while let Some((n, both)) = all.iter().enumerate().find_map(|(n, other)| {
+            let both = Region {
+                min: region.min.min(other.min),
+                max: region.max.max(other.max),
+            };
+            let apart = volume(&region) + volume(other);
+            (apart.is_finite() && volume(&both) <= apart).then_some((n, both))
+        }) {
+            all.swap_remove(n);
+            region = both;
+        }
+        all.push(region);
+    }
+    all
+}
+
+fn flat(region: &Region, cell: CellSize) -> GroundChange {
     // A thin one may be between two columns.
     let [min, max] = [region.min - cell.metres(), region.max + cell.metres()];
-    Change {
+    GroundChange {
         area: Area::Flat {
             min: [min.x, min.z],
             max: [max.x, max.z],
@@ -316,13 +326,13 @@ fn flat(region: &Region, cell: CellSize) -> Change {
 
 /// A change of a planet in a region of its frame. None when that is farther
 /// from its ground than columns reach.
-fn round(region: &Region, globe: &Globe, cell: CellSize) -> Option<Change> {
+fn round(region: &Region, globe: &Globe, cell: CellSize) -> Option<GroundChange> {
     let half = (region.max - region.min).length() * 0.5;
     let middle = (region.max + region.min) * 0.5;
     let reaches = middle.length() - half < globe.ball.radius + metres(i32::MAX);
     let nearest = DVec3::ZERO.clamp(region.min, region.max);
     let farthest = region.min.abs().max(region.max.abs());
-    reaches.then(|| Change {
+    reaches.then(|| GroundChange {
         // A thin one may be between two columns.
         area: globe.around(middle, half + cell.metres()),
         heights: Some([nearest, farthest].map(|point| point.length() - globe.ball.radius)),
@@ -494,5 +504,27 @@ impl Terrain for Ground {
                 }
             }))
         }));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A trench told in pieces is a few changes, and holds every piece; what
+    /// is apart stays apart, and what has no end is not joined.
+    #[test]
+    fn changes_that_lie_together_are_one() {
+        let piece = |x: f64, y: f64| Region::around(DVec3::new(x, y, 0.0), DVec3::splat(4.0));
+        let mut pieces: Vec<Region> = (0..100).map(|n| piece(f64::from(n % 10), f64::from(n / 10))).collect();
+        pieces.push(piece(100.0, 0.0));
+        let whole = joined(&pieces);
+        assert_eq!(whole.len(), 2, "{whole:?}");
+        assert!(pieces.iter().all(|piece| whole.iter().any(|all| all.holds(piece))));
+        let deep = Region {
+            min: DVec3::new(0.0, f64::NEG_INFINITY, 0.0),
+            ..piece(0.0, 0.0)
+        };
+        assert_eq!(joined(&[deep, piece(50.0, 0.0), Region::EVERYWHERE]).len(), 3);
     }
 }

@@ -9,7 +9,7 @@ use crate::body::{Body, BodyId, BodySpec, NOT_WET, Rest, Supply, no_floors};
 use crate::contents::Contents;
 use crate::fluid::FluidId;
 use crate::kernel::{Ints, N, STRIDE, at};
-use crate::terrain::{Columns, Span, Terrain};
+use crate::terrain::{GroundChange, Span, Terrain};
 use crate::tile::{Around, Edge, Tile, TileKey};
 use crate::units::{Amount, SOLID, depth};
 
@@ -102,10 +102,7 @@ impl World {
     /// Finds the columns of one square that a body fills, or `None` while the
     /// ground is unknown.
     pub(super) fn fill(&self, id: BodyId, spec: &BodySpec, key: TileKey, terrain: &dyn Terrain) -> Option<Filled> {
-        let mut columns = Columns::default();
-        if !terrain.columns(key.ringed(), self.settings.cell, &mut columns) {
-            return None;
-        }
+        let columns = self.ground(key, terrain)?;
         let (level, bottom) = (depth(spec.level), depth(spec.bottom));
         let within: Vec<bool> = key.ringed().cells().map(self.grid.holds(&spec.area)).collect();
         let inside = |i: usize, j: usize| within[j * (N + 2) + i];
@@ -241,7 +238,7 @@ impl World {
             !self.rests.contains_key(&key),
             "a square at rest becomes a tile in `enter`"
         );
-        let tile = Tile::on(terrain, &self.grid, key, fluid)?;
+        let tile = self.tile_over(key, fluid, terrain)?;
         self.meet(fluid);
         Some(self.insert(tile))
     }
@@ -263,7 +260,7 @@ impl World {
             Some(main) if !body.spec.is_endless() => main,
             _ => body.spec.fluid,
         });
-        let mut tile = Tile::on(terrain, &self.grid, key, own)?;
+        let mut tile = self.tile_over(key, own, terrain)?;
         let rest = self.rests.remove(&key).expect("found above");
         self.stirred.insert(key);
         if rest.as_made {
@@ -498,7 +495,8 @@ impl World {
     /// calm in it goes with the last of its waves.
     fn fold(&mut self, slot: u32, calm_in: Option<BodyId>, terrain: &dyn Terrain) -> bool {
         let tile = self.tile(slot);
-        if !tile.links.is_empty() || tile.sheets[1..].iter().any(|sheet| !sheet.is_dry()) {
+        let has_caves = !tile.links.is_empty() || tile.sheets[1..].iter().any(|sheet| !sheet.is_dry());
+        if has_caves && !tile.home.is_some_and(|home| self.is_full_below(tile, home)) {
             return false;
         }
         // What stands in it holds part of the level up: it sleeps as a tile.
@@ -513,6 +511,9 @@ impl World {
             let cell = at(i, j);
             // The last of a wave on the shore runs back.
             if sheet.depth[cell] == 0 || calm_at.is_some_and(|level| sheet.floor[cell] >= level) {
+                // Dry land, with the sea in a cave under it.
+                let caves = tile.sheets[1..].iter().filter(|cave| cave.depth[cell] > 0);
+                floor[cell] = caves.map(|cave| cave.floor[cell]).max().unwrap_or(NOT_WET);
                 continue;
             }
             if sheet.ceiling[cell] != SOLID {
@@ -538,7 +539,7 @@ impl World {
         // under a lake sleeps in its tile.
         let is_under = |(floor, ceiling): (&i32, &i32)| *ceiling != SOLID && *floor < high;
         let mut others = tile.sheets[1..].iter();
-        if others.any(|sheet| sheet.floor.iter().zip(sheet.ceiling.iter()).any(is_under)) {
+        if !has_caves && others.any(|sheet| sheet.floor.iter().zip(sheet.ceiling.iter()).any(is_under)) {
             return false;
         }
         if high == i32::MIN {
@@ -553,9 +554,14 @@ impl World {
                 (self.body_for(slot, level), level)
             }
         };
+        let as_made = self.as_made(id, self.tile(slot).key, &floor, level, terrain);
+        // Only of one that is as a sea made it is it known that they are full.
+        if has_caves && as_made.is_none() {
+            return false;
+        }
         let tile = self.remove(slot);
         let per_depth = self.limits.amount_per_depth;
-        let mut rest = match self.as_made(id, tile.key, &floor, level, terrain) {
+        let mut rest = match as_made {
             Some(rest) => {
                 self.changed.remove(&tile.key);
                 rest
@@ -572,6 +578,31 @@ impl World {
         self.body_mut(id).expect("found by `body_for`").settle(per_depth);
         self.rests.insert(tile.key, rest);
         true
+    }
+
+    /// Whether the caves of a tile are as a sea has them: full where they are
+    /// below it, and dry above.
+    fn is_full_below(&self, tile: &Tile, id: BodyId) -> bool {
+        let Some(sea) = self.body(id).filter(|body| body.spec.is_sea()) else {
+            return false;
+        };
+        let bottom = depth(sea.spec.bottom);
+        let in_sea = self.grid.holds(&sea.spec.area);
+        let cells = tile.key.cells().enumerate();
+        cells
+            .map(|(n, cell)| (at(n % N + 1, n / N + 1), cell))
+            .all(|(at, cell)| {
+                let mut caves = tile.sheets[1..].iter().filter(|sheet| sheet.floor[at] != SOLID);
+                caves.all(|sheet| {
+                    let (floor, ceiling) = (sheet.floor[at], sheet.ceiling[at]);
+                    if floor >= sea.level || ceiling <= bottom || !in_sea(cell) {
+                        return sheet.depth[at] == 0;
+                    }
+                    let [step, _] = self.consts(tile, sheet.fluid);
+                    let head = step.head(floor, ceiling, sheet.depth[at]);
+                    head.abs_diff(sea.level) <= self.limits.calm as u32
+                })
+            })
     }
 
     /// Adds a square's columns to a body that stands at `level`, and measures
@@ -593,7 +624,9 @@ impl World {
         if !self.changed.contains(&key) {
             return None;
         }
-        let made = self.fill(id, spec, key, terrain).filter(|made| !made.live)?.rest;
+        let made = self.fill(id, spec, key, terrain)?;
+        // A sea lies over its caves, as when it was looked at.
+        let made = (!made.live || spec.is_sea()).then_some(made.rest)?;
         let near = made.precision().max(self.limits.wake);
         let same = (1..=N).flat_map(|j| (1..=N).map(move |i| (i, j))).all(|(i, j)| {
             match (floor[at(i, j)], made.floor(i, j)) {
@@ -664,24 +697,38 @@ impl World {
     /// Where nothing came to a sea before, it fills the new ground as if that
     /// had always been there: [`Self::dug`] is for ground that was known.
     pub fn terrain_changed(&mut self, area: &Area, terrain: &dyn Terrain) {
-        self.look_again(area);
-        self.ground_changed(area, HashSet::new(), terrain);
+        self.ground_changed(&[(*area).into()], terrain);
     }
 
     /// [`Self::terrain_changed`] of ground that was known, and is what it was
     /// below and above two heights. What opened below a sea in between is dry
     /// until its water gets there: a mine under it stays dry.
     pub fn dug(&mut self, area: &Area, heights: [f64; 2], terrain: &dyn Terrain) {
-        let known = if self.settings.flows {
-            self.dig(area, heights, terrain)
-        } else {
-            HashSet::new()
-        };
-        self.ground_changed(area, known, terrain);
+        let area = *area;
+        let heights = Some(heights);
+        self.ground_changed(&[GroundChange { area, heights }], terrain);
+    }
+
+    /// Several changes of the ground at once: [`Self::dug`] where one has
+    /// heights, else [`Self::terrain_changed`]. The ground is as it is after
+    /// all of them, and is read once however many are at one place.
+    pub fn ground_changed(&mut self, changes: &[GroundChange], terrain: &dyn Terrain) {
+        for change in changes {
+            self.known.changed(&change.area, &self.grid);
+        }
+        for GroundChange { area, heights } in changes {
+            let mut known = HashSet::new();
+            match heights {
+                Some(heights) if self.settings.flows => known = self.dig(area, *heights, terrain),
+                Some(_) => {}
+                None => self.look_again(area),
+            }
+            self.follow_ground(area, known, terrain);
+        }
     }
 
     /// The change of the ground in the squares that are not in `known`.
-    fn ground_changed(&mut self, area: &Area, known: HashSet<TileKey>, terrain: &dyn Terrain) {
+    fn follow_ground(&mut self, area: &Area, known: HashSet<TileKey>, terrain: &dyn Terrain) {
         // What waits is filled first: a square at rest looks at the ones
         // beside it.
         let mut filled = self.come_back(Some(area), terrain);
@@ -742,10 +789,9 @@ impl World {
 
     /// Whether the ground of a square at rest is no longer what it was.
     fn square_changed(&self, key: TileKey, terrain: &dyn Terrain) -> bool {
-        let mut columns = Columns::default();
-        if !terrain.columns(key.ringed(), self.settings.cell, &mut columns) {
+        let Some(columns) = self.ground(key, terrain) else {
             return false;
-        }
+        };
         let rest = &self.rests[&key];
         let level = self.body(rest.body).map_or(0, |body| body.level);
         let width = N + 2;
@@ -803,7 +849,7 @@ impl World {
     fn rebuild(&mut self, key: TileKey, terrain: &dyn Terrain) {
         let slot = self.by_key[&key];
         let base = self.tile(slot).sheets[0].fluid;
-        let Some(mut new) = Tile::on(terrain, &self.grid, key, base) else {
+        let Some(mut new) = self.tile_over(key, base, terrain) else {
             return;
         };
         if same_ground(self.tile(slot), &new) {

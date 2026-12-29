@@ -164,6 +164,47 @@ fn a_change_of_everything_costs_what_the_world_holds() {
     assert_exact(&world);
 }
 
+/// A player who digs a shore the waves are at: water comes and goes, and the
+/// ground is asked for what the spade changed.
+#[test]
+fn digging_a_shore_reads_what_was_dug() {
+    let (dug, asked) = (Cell::new(0), Cell::new(0));
+    let ground = Ground(|x: f64, y: f64| {
+        asked.set(asked.get() + 1);
+        let pit = (0..dug.get()).any(|n| (x - 0.5 * f64::from(n)).hypot(y - 8.0) < 1.0);
+        open(x * 0.1 - if pit { 1.0 } else { 0.0 })
+    });
+    let mut world = world(Settings::default());
+    world.add_body(
+        BodySpec {
+            area: Area::PLANE,
+            supply: Supply::Sea,
+            ..pool(WATER, [0.0; 2], [1.0; 2], 0.0)
+        },
+        &ground,
+    );
+    let mut most = 0;
+    for n in 0..60 {
+        dug.set(n + 1);
+        let x = 0.5 * f64::from(n);
+        let area = Area::Flat {
+            min: [x - 1.0, 7.0],
+            max: [x + 1.0, 9.0],
+        };
+        world.dug(&area, [x * 0.1 - 1.1, x * 0.1 + 0.1], &ground);
+        for _ in 0..20 {
+            world.step(&ground);
+        }
+        // The first find squares nobody read.
+        let read = asked.take();
+        most = most.max(if n < 10 { 0 } else { read });
+        assert_exact(&world);
+    }
+    println!("{most} columns at most, {:?}", world.stats());
+    // Two new squares and their rings at a time, and not what is there.
+    assert!(most <= 3 * 34 * 34, "{most}");
+}
+
 /// Flat ground at 0 m, walled in at 32 x 32 m, unknown until it is loaded.
 struct Loading<'a>(&'a Cell<bool>);
 

@@ -144,6 +144,22 @@ gave is what it owes.
 - **Coming to rest.** A tile whose water stood within a quarter of `swell` of
   the level for a second is part of the body again.
 
+## What is kept of the ground
+
+Asking the ground for a column can cost its owner much more than a step does, so
+a world asks once (`src/world/known.rs`).
+
+- It keeps the columns of the last squares that it asked for, at most 1024 of
+  them, each with the ring around it.
+- `World::dug`, `World::terrain_changed` and `World::ground_changed` say where the
+  ground is another. Only the columns there are asked for again, and
+  `World::ground_changed` takes many changes at once: a square that several of
+  them touch is read once.
+- `World::ahead` names the squares that the next steps are likely to need, near a
+  solid or where a sea is asked for, and `Ahead::read` reads them without the
+  world. Who shares a world behind a lock reads before taking it, so nothing waits
+  for the ground.
+
 ## Seas
 
 A sea (`Supply::Sea`) is an endless body of any size, all of the plane
@@ -155,6 +171,10 @@ something comes to it (`src/world/sea.rs`).
   the sea was made and that nothing came to for 512 steps is let go.
   `World::sample` answers for the others without looking: the ground there is
   not known, so its floor is infinitely deep.
+- **Caves under it.** A square at rest names one floor of a column. Under a sea as
+  it was made the caves are full, so a tile beside it finds them full and not dry:
+  a wave over caves wakes the squares it reaches, as one over rock does. A tile
+  whose caves are as the sea has them rests again (`tests/sea.rs`).
 - **Edits of the ground** go through `World::dug`, with the heights between which
   it changed. What they open below the level is dry at first when the sea was
   not there, and a mine under the sea stays dry until something joins them. A

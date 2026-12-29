@@ -257,7 +257,7 @@ impl World {
             if self.rests.contains_key(&key) {
                 self.enter(key, base, terrain);
             }
-            if let Some(tile) = Tile::on(terrain, &self.grid, key, base) {
+            if let Some(tile) = self.tile_over(key, base, terrain) {
                 let saved = self.coming.remove(&key).expect("one that is due");
                 moves.extend(self.put_tile(tile, saved));
                 back.insert(key);
