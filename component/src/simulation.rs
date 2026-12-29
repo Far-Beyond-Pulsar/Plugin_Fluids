@@ -18,7 +18,7 @@ use fluids_sim::{
     Place, PortId, Saved, Settings, Spot, Supply, World,
 };
 use glam::{DVec3, Vec3};
-use parking_lot::{Condvar, Mutex, MutexGuard, RwLock};
+use parking_lot::{Condvar, Mutex, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use pulsar_liquids::Solid;
 use pulsar_scenedb::Entity;
 
@@ -224,7 +224,6 @@ pub struct Simulation {
     hulls: Vec<Hull>,
     /// The level's air. None: it is still.
     air: Option<pulsar_air::Air>,
-    painter: Painter,
     /// A step failed halfway: the world is made again before the next.
     broken: bool,
     /// Times the world was made again: its revisions start over.
@@ -247,7 +246,6 @@ impl Default for Simulation {
             came_back: false,
             hulls: Vec::new(),
             air: None,
-            painter: Painter::default(),
             broken: false,
             rebuilt: 0,
             failures: 0,
@@ -310,9 +308,6 @@ impl Simulation {
         let made = |settings: &Settings| (settings.cell, settings.flows);
         let is_other = made(&rules.world) != made(self.world.settings());
         self.world.set_settings(rules.world.clone());
-        if rules.style != self.painter.style {
-            self.painter = Painter::new(rules.style);
-        }
         self.rules = rules;
         if is_other {
             self.rebuild(None);
@@ -659,7 +654,6 @@ impl Simulation {
         for globe in self.ground.globes().all() {
             self.world.set_ball(globe.id, globe.ball.radius, globe.ball.gravity);
         }
-        self.painter = Painter::new(self.painter.style);
         for (id, thing, placed) in std::mem::take(&mut self.things).into_values() {
             let holds = match placed {
                 Placed::Container(container) => old.container(container).cloned(),
@@ -725,6 +719,17 @@ impl Simulation {
                 }),
                 _ => None,
             })
+    }
+
+    /// It starts again, if it may.
+    fn fail(&mut self) {
+        self.broken = true;
+        self.failures += 1;
+        if self.failures < MOST_FAILURES {
+            tracing::error!("the fluid simulation failed: it starts again with every body full");
+        } else {
+            tracing::error!("the fluid simulation failed {MOST_FAILURES} times: fluids stay still");
+        }
     }
 
     /// The object of each sea.
@@ -840,7 +845,10 @@ pub struct Shared {
     /// Taken after `simulation` when both are.
     inbox: Mutex<Inbox>,
     wake: Condvar,
-    simulation: Mutex<Simulation>,
+    /// Written while a step is made, and only read while its picture is: that
+    /// takes longer, and physics asks for the water all the while.
+    simulation: RwLock<Simulation>,
+    painter: Mutex<Painter>,
     /// These four are taken last, and only for a moment.
     readings: Mutex<HashMap<Entity, Reading>>,
     /// What containers hold now, of those whose components do not say so yet.
@@ -946,7 +954,7 @@ impl Shared {
     /// Runs `work` on the fluid world as it is after every change so far.
     /// None when it failed.
     pub fn with<R>(&self, work: impl FnOnce(&mut Simulation) -> R) -> Option<R> {
-        let mut simulation = self.simulation.lock();
+        let mut simulation = self.simulation.write();
         if simulation.failures >= MOST_FAILURES {
             return None;
         }
@@ -998,16 +1006,10 @@ impl Shared {
             result
         }));
         if result.is_err() {
-            simulation.broken = true;
-            simulation.failures += 1;
-            if simulation.failures < MOST_FAILURES {
-                tracing::error!("the fluid simulation failed: it starts again with every body full");
-            } else {
-                tracing::error!("the fluid simulation failed {MOST_FAILURES} times: fluids stay still");
-            }
+            simulation.fail();
         }
         // Whoever waits goes next, so a script never waits for two steps.
-        MutexGuard::unlock_fair(simulation);
+        RwLockWriteGuard::unlock_fair(simulation);
         result.ok()
     }
 
@@ -1016,7 +1018,7 @@ impl Shared {
     /// how deep it is there all the while.
     fn look_ahead(&self) {
         let (ahead, ground) = {
-            let simulation = self.simulation.lock();
+            let simulation = self.simulation.read();
             if simulation.broken || !simulation.rules.world.flows {
                 return;
             }
@@ -1031,9 +1033,9 @@ impl Shared {
     /// Reads the fluid world as the last step left it. None while it is not
     /// whole.
     pub(crate) fn look<R>(&self, read: impl FnOnce(&World) -> R) -> Option<R> {
-        let simulation = self.simulation.lock();
+        let simulation = self.simulation.read();
         let result = (!simulation.broken).then(|| read(&simulation.world));
-        MutexGuard::unlock_fair(simulation);
+        RwLockReadGuard::unlock_fair(simulation);
         result
     }
 
@@ -1044,7 +1046,7 @@ impl Shared {
         if anew {
             teller.start_over();
         }
-        let Some(mut simulation) = self.simulation.try_lock_for(PATIENCE) else {
+        let Some(mut simulation) = self.simulation.try_write_for(PATIENCE) else {
             return;
         };
         let Simulation {
@@ -1054,7 +1056,7 @@ impl Shared {
             return;
         }
         teller.tell(world, *rebuilt, say);
-        MutexGuard::unlock_fair(simulation);
+        RwLockWriteGuard::unlock_fair(simulation);
         teller.tell_containers(scene, self, say);
     }
 
@@ -1092,7 +1094,7 @@ impl Shared {
     /// Notes where there is fluid now.
     fn survey(&self) {
         let now = {
-            let simulation = self.simulation.lock();
+            let simulation = self.simulation.read();
             let squares = self.squares.read();
             if simulation.failures >= MOST_FAILURES {
                 Some(Squares::default())
@@ -1158,14 +1160,24 @@ impl Shared {
 
     /// Makes the surface as it is `now`, in game time.
     fn paint(&self, now: f64) {
-        if let Some(picture) = self
-            .with(|simulation| {
-                let seas = simulation.sea_objects();
-                simulation.painter.paint(&simulation.world, &seas, now)
-            })
-            .flatten()
-        {
-            *self.picture.lock() = Some(picture);
+        let mut painter = self.painter.lock();
+        let picture = {
+            let simulation = self.simulation.read();
+            if simulation.broken {
+                return;
+            }
+            catch_unwind(AssertUnwindSafe(|| {
+                painter.is_of(simulation.rebuilt, simulation.rules.style);
+                painter.paint(&simulation.world, &simulation.sea_objects(), now)
+            }))
+        };
+        match picture {
+            Ok(None) => {}
+            Ok(picture) => *self.picture.lock() = picture,
+            Err(_) => {
+                *painter = Painter::default();
+                self.simulation.write().fail();
+            }
         }
     }
 
@@ -1295,5 +1307,20 @@ mod tests {
         simulation.hear(vec![Heard::Fluid, Heard::Body(id, standing)]);
         assert_eq!(simulation.seas().count(), 1);
         assert_eq!(simulation.world.bodies().count(), 1);
+    }
+
+    /// Physics asks for the water at each of its steps, and a picture of much
+    /// that moves takes longer than one.
+    #[test]
+    fn the_water_can_be_looked_at_while_it_is_painted() {
+        let shared = Shared::default();
+        let _painting = shared.simulation.read();
+        let looked = std::thread::scope(|scope| {
+            let (say, hear) = std::sync::mpsc::channel();
+            let shared = &shared;
+            scope.spawn(move || say.send(shared.look(|world| world.bodies().count())));
+            hear.recv_timeout(Duration::from_secs(5))
+        });
+        assert_eq!(looked, Ok(Some(0)));
     }
 }

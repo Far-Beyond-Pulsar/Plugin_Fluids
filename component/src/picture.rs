@@ -141,7 +141,9 @@ struct Square {
 /// Keeps what of the surface did not change.
 #[derive(Default)]
 pub(crate) struct Painter {
-    pub style: Style,
+    style: Style,
+    /// Which of the simulation's worlds it knows.
+    of: u32,
     /// The revisions of the world and of its air when it was last looked at.
     seen: Option<[u64; 2]>,
     /// The fluids looked like this ([`fluids::looks`]).
@@ -154,11 +156,19 @@ pub(crate) struct Painter {
 }
 
 impl Painter {
-    pub fn new(style: Style) -> Self {
+    fn new(of: u32, style: Style) -> Self {
         Self {
             style,
+            of,
             looks: fluids::looks(),
             ..Self::default()
+        }
+    }
+
+    /// It paints this world, and in this style.
+    pub fn is_of(&mut self, of: u32, style: Style) {
+        if (self.of, self.style) != (of, style) {
+            *self = Self::new(of, style);
         }
     }
 
@@ -187,7 +197,7 @@ impl Painter {
     /// are the objects of its seas.
     pub fn paint(&mut self, world: &World, seas: &HashMap<BodyId, Entity>, now: f64) -> Option<Picture> {
         if self.looks != fluids::looks() {
-            *self = Self::new(self.style);
+            *self = Self::new(self.of, self.style);
         }
         let revisions = [world.revision(), world.air_revision()];
         let seen = self.seen.replace(revisions);

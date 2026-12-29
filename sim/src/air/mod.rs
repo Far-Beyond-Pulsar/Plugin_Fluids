@@ -217,7 +217,7 @@ struct Laid {
 
 /// The wind at a point, metres a second: of the plane, whose axes are x, y and
 /// up, or of a ball, in its frame.
-pub type Winds = Box<dyn Fn(Option<BallId>, [f64; 3]) -> [f64; 3] + Send>;
+pub type Winds = Box<dyn Fn(Option<BallId>, [f64; 3]) -> [f64; 3] + Send + Sync>;
 
 /// Gas that lies still stirs when the wind there becomes another by this, m/s.
 const STIRS: f32 = 0.5;
