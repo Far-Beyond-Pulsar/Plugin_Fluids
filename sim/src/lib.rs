@@ -24,7 +24,7 @@ mod world;
 
 pub use air::{
     AirSample, AirSettings, AirStats, AirValues, BRICK_CELLS, BRICK_POINTS, BrickKey, BrickView, Door, Filled,
-    SavedBrick,
+    SavedBrick, Winds,
 };
 pub use area::Area;
 pub use body::{BodyId, BodySpec, Supply};

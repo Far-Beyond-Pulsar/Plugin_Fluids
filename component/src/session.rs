@@ -11,7 +11,7 @@ use std::sync::Arc;
 
 use editor_task_queue::{ServiceDescription, ServiceHandle, ThreadRole};
 use fluids_sim::{Amount, BodySpec, Contents, FluidId, Place, Spot};
-use glam::{DMat4, DVec3, Vec3};
+use glam::{DMat4, DVec3};
 use helio_water_api::{LiveSurface, SurfaceChange};
 use pulsar_class::replication::has_authority;
 use pulsar_component_lifecycle::{ActorCx, SessionKind, SessionScope, WorldActor};
@@ -207,7 +207,6 @@ pub struct FluidSession {
     sources: Vec<Source>,
     globes: Arc<Globes>,
     rules: Rules,
-    wind: Vec3,
     /// The scene's [`kept`] objects are of this session's world.
     keeps: bool,
     /// It began with a saved world, and not every component has had its turn
@@ -245,7 +244,6 @@ impl FluidSession {
             sources: Vec::new(),
             globes: Arc::default(),
             rules,
-            wind: Vec3::ZERO,
             keeps: false,
             came_back: false,
             events: None,
@@ -352,16 +350,6 @@ impl FluidSession {
             if site.ball.is_some() && world.is_alive(*object) {
                 world.insert(*object, site.transform(&self.globes));
             }
-        }
-    }
-
-    /// Tells the fluid world when the level's wind is another. Gusts are for
-    /// what sways: gas goes with what they come to.
-    fn feel_wind(&mut self, world: &World) {
-        let wind = pulsar_air::wind(world).map_or(Vec3::ZERO, |wind| wind.velocity);
-        if wind != self.wind {
-            self.wind = wind;
-            self.shared.set_wind(wind);
         }
     }
 
@@ -596,7 +584,7 @@ pub fn step(ctx: &mut SystemContext<'_>) {
     if session.look(ctx.world, level) {
         session.carry(ctx.world);
     }
-    session.feel_wind(ctx.world);
+    session.shared.set_air(pulsar_air::air(ctx.world));
     let seas = seas::seas(ctx.world, &session.globes);
     let mut all_told = session.tell_of(ctx.world, seas);
     let world: &World = ctx.world;

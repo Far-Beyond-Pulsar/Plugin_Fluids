@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use super::World;
 use super::fire::Fire;
-use crate::air::{AirSample, AirStats, AirValues, BrickKey, BrickView, Door, Filled, SavedBrick};
+use crate::air::{AirSample, AirStats, AirValues, BrickKey, BrickView, Door, Filled, SavedBrick, Winds};
 use crate::area::Area;
 use crate::contents::Contents;
 use crate::fluid::FluidId;
@@ -78,9 +78,10 @@ impl World {
         self.air.beside(key)
     }
 
-    /// The wind in the open, metres a second along the plane's two axes.
-    pub fn set_wind(&mut self, wind: [f32; 2]) {
-        self.air.set_wind(wind);
+    /// The wind in the open from now on. It is asked for in every brick with
+    /// gas, each time the air steps.
+    pub fn set_winds(&mut self, winds: Winds) {
+        self.air.set_winds(winds);
     }
 
     /// What is solid and moves, as it is now: doors, lifts. Gas goes round it,

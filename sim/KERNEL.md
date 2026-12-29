@@ -204,13 +204,14 @@ is one at the pressure of the air.
   parts that hang together are a pocket. Two rooms beside each other share cells and no
   pocket. Panes and doors shut what lies on both sides of them, however thin.
 - Ten steps a second. What drives the air: warmth, how heavy its gases are, the wind in
-  the open. A pressure solve over the links between pockets keeps as much coming in as
+  the open. The wind is asked for in the middle of each brick at each step, so a gust
+  passes from one to the next. A pressure solve over the links between pockets keeps as much coming in as
   goes out, to 0.3 L/s a pocket or 48 rounds. A link of a small area slows the flow as an
   opening does.
 - What a pocket holds moves in whole units along its links, so amounts are exact. The
   shares are floats.
 - A brick whose air is slower than 3 cm/s for 3 s sleeps. A room full of gas costs
-  nothing until a door moves.
+  nothing until a door moves, and gas in the open until the wind there changes by 0.5 m/s.
 - Under the sky gas fades: two thirds go with the wind in a minute near the ground, in
   12 s high over it. That is entered as `thinned`. Under a roof none does.
 - At most 96 bricks. Past them gas goes with the wind instead of spreading on.

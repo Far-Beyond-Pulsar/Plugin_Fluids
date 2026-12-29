@@ -17,7 +17,7 @@ use fluids_sim::{
     AirSample, Amount, Area, Ball, BallId, Block, BodyId, BodySpec, ContainerId, Contents, End, Filled, FluidId, Hull,
     Place, PortId, Saved, Settings, Spot, Supply, World,
 };
-use glam::Vec3;
+use glam::{DVec3, Vec3};
 use parking_lot::{Condvar, Mutex, MutexGuard, RwLock};
 use pulsar_liquids::Solid;
 use pulsar_scenedb::Entity;
@@ -222,8 +222,8 @@ pub struct Simulation {
     came_back: bool,
     /// What floats or stands in the fluid.
     hulls: Vec<Hull>,
-    /// Metres a second along the plane's two axes.
-    wind: [f32; 2],
+    /// The level's air. None: it is still.
+    air: Option<pulsar_air::Air>,
     painter: Painter,
     /// A step failed halfway: the world is made again before the next.
     broken: bool,
@@ -246,7 +246,7 @@ impl Default for Simulation {
             unclaimed: Vec::new(),
             came_back: false,
             hulls: Vec::new(),
-            wind: [0.0; 2],
+            air: None,
             painter: Painter::default(),
             broken: false,
             rebuilt: 0,
@@ -655,7 +655,7 @@ impl Simulation {
         let old = std::mem::replace(&mut self.world, new_world(&self.rules));
         self.unclaimed.clear();
         self.came_back = saved.is_some();
-        self.world.set_wind(self.wind);
+        self.feel_wind();
         if let Some(saved) = saved {
             let ids = self.world.restore(saved, &self.ground).into_values();
             // They claim theirs in the order they were made in.
@@ -676,6 +676,27 @@ impl Simulation {
         self.follower.start_over(&mut self.world, &self.ground);
         self.broken = false;
         self.rebuilt += 1;
+    }
+
+    /// Lets the level's wind blow on the gas, on its planets too.
+    fn feel_wind(&mut self) {
+        let (air, globes) = (self.air, self.ground.globes().clone());
+        self.world.set_winds(Box::new(move |ball, point| {
+            let Some(air) = air else {
+                return [0.0; 3];
+            };
+            // (On the plane up is the third axis, in the world the second.)
+            let [x, y, z] = point;
+            let Some(ball) = ball else {
+                let wind = air.at(DVec3::new(x, z, y));
+                return [wind.x, wind.z, wind.y].map(f64::from);
+            };
+            let Some(globe) = globes.get(ball) else {
+                return [0.0; 3];
+            };
+            let wind = air.at(globe.place.to_world(DVec3::from_array(point)));
+            (globe.place.rotation.inverse() * wind.as_dvec3()).to_array()
+        }));
     }
 
     /// Lets go of what was saved and is of nothing in the level.
@@ -806,7 +827,8 @@ struct Inbox {
     sources: Option<Vec<Source>>,
     globes: Option<Arc<Globes>>,
     solids: Option<Vec<Solid>>,
-    wind: Option<Vec3>,
+    /// None: it is what it was.
+    air: Option<Option<pulsar_air::Air>>,
     /// What the server said.
     heard: Vec<Heard>,
     /// Game time not simulated yet, in seconds.
@@ -895,9 +917,9 @@ impl Shared {
         self.inbox.lock().solids = Some(solids);
     }
 
-    /// The level's wind from now on, metres a second.
-    pub fn set_wind(&self, wind: Vec3) {
-        self.inbox.lock().wind = Some(wind);
+    /// The level's wind from now on and where its gusts are, if it has one.
+    pub fn set_air(&self, air: Option<pulsar_air::Air>) {
+        self.inbox.lock().air = Some(air);
     }
 
     /// `seconds` of game time went by. Returns what it is now.
@@ -933,7 +955,7 @@ impl Shared {
         if simulation.failures >= MOST_FAILURES {
             return None;
         }
-        let (rules, saved, all_placed, changes, sources, globes, solids, wind, heard) = {
+        let (rules, saved, all_placed, changes, sources, globes, solids, air, heard) = {
             let mut inbox = self.inbox.lock();
             (
                 inbox.rules.take(),
@@ -943,7 +965,7 @@ impl Shared {
                 inbox.sources.take(),
                 inbox.globes.take(),
                 inbox.solids.take(),
-                inbox.wind.take(),
+                inbox.air.take(),
                 std::mem::take(&mut inbox.heard),
             )
         };
@@ -962,10 +984,9 @@ impl Shared {
             if !heard.is_empty() {
                 simulation.hear(heard);
             }
-            if let Some(wind) = wind {
-                let wind = [wind.x, wind.z];
-                simulation.wind = wind;
-                simulation.world.set_wind(wind);
+            if let Some(air) = air {
+                simulation.air = air;
+                simulation.feel_wind();
             }
             if let Some(solids) = solids {
                 let cell = simulation.world.settings().cell.metres();

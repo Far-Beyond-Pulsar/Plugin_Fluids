@@ -51,7 +51,8 @@ Gas is where the level lets it be. It fills a room, goes under a door's lintel t
 and leaves by a broken window while fresh air comes in below. A wall or a window of any
 thickness holds it (`SolidSource::panels`), and so does a door: whatever moves and is solid
 shuts what it stands in, and the gas goes on when it no longer does. The wind of the
-scene (`pulsar_air`) blows it along outside and through open rooms.
+scene (`pulsar_air`) blows it along outside and through open rooms, on planets too, and
+harder where a gust passes: the gust that bends the grass takes the smoke over it along.
 
 Oil and methane burn, and turn into smoke. A fire warms the air, so its smoke rises,
 and it goes out where its smoke leaves it nothing to breathe. Its flames light what is
@@ -67,7 +68,6 @@ What it does not do:
 
 - A door holds gas, not water.
 - Water that fills a room does not push the gas out of it: what has no room left is lost, and accounted as `buried`.
-- The wind does not reach gas on a planet.
 - A thin wall that leans more than 20 degrees may leak.
 - There are at most 96 blocks of 8 m with gas at a time. Past them it goes with the wind.
 

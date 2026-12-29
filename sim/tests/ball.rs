@@ -475,3 +475,51 @@ fn gas_spreads_over_the_sides_of_faces() {
         "{found:?}"
     );
 }
+
+/// Smoke on a ball goes with the wind there, as fast on any face, over their
+/// sides and corners too.
+#[test]
+fn smoke_goes_with_the_wind_on_a_ball() {
+    let mut far = Vec::new();
+    for middle in [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [1.0, 0.0, 1.0], [1.0, 1.0, 1.0]].map(unit) {
+        let (mut world, hills) = on(|_| 0.0);
+        let toward = level_at(middle)[0];
+        // The same wind all over, as a level has.
+        world.set_winds(Box::new(move |ball, _| {
+            assert_eq!(ball, Some(ID));
+            toward.map(|part| part * 4.0)
+        }));
+        let at = middle.map(|part| part * (RADIUS + 1.0));
+        let at = Place {
+            at: world.ball(ID).expect("it").spot(ID, at),
+            radius: 1.5,
+        };
+        world.transfer(End::Outside(SMOKE), End::Air(at, None), Amount::from_m3(8.0), &hills);
+        for _ in 0..8 * world.settings().steps_per_second {
+            world.step(&hills);
+        }
+        let ball = *world.ball(ID).expect("it");
+        let (mut went, mut holds) = ([0.0; 3], 0.0);
+        for brick in world.air() {
+            let block = brick.block();
+            for (cell, bits, parts) in brick.pockets() {
+                let units = f64::from(parts.sum::<f32>()) * f64::from(bits.count_ones()) / 64.0;
+                let own = [cell % 8, cell / 8 % 8, cell / 64];
+                let place = [0, 1, 2].map(|k| block.min[k] + own[k] as f64 + 0.5);
+                let point = ball.point(Spot {
+                    land: block.land,
+                    at: place,
+                });
+                (0..3).for_each(|k| went[k] += units * point[k]);
+                holds += units;
+            }
+        }
+        let went = went.map(|part| part / holds);
+        let [along, across] = [toward, level_at(middle)[1]].map(|way| dot(went, way));
+        println!("over {middle:.2?}: {holds:.1} m3 went {along:.1} m, and {across:.1} aside");
+        assert!(across.abs() < 0.15 * along, "{along} m, {across} aside");
+        far.push(along);
+    }
+    let most = far.iter().copied().fold(0.0, f64::max);
+    assert!(far.iter().all(|far| *far > 10.0 && *far > 0.8 * most), "{far:?}");
+}
