@@ -229,7 +229,7 @@ fn a_draught_airs_a_room() {
     let mut left = [0.0, 0.0];
     for (left, wind) in left.iter_mut().zip([0.0, 4.0]) {
         let mut world = world(Settings::default());
-        world.set_wind([wind, 0.0]);
+        world.set_winds(Box::new(move |_, _| [wind, 0.0, 0.0]));
         world.transfer(
             End::Outside(POISON),
             air(House::middle(0), 1.5),
@@ -321,7 +321,7 @@ fn smoke_in_the_open_rises_and_goes_with_the_wind() {
     for wind in [0.0, 6.0] {
         let ground = HeightField(|_, _| 0.0);
         let mut world = world(Settings::default());
-        world.set_wind([wind, 0.0]);
+        world.set_winds(Box::new(move |_, _| [wind, 0.0, 0.0]));
         world.add_port(End::Outside(SMOKE), air([4.0, 4.0, 0.5], 1.0), 0.5);
         let mut bricks = 0;
         for second in 0..60 {
@@ -588,4 +588,62 @@ fn a_flame_stands_on_what_burns_and_not_over_the_ceiling() {
     let heights = [(0.0, 1.0), (1.0, 2.0), (2.0, HIGH), (HIGH + 0.5, 8.0)].map(|(from, to)| at_height(from, to));
     println!("the flame by height: {heights:?}");
     assert!(heights.is_sorted_by(|low, high| low > high) && heights[2] > 0.0 && heights[3] == 0.0);
+}
+
+/// Heavy gas in a yard without a roof lies there asleep, and a wind that gets
+/// up over it stirs it. One that is hardly another lets it lie.
+#[test]
+fn a_wind_that_gets_up_stirs_gas_that_slept() {
+    let is_yard = |x: f64, y: f64| (1.0..7.0).contains(&x) && (1.0..7.0).contains(&y);
+    let ground = HeightField(move |x, y| if is_yard(x, y) { 0.0 } else { 5.0 });
+    let mut world = world(Settings {
+        air: AirSettings {
+            fades: [1.0e9; 2],
+            ..AirSettings::default()
+        },
+        ..Settings::default()
+    });
+    let given = Amount::from_m3(12.0);
+    world.transfer(End::Outside(POISON), air([4.0, 4.0, 0.5], 2.0), given, &ground);
+    let mut seconds = 0;
+    while world.air_stats().awake > 0 {
+        run(&mut world, &ground, 1);
+        seconds += 1;
+        assert!(seconds < 300, "it never sleeps: {:?}", world.air_stats());
+    }
+    println!("asleep after {seconds} s");
+    for (wind, stirs) in [(0.3, false), (3.0, true)] {
+        world.set_winds(Box::new(move |_, _| [wind, 0.0, 0.0]));
+        run(&mut world, &ground, 1);
+        assert_eq!(world.air_stats().awake > 0, stirs, "in {wind} m/s");
+    }
+}
+
+/// A gust is at a place: smoke in it goes further than smoke beside it.
+#[test]
+fn a_gust_takes_the_smoke_that_it_reaches() {
+    let ground = HeightField(|_, _| 0.0);
+    let mut world = world(Settings::default());
+    world.set_winds(Box::new(|ball, [_, y, _]| {
+        assert_eq!(ball, None);
+        [if y > 32.0 { 6.0 } else { 2.0 }, 0.0, 0.0]
+    }));
+    for y in [4.0, 68.0] {
+        let given = Amount::from_m3(4.0);
+        world.transfer(End::Outside(SMOKE), air([4.0, y, 1.0], 1.5), given, &ground);
+    }
+    run(&mut world, &ground, 6);
+    let mut went = [(0.0, 0.0); 2];
+    for brick in world.air() {
+        let low = brick.block().min;
+        let (along, holds) = &mut went[usize::from(low[1] > 32.0)];
+        for (cell, bits, parts) in brick.pockets() {
+            let units = f64::from(parts.sum::<f32>()) * f64::from(bits.count_ones()) / 64.0;
+            *along += units * (low[0] + (cell % 8) as f64 + 0.5 - 4.0);
+            *holds += units;
+        }
+    }
+    let [beside, in_it] = went.map(|(along, holds)| along / holds);
+    println!("{in_it:.1} m in the gust, {beside:.1} m beside it");
+    assert!(beside > 3.0 && in_it > 2.0 * beside, "{in_it} and {beside} m");
 }

@@ -26,7 +26,7 @@ pub use shown::{AirValues, POINTS as BRICK_POINTS};
 use crate::area::Area;
 use crate::contents::Contents;
 use crate::fluid::{FluidId, Fluids};
-use crate::grid::{Ball, BallId, Cell, Grid, Land, Spot};
+use crate::grid::{Ball, BallId, Cell, Grid, Spot};
 use crate::kernel::{GRAVITY, N};
 use crate::terrain::{Block, Terrain};
 use crate::tile::TileKey;
@@ -113,6 +113,8 @@ struct Brick {
     swell: Vec<f32>,
     /// Metres a second ahead of each pocket, along each axis.
     speed: Vec<[f32; 3]>,
+    /// The wind there at the last step, along its square's axes, m/s.
+    wind: [f32; 2],
     /// Steps it was still for.
     still: u32,
     awake: bool,
@@ -129,6 +131,7 @@ impl Brick {
             pressure: vec![0.0; count],
             swell: vec![0.0; count],
             speed: vec![[0.0; 3]; count],
+            wind: [0.0; 2],
             still: 0,
             awake: true,
             revision: 0,
@@ -212,6 +215,13 @@ struct Laid {
     beside: Vec<(u32, BrickKey, u32)>,
 }
 
+/// The wind at a point, metres a second: of the plane, whose axes are x, y and
+/// up, or of a ball, in its frame.
+pub type Winds = Box<dyn Fn(Option<BallId>, [f64; 3]) -> [f64; 3] + Send>;
+
+/// Gas that lies still stirs when the wind there becomes another by this, m/s.
+const STIRS: f32 = 0.5;
+
 pub(crate) struct Air {
     settings: AirSettings,
     grid: Grid,
@@ -222,8 +232,7 @@ pub(crate) struct Air {
     /// Gas that was put back where the ground is not known yet.
     coming: BTreeMap<BrickKey, SavedBrick>,
     doors: Vec<Door>,
-    /// Metres a second, along the axes of the plane.
-    wind: [f32; 2],
+    winds: Winds,
     /// The bricks awake, their shapes or their neighbours are no longer what
     /// they were when the net was laid.
     changed: bool,
@@ -236,6 +245,25 @@ pub(crate) struct Air {
     pub thinned: Contents,
     /// Had no room left when a place was filled in.
     pub buried: Contents,
+}
+
+/// The wind in the middle of a brick, along its square's axes, m/s.
+fn wind_in(grid: &Grid, key: BrickKey, winds: &Winds) -> [f32; 2] {
+    let half = N as i32 / 2;
+    let [x, y] = key.square.origin().map(|first| f64::from(first + half) * PART);
+    let height = (f64::from(key.floor) + 0.5) * CELLS as f64;
+    let land = key.square.land;
+    let Some((ball, (id, _))) = grid.ball(land).zip(land.on_ball()) else {
+        let [along, across, _] = winds(None, [x, y, height]);
+        return [along as f32, across as f32];
+    };
+    let point = ball.point(Spot {
+        land,
+        at: [x, y, height],
+    });
+    let [along, across, _] = ball.turn_on(land, point, winds(Some(id), point));
+    // (In the places of its square a second, as the air goes.)
+    [along as f32, across as f32]
 }
 
 impl Air {
@@ -254,7 +282,7 @@ impl Air {
             shells: HashMap::new(),
             coming: BTreeMap::new(),
             doors: Vec::new(),
-            wind: [0.0; 2],
+            winds: Box::new(|_, _| [0.0; 3]),
             changed: false,
             laid: Laid::default(),
             net: Net::default(),
@@ -295,8 +323,24 @@ impl Air {
         self.revision
     }
 
-    pub fn set_wind(&mut self, wind: [f32; 2]) {
-        self.wind = wind;
+    pub fn set_winds(&mut self, winds: Winds) {
+        self.winds = winds;
+    }
+
+    /// Asks for the wind in the middle of every brick. A brick is less than a
+    /// gust is wide.
+    fn feel(&mut self) {
+        let mut stirred = Vec::new();
+        for (key, brick) in &mut self.bricks {
+            let wind = wind_in(&self.grid, *key, &self.winds);
+            let another = wind.iter().zip(&brick.wind).any(|(now, was)| (now - was).abs() > STIRS);
+            if brick.awake {
+                brick.wind = wind;
+            } else if another && brick.is_open() {
+                stirred.push(*key);
+            }
+        }
+        stirred.iter().for_each(|key| self.wake(key));
     }
 
     pub fn stats(&self) -> AirStats {
@@ -694,6 +738,7 @@ impl Air {
     // -- A step -------------------------------------------------------------
 
     fn step(&mut self, fluids: &Fluids, terrain: &dyn Terrain) {
+        self.feel();
         if self.changed {
             self.look_beside(terrain);
             self.lay();
@@ -847,13 +892,7 @@ impl Air {
 
     /// Takes what the awake bricks hold into the net.
     fn gather(&mut self) {
-        let Self {
-            net,
-            laid,
-            bricks,
-            wind,
-            ..
-        } = self;
+        let Self { net, laid, bricks, .. } = self;
         let mut fluids: BTreeSet<FluidId> = BTreeSet::new();
         for (key, _) in &laid.bricks {
             fluids.extend(bricks[key].gases.iter().map(|(fluid, _)| *fluid));
@@ -871,13 +910,7 @@ impl Air {
             net.pressure.extend(&brick.pressure);
             net.warmth.extend(&brick.warmth);
             net.swell.extend(&brick.swell);
-            // On a ball the wind is not the plane's.
-            let wind = if key.square.land == Land::PLANE {
-                *wind
-            } else {
-                [0.0; 2]
-            };
-            net.wind.extend(std::iter::repeat_n(wind, brick.pressure.len()));
+            net.wind.extend(std::iter::repeat_n(brick.wind, brick.pressure.len()));
             for (fluid, units) in &brick.gases {
                 let (_, all) = net
                     .gases
