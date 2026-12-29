@@ -71,6 +71,45 @@ fn a_sea_costs_nothing_until_something_comes_to_it() {
     assert_eq!(world.saved().bodies.len(), 1);
 }
 
+/// Caves run under all of the sea, and come out in its bed here and there.
+/// They are as full as it is, so a wave over them opens none.
+#[test]
+fn a_wave_over_caves_wakes_no_more_than_one_over_rock() {
+    let waves_over = |has_caves: bool| {
+        let ground = Ground(|x: f64, y: f64| {
+            let bed = coast(x, y);
+            let is_mouth = x.rem_euclid(24.0) < 2.0 && y.rem_euclid(24.0) < 2.0;
+            if !has_caves || bed < -13.0 {
+                open(bed)
+            } else if is_mouth && bed < 0.0 {
+                open(-14.0)
+            } else {
+                vec![(-14.0, -12.0), (bed, f64::INFINITY)]
+            }
+        });
+        let (mut world, _) = at_sea(&ground);
+        let there = place(20.0, 5.0, 0.0, 3.0);
+        world.transfer(End::Outside(WATER), there, Amount::from_m3(60.0), &ground);
+        let mut most = 0;
+        for step in 0..3000 {
+            world.step(&ground);
+            most = most.max(world.stats().tiles);
+            if step % 64 == 0 {
+                assert_exact(&world);
+            }
+            if world.stats().awake == 0 {
+                break;
+            }
+        }
+        assert_exact(&world);
+        (most, world.stats())
+    };
+    let (rock, caves) = (waves_over(false), waves_over(true));
+    println!("rock {rock:?}, caves {caves:?}");
+    assert!(caves.0 <= rock.0 + 4, "{caves:?} for {rock:?}");
+    assert_eq!((caves.1.awake, caves.1.tiles), (0, 0));
+}
+
 #[test]
 fn a_wave_runs_into_the_sea_and_leaves_it_as_it_was() {
     let ground = HeightField(coast);

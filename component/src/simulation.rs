@@ -24,7 +24,7 @@ use pulsar_scenedb::Entity;
 
 use crate::fluids;
 use crate::globes::Globes;
-use crate::ground::{Change, Ground, Source};
+use crate::ground::{Ground, Source};
 use crate::hulls::hull;
 use crate::kept::{self, Part, State};
 use crate::liquids::{Sea, Squares};
@@ -348,12 +348,7 @@ impl Simulation {
         if !dug.is_empty() {
             self.look_at_shores_again();
         }
-        for Change { area, heights } in dug {
-            match heights {
-                Some(heights) => self.world.dug(&area, heights, &self.ground),
-                None => self.world.terrain_changed(&area, &self.ground),
-            }
-        }
+        self.world.ground_changed(&dug, &self.ground);
         if changes.is_empty() {
             return;
         }
@@ -1016,6 +1011,23 @@ impl Shared {
         result.ok()
     }
 
+    /// Reads the ground the next step will ask for. That may take long, where
+    /// it is dug and hollow, and the world is not held for it: who swims asks
+    /// how deep it is there all the while.
+    fn look_ahead(&self) {
+        let (ahead, ground) = {
+            let simulation = self.simulation.lock();
+            if simulation.broken || !simulation.rules.world.flows {
+                return;
+            }
+            let ahead = simulation.world.ahead(&simulation.hulls);
+            let Some(ahead) = ahead else { return };
+            (ahead, simulation.ground.clone())
+        };
+        // A ground that fails does so for the step too, which starts again then.
+        let _ = catch_unwind(AssertUnwindSafe(|| ahead.read(&ground)));
+    }
+
     /// Reads the fluid world as the last step left it. None while it is not
     /// whole.
     pub(crate) fn look<R>(&self, read: impl FnOnce(&World) -> R) -> Option<R> {
@@ -1211,6 +1223,7 @@ pub fn run(shared: &Shared, draws: bool, ctx: &TaskContext) {
         seconds = seconds.min(step * f64::from(settings.most_steps));
         loop {
             profiling::profile_scope!("Fluids::Step");
+            shared.look_ahead();
             shared.with(|simulation| simulation.step(seconds.min(step)));
             seconds -= step;
             if seconds <= 0.0 {

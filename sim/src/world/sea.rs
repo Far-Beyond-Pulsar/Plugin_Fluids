@@ -24,7 +24,7 @@ use crate::area::Area;
 use crate::body::{Body, BodyId, BodySpec};
 use crate::grid::Cell;
 use crate::kernel::{N, at};
-use crate::terrain::{Columns, Span, Terrain};
+use crate::terrain::{Span, Terrain};
 use crate::tile::{Edge, Tile, TileKey};
 use crate::units::{Amount, depth};
 
@@ -53,6 +53,11 @@ pub(super) struct Seas {
 impl Seas {
     pub fn ids(&self) -> &[BodyId] {
         &self.ids
+    }
+
+    /// Squares that are looked at in the next step.
+    pub fn due(&self) -> impl Iterator<Item = TileKey> {
+        self.due.iter().copied()
     }
 
     pub fn retain(&mut self, keep: impl Fn(&TileKey) -> bool) {
@@ -108,10 +113,7 @@ impl World {
     /// What is at the side of a body's area in one square, None while the
     /// ground there is not known.
     pub fn side_at(&self, spec: &BodySpec, key: TileKey, terrain: &dyn Terrain) -> Option<Side> {
-        let mut columns = Columns::default();
-        if !terrain.columns(key.ringed(), self.settings.cell, &mut columns) {
-            return None;
-        }
+        let columns = self.ground(key, terrain)?;
         let (level, bottom) = (depth(spec.level), depth(spec.bottom));
         let within: Vec<bool> = key.ringed().cells().map(self.grid.holds(&spec.area)).collect();
         let mut side = Side::Shore;
@@ -398,10 +400,9 @@ impl World {
         let mut unsure = HashSet::new();
         let mut sure = VecDeque::new();
         for key in squares {
-            let mut columns = Columns::default();
-            if !terrain.columns(key.ringed(), self.settings.cell, &mut columns) {
+            let Some(columns) = self.ground(*key, terrain) else {
                 continue;
-            }
+            };
             for (index, cell) in key.ringed().cells().enumerate() {
                 let Some(cell) = self.grid.column(cell).filter(|cell| in_sea(*cell)) else {
                     continue;
@@ -496,7 +497,7 @@ impl World {
         terrain: &dyn Terrain,
     ) -> bool {
         let spec = self.sea(id).spec.clone();
-        let Some(mut tile) = Tile::on(terrain, &self.grid, key, spec.fluid) else {
+        let Some(mut tile) = self.tile_over(key, spec.fluid, terrain) else {
             return false;
         };
         let (full, opened) = self.old_and_new(&tile, &spec, edit, was_wet);

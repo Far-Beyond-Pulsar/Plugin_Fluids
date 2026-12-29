@@ -5,6 +5,7 @@
 //! of a building adds spans. Whoever owns solids (voxels, meshes) implements
 //! [`Terrain`]; the fluid world never knows which.
 
+use crate::area::Area;
 use crate::grid::{Cell, Land};
 use crate::units::{CellSize, HEIGHT_LIMIT, SOLID, depth};
 
@@ -107,11 +108,27 @@ impl Columns {
     }
 }
 
+/// A change of the ground.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct GroundChange {
+    pub area: Area,
+    /// Between which heights it was dug or filled in. None where all of it is
+    /// other ground: it was not known before, or it moved.
+    pub heights: Option<[f64; 2]>,
+}
+
+impl From<Area> for GroundChange {
+    fn from(area: Area) -> Self {
+        Self { area, heights: None }
+    }
+}
+
 /// The solids fluid rests on and runs around.
 pub trait Terrain {
     /// Fills `out` with every column of `area`, or returns false when the
     /// ground there is not known yet. Fluid does not enter unknown ground;
-    /// call `World::terrain_changed` once it is known.
+    /// call `World::terrain_changed` once it is known, and whenever what it
+    /// answered is no longer so: a world asks once and keeps the answer.
     fn columns(&self, area: CellRect, cell: CellSize, out: &mut Columns) -> bool;
 
     /// Fills `out` with what is solid in every column of `area`, as

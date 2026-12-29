@@ -8,7 +8,7 @@
 use crate::fluid::FluidId;
 use crate::grid::{Cell, Grid, Joint, Land};
 use crate::kernel::{CELLS, Flow, Gap, Ints, N, at};
-use crate::terrain::{CellRect, Columns, Span, Terrain};
+use crate::terrain::{CellRect, Columns, Span};
 use crate::units::SOLID;
 
 /// A tile's position, in tiles.
@@ -386,14 +386,8 @@ pub struct Tile {
 }
 
 impl Tile {
-    /// A dry tile over the ground, or `None` while the ground is unknown.
-    pub(crate) fn on(terrain: &dyn Terrain, grid: &Grid, key: TileKey, fluid: FluidId) -> Option<Self> {
-        let mut columns = Columns::default();
-        let known = grid.has(key) && terrain.columns(key.ringed(), grid.cell, &mut columns);
-        known.then(|| Self::from_columns(grid, key, &columns, fluid))
-    }
-
-    fn from_columns(grid: &Grid, key: TileKey, columns: &Columns, fluid: FluidId) -> Self {
+    /// A dry tile over the columns of a square and its ring.
+    pub(crate) fn over(grid: &Grid, key: TileKey, columns: &Columns, fluid: FluidId) -> Self {
         let width = N + 2;
         assert_eq!(columns.len(), width * width, "a tile's columns and the ring around it");
         let ring = Edge::ALL.map(|edge| {

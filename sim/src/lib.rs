@@ -33,10 +33,10 @@ pub use fluid::{Burning, Fluid, FluidId, Fluids};
 pub use grid::{Ball, BallId, Cell, Frame, Land, Spot};
 pub use kernel::N as TILE_CELLS;
 pub use saved::{Saved, SavedBody, SavedSquare, Standing};
-pub use terrain::{Block, CellRect, Columns, HeightField, Pane, Span, Terrain, for_each_centre};
+pub use terrain::{Block, CellRect, Columns, GroundChange, HeightField, Pane, Span, Terrain, for_each_centre};
 pub use tile::TileKey;
 pub use units::{Amount, CellSize, SOLID, depth, metres};
 pub use world::{
-    ContainerId, End, Fire, FirePlace, Footprint, Hull, HullColumn, LARGEST_LAKE, Ledger, Patch, Place, PortId, Sample,
-    SeaChange, SeaPoint, Settings, Side, Stamp, Stats, Style, TileView, Vertex, WetColumn, World,
+    Ahead, ContainerId, End, Fire, FirePlace, Footprint, Hull, HullColumn, LARGEST_LAKE, Ledger, Patch, Place, PortId,
+    Sample, SeaChange, SeaPoint, Settings, Side, Stamp, Stats, Style, TileView, Vertex, WetColumn, World,
 };

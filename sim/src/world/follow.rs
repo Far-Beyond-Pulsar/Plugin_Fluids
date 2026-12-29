@@ -14,7 +14,7 @@ use crate::contents::Contents;
 use crate::kernel::N;
 use crate::saved::{COLUMNS, Kind, SavedSquare, SavedTile, Standing};
 use crate::terrain::Terrain;
-use crate::tile::{Tile, TileKey};
+use crate::tile::TileKey;
 use crate::units::{Amount, depth, metres};
 
 /// Where the fluid of a column stands and how much there is, in depth units.
@@ -168,7 +168,7 @@ impl World {
             self.ledger.given.add(fluid, Amount(units * per_depth));
             self.meet(fluid);
         });
-        match Tile::on(terrain, &self.grid, key, base) {
+        match self.tile_over(key, base, terrain) {
             Some(over) => self.put_tile(over, tile),
             None => {
                 self.coming.insert(key, tile);
