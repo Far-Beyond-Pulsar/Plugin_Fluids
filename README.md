@@ -171,8 +171,9 @@ flood that starts there runs up to an eighth less far.
 A play session has one fluid world while any fluid component or sea is in play, on a
 thread of its own at 30 steps a second. The game thread hands over what changed
 each frame and never waits for a step, except when a script moves fluid: that
-waits for the step under way, at most. So does a body in fluid or right over it, on
-the physics thread; one with no fluid under it is told so without waiting. The next level starts without this
+waits for the step or the picture under way, at most. A body in fluid or right over it
+waits for the step, on the physics thread, and never for the picture; one with no fluid
+under it is told so without waiting. The next level starts without this
 one's water; a container that outlives the level keeps what it holds.
 
 ## Saving it
