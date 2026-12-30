@@ -5,12 +5,11 @@ use std::sync::Arc;
 use fluids_component::rules;
 use fluids_editor::mode::FluidMode;
 use fluids_editor::{FluidFilesProvider, PROVIDER, labels, level_editor};
+use plugin_editor_api::world_settings::SettingValue::{Bool, Number};
+use plugin_editor_api::world_settings::{SettingPreset, SettingValue, WorldSettingField, WorldSettingKind};
 use plugin_manager::PluginEditorProvider;
 use ui_level_editor::commands::CommandResult;
-use ui_level_editor::extend::SettingValue::{Bool, Number};
-use ui_level_editor::extend::{
-    CreateEntry, SettingPreset, SettingValue, ToolModeRegistration, WorldSettingField, WorldSettingKind,
-};
+use ui_level_editor::extend::{CreateEntry, ToolModeRegistration};
 use ui_level_editor::state::LevelEditorState;
 
 /// `Fluids.World.<key>` in the current language.
