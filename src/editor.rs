@@ -3,10 +3,15 @@
 use std::sync::Arc;
 
 use fluids_component::rules;
-use fluids_editor::{FluidFilesProvider, PROVIDER};
+use fluids_editor::mode::FluidMode;
+use fluids_editor::{FluidFilesProvider, PROVIDER, labels, level_editor};
 use plugin_manager::PluginEditorProvider;
+use ui_level_editor::commands::CommandResult;
 use ui_level_editor::extend::SettingValue::{Bool, Number};
-use ui_level_editor::extend::{SettingPreset, SettingValue, WorldSettingField, WorldSettingKind};
+use ui_level_editor::extend::{
+    CreateEntry, SettingPreset, SettingValue, ToolModeRegistration, WorldSettingField, WorldSettingKind,
+};
+use ui_level_editor::state::LevelEditorState;
 
 /// `Fluids.World.<key>` in the current language.
 macro_rules! text {
@@ -99,6 +104,34 @@ pub(crate) fn build(p: &mut pulsar_plugins::PluginBuilder) {
         id: PROVIDER,
         create: || Arc::new(FluidFilesProvider),
     });
+
+    // Outlines, drag handles and the preview of where a liquid comes to rest.
+    p.add(ToolModeRegistration {
+        origin: p.origin(),
+        id: "fluids.edit",
+        order: 51,
+        make: || Box::<FluidMode>::default(),
+    });
+    // The Create menu, among the environment's entries.
+    type Create = fn(&mut LevelEditorState) -> CommandResult;
+    let entries: [(&str, fn() -> String, Create); 4] = [
+        ("fluid_pond", labels::pond, level_editor::create_pond),
+        ("fluid_spring", labels::spring, level_editor::create_spring),
+        ("fluid_drain", labels::drain, level_editor::create_drain),
+        ("fluid_fire", labels::fire, level_editor::create_fire),
+    ];
+    for (order, (id, label, create)) in (360..).zip(entries) {
+        p.add(CreateEntry {
+            origin: p.origin(),
+            id,
+            menu_label: Some(label),
+            environment_label: None,
+            quick_add: None,
+            offered: None,
+            order,
+            create,
+        });
+    }
 
     let on_or_off = |default| WorldSettingKind::Toggle { default };
     let number = |default, unit| WorldSettingKind::Number {
