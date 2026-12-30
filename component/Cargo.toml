@@ -16,6 +16,8 @@ ui_common = { workspace = true, optional = true }
 fluids_sim = { workspace = true }
 # The ground it lies on.
 pulsar_solids = { workspace = true }
+# From where the level is looked at: caves near there are drawn dry.
+engine_backend = { path = "../../../../crates/core/engine_backend", default-features = false }
 # On a planet it lies all the way round.
 pulsar_gravity = { workspace = true }
 # The clouds it is collected from, and the rain.

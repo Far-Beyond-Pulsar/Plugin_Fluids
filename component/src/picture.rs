@@ -236,7 +236,7 @@ impl Painter {
 
     fn look_at_surface(&mut self, world: &World, seas: &HashMap<BodyId, Entity>) {
         profiling::profile_scope!("Fluids::Surface");
-        let mut keys: Vec<TileKey> = world.squares_in_use().collect();
+        let mut keys: Vec<TileKey> = world.squares_to_show().collect();
         keys.sort_unstable();
         // A ball of another size is another.
         self.regions

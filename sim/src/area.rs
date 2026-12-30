@@ -37,6 +37,14 @@ impl Area {
         max: [f64::INFINITY; 2],
     };
 
+    /// Whether it ends somewhere: it is not all of the plane or of a ball.
+    pub fn ends(&self) -> bool {
+        match self {
+            Self::Flat { min, max } => min.iter().chain(max).any(|side| side.is_finite()),
+            Self::Round { half, .. } => half.iter().any(|half| half.is_finite()),
+        }
+    }
+
     /// The ball it is on.
     pub fn ball(&self) -> Option<BallId> {
         match self {

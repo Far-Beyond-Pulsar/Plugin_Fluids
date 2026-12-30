@@ -86,11 +86,7 @@ fn spec(pool: &Pool, globes: &Globes) -> Option<Result<BodySpec, Not>> {
 
 /// Whether a body is a lake: a sea that ends somewhere.
 fn is_lake(spec: &BodySpec) -> bool {
-    let ends = match spec.area {
-        Area::Flat { min, max } => min.into_iter().chain(max).any(f64::is_finite),
-        Area::Round { half, .. } => half.into_iter().any(f64::is_finite),
-    };
-    spec.supply == Supply::Sea && ends
+    spec.supply == Supply::Sea && spec.area.ends()
 }
 
 /// What is known of the ground at the sides of a lake.

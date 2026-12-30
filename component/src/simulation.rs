@@ -47,6 +47,13 @@ const PATIENCE: Duration = Duration::from_micros(300);
 /// Failures after which the fluid stays still.
 const MOST_FAILURES: u32 = 3;
 
+/// Metres around who looks at the level in which caves under a sea are looked
+/// at, to be drawn dry where they are.
+const SEEN: f64 = 96.0;
+/// How long the ground of caves is read for before a step, a square more at the
+/// most.
+const LOOKS_FOR_CAVES: Duration = Duration::from_millis(8);
+
 /// Metres around what gives gas in which it is known where doors are before
 /// there is any.
 const NEAR: f64 = 8.0;
@@ -222,6 +229,8 @@ pub struct Simulation {
     came_back: bool,
     /// What floats or stands in the fluid.
     hulls: Vec<Hull>,
+    /// From where the level is looked at.
+    eyes: Vec<Spot>,
     /// The level's air. None: it is still.
     air: Option<pulsar_air::Air>,
     /// A step failed halfway: the world is made again before the next.
@@ -245,6 +254,7 @@ impl Default for Simulation {
             unclaimed: Vec::new(),
             came_back: false,
             hulls: Vec::new(),
+            eyes: Vec::new(),
             air: None,
             broken: false,
             rebuilt: 0,
@@ -621,6 +631,7 @@ impl Simulation {
         self.let_gas_out();
         self.look_at_doors();
         self.light();
+        self.world.see(&self.eyes, SEEN);
         self.world.displace(&self.hulls, &self.ground);
         self.world.advance(seconds, &self.ground);
         self.follower.look(&mut self.world, &self.ground);
@@ -827,6 +838,7 @@ struct Inbox {
     sources: Option<Vec<Source>>,
     globes: Option<Arc<Globes>>,
     solids: Option<Vec<Solid>>,
+    eyes: Option<Vec<Spot>>,
     /// None: it is what it was.
     air: Option<Option<pulsar_air::Air>>,
     /// What the server said.
@@ -920,6 +932,11 @@ impl Shared {
         self.inbox.lock().solids = Some(solids);
     }
 
+    /// From where the level is looked at now.
+    pub(crate) fn set_eyes(&self, eyes: Vec<Spot>) {
+        self.inbox.lock().eyes = Some(eyes);
+    }
+
     /// The level's wind from now on and where its gusts are, if it has one.
     pub fn set_air(&self, air: Option<pulsar_air::Air>) {
         self.inbox.lock().air = Some(air);
@@ -958,7 +975,7 @@ impl Shared {
         if simulation.failures >= MOST_FAILURES {
             return None;
         }
-        let (rules, saved, all_placed, changes, sources, globes, solids, air, heard) = {
+        let (rules, saved, all_placed, changes, sources, globes, solids, eyes, air, heard) = {
             let mut inbox = self.inbox.lock();
             (
                 inbox.rules.take(),
@@ -968,6 +985,7 @@ impl Shared {
                 inbox.sources.take(),
                 inbox.globes.take(),
                 inbox.solids.take(),
+                inbox.eyes.take(),
                 inbox.air.take(),
                 std::mem::take(&mut inbox.heard),
             )
@@ -990,6 +1008,9 @@ impl Shared {
             if let Some(air) = air {
                 simulation.air = air;
                 simulation.feel_wind();
+            }
+            if let Some(eyes) = eyes {
+                simulation.eyes = eyes;
             }
             if let Some(solids) = solids {
                 let cell = simulation.world.settings().cell.metres();
@@ -1027,7 +1048,9 @@ impl Shared {
             (ahead, simulation.ground.clone())
         };
         // A ground that fails does so for the step too, which starts again then.
-        let _ = catch_unwind(AssertUnwindSafe(|| ahead.read(&ground)));
+        let begun = Instant::now();
+        let there_is_time = || begun.elapsed() < LOOKS_FOR_CAVES;
+        let _ = catch_unwind(AssertUnwindSafe(|| ahead.read(&ground, there_is_time)));
     }
 
     /// Reads the fluid world as the last step left it. None while it is not
@@ -1202,6 +1225,7 @@ impl Shared {
             simulation.ground = Ground::default();
             *self.globes.write() = Arc::default();
             simulation.hulls.clear();
+            simulation.eyes.clear();
             simulation.follower = Follower::default();
             simulation.rebuild(None);
         });

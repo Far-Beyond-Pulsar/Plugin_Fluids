@@ -10,7 +10,7 @@
 //! What nothing read for a while goes. It is not in the accounts, and to ask
 //! again gives the same.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use super::{Hull, HullColumn, World};
@@ -91,6 +91,10 @@ struct Squares {
     before: HashMap<TileKey, Square>,
     /// Times the ground changed.
     changes: u64,
+    /// Those whose ground was not there when it was asked for since then.
+    missing: HashSet<TileKey>,
+    /// Somebody reads the ground ahead of the steps.
+    is_ahead: bool,
 }
 
 /// What of the ground was read.
@@ -107,7 +111,9 @@ impl Known {
     fn columns(&self, key: TileKey, grid: &Grid, terrain: &dyn Terrain) -> Option<Arc<Columns>> {
         let (old, part, changes) = {
             let mut squares = self.squares();
-            let Squares { now, before, changes } = &mut *squares;
+            let Squares {
+                now, before, changes, ..
+            } = &mut *squares;
             if let Some(square) = before.remove(&key) {
                 now.insert(key, square);
             }
@@ -124,7 +130,9 @@ impl Known {
         // Others may read meanwhile.
         let mut read = Columns::default();
         if !terrain.columns(part.of(key), grid.cell, &mut read) {
-            self.squares().now.remove(&key);
+            let mut squares = self.squares();
+            squares.now.remove(&key);
+            squares.missing.insert(key);
             return None;
         }
         let columns = Arc::new(match old {
@@ -141,6 +149,7 @@ impl Known {
             }
         });
         let mut squares = self.squares();
+        squares.missing.remove(&key);
         // What was read while the ground changed may be of before.
         if squares.changes == changes {
             if squares.now.len() >= MOST {
@@ -155,10 +164,34 @@ impl Known {
         Some(columns)
     }
 
-    fn has(&self, key: TileKey) -> bool {
+    /// The columns of a square as they were read, if they did not change since.
+    fn at_hand(&self, key: TileKey) -> Option<Arc<Columns>> {
         let squares = self.squares();
-        let square = squares.now.get(&key).or_else(|| squares.before.get(&key));
-        square.is_some_and(|square| square.stale.is_none())
+        let square = squares.now.get(&key).or_else(|| squares.before.get(&key))?;
+        square.stale.is_none().then(|| square.columns.clone())
+    }
+
+    /// Whether a step may ask for the ground of a square that can wait: it is
+    /// at hand, or was not there when it was last asked for, which costs
+    /// nothing. While somebody reads ahead of the steps, others are left to
+    /// them; else a step may read one if it is among the first `reads`.
+    pub(super) fn may_ask(&self, key: TileKey, reads: &mut usize) -> bool {
+        if self.has(key) {
+            return true;
+        }
+        let squares = self.squares();
+        if squares.missing.contains(&key) {
+            return true;
+        }
+        let may = *reads == usize::MAX || !squares.is_ahead && *reads > 0;
+        if may && *reads < usize::MAX {
+            *reads -= 1;
+        }
+        may
+    }
+
+    fn has(&self, key: TileKey) -> bool {
+        self.at_hand(key).is_some()
     }
 
     /// The ground of an area is another now.
@@ -182,6 +215,7 @@ impl Known {
         };
         let mut squares = self.squares();
         squares.changes += 1;
+        squares.missing.clear();
         squares.now.retain(&mut keep);
         squares.before.retain(&mut keep);
     }
@@ -189,6 +223,7 @@ impl Known {
     pub fn retain(&self, keep: impl Fn(Land) -> bool) {
         let mut squares = self.squares();
         squares.changes += 1;
+        squares.missing.clear();
         squares.now.retain(|key, _| keep(key.land));
         squares.before.retain(|key, _| keep(key.land));
     }
@@ -197,14 +232,20 @@ impl Known {
 /// Squares whose ground the next step will ask for ([`World::ahead`]).
 pub struct Ahead {
     squares: Vec<TileKey>,
+    /// Those that can wait, the first first.
+    later: Vec<TileKey>,
     grid: Grid,
     known: Arc<Known>,
 }
 
 impl Ahead {
-    /// Reads their ground, for the world they are of to find it.
-    pub fn read(&self, terrain: &dyn Terrain) {
-        for key in &self.squares {
+    /// Reads their ground, for the world they are of to find it: what the next
+    /// step needs, and then as much of what the search for caves waits for as
+    /// `there_is_time`.
+    pub fn read(&self, terrain: &dyn Terrain, mut there_is_time: impl FnMut() -> bool) {
+        self.known.squares().is_ahead = true;
+        let later = self.later.iter().take_while(|_| there_is_time());
+        for key in self.squares.iter().chain(later) {
             self.known.columns(*key, &self.grid, terrain);
         }
     }
@@ -217,6 +258,11 @@ impl World {
         self.known.columns(key, &self.grid, terrain)
     }
 
+    /// [`Self::ground`], if it was read lately.
+    pub(super) fn ground_at_hand(&self, key: TileKey) -> Option<Arc<Columns>> {
+        self.known.at_hand(key)
+    }
+
     /// A tile over the ground of a square, with nothing in it. None while the
     /// ground is not known.
     pub(super) fn tile_over(&self, key: TileKey, fluid: FluidId, terrain: &dyn Terrain) -> Option<Tile> {
@@ -225,9 +271,10 @@ impl World {
     }
 
     /// The squares whose ground the next step will ask for and that nobody
-    /// read yet, if there are any: those beside fluid that moves, and those
-    /// `hulls` are over or near. To read a square may take longer than a
-    /// step, and it can be done while others have the world.
+    /// read yet, if there are any: those beside fluid that moves, those
+    /// `hulls` are over or near, and where a cave under a sea goes on. To read
+    /// a square may take longer than a step, and it can be done while others
+    /// have the world.
     pub fn ahead(&self, hulls: &[Hull]) -> Option<Ahead> {
         let mut squares: BTreeSet<TileKey> = self.seas.due().collect();
         if !self.seas.ids().is_empty() {
@@ -247,9 +294,13 @@ impl World {
                 }
             }
         }
-        squares.retain(|key| self.grid.has(*key) && !self.known.has(*key));
-        (!squares.is_empty()).then(|| Ahead {
+        let is_new = |key: &TileKey| self.grid.has(*key) && !self.known.has(*key);
+        squares.retain(is_new);
+        let caves = self.hollows.ahead().filter(is_new);
+        let later: Vec<TileKey> = caves.filter(|key| !squares.contains(key)).collect();
+        (!squares.is_empty() || !later.is_empty()).then(|| Ahead {
             squares: squares.into_iter().collect(),
+            later,
             grid: self.grid.clone(),
             known: self.known.clone(),
         })

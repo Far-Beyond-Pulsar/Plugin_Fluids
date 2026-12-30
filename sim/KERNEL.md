@@ -170,16 +170,26 @@ something comes to it (`src/world/sea.rs`).
   or a tile beside it asks, and rests in the world from then on. One that is as
   the sea was made and that nothing came to for 512 steps is let go.
   `World::sample` answers for the others without looking: the ground there is
-  not known, so its floor is infinitely deep.
-- **Caves under it.** A square at rest names one floor of a column. Under a sea as
-  it was made the caves are full, so a tile beside it finds them full and not dry:
-  a wave over caves wakes the squares it reaches, as one over rock does. A tile
-  whose caves are as the sea has them rests again (`tests/sea.rs`).
+  not known, so its floor is infinitely deep. The next steps look for caves
+  where it was asked, so the first answer about a cave may be the sea's, and
+  the later ones are right.
+- **Caves under it** hold its water only where they are open to it. A place under
+  the level is the sea's when a way through open space, all of it under the
+  level, leads from there to ground of the sea that is open to the sky. Every
+  other place is dry as the world begins (`src/world/hollow.rs`), and stays dry
+  until fluid runs in. That is found once for a cave, when something first comes
+  to it, by going along the cave and no farther. A cave in more than 4096 squares
+  is taken to be open somewhere, whichever end is looked at first. To read the
+  ground of a hollow square takes milliseconds, so it is read beside the steps
+  (`World::ahead`), for as long as whoever does that has time, and a step waits
+  for none of it.
 - **Edits of the ground** go through `World::dug`, with the heights between which
   it changed. What they open below the level is dry at first when the sea was
-  not there, and a mine under the sea stays dry until something joins them. A
-  square with a dry hole below the level is a tile until it is full: at rest it
-  could not say so. Of a column that was dug or filled from bottom to top
+  not there, and a mine under the sea stays dry until something joins them. What
+  each square was before is kept, and a search along a cave goes by that, so a
+  cave that is opened is dry behind the opening until the water gets there, seen
+  or not. Once it is full its squares rest as the sea's own. A cave that is
+  walled off keeps its water. Of a column that was dug or filled from bottom to top
   nothing tells whether it was wet. It is taken to be as the nearest that is
   sure. Ground that was only not known before goes through
   `World::terrain_changed`, and the sea is there as if it always had been.
@@ -188,13 +198,17 @@ something comes to it (`src/world/sea.rs`).
   is there: whoever makes a lake asks first. One that ground holds runs out only
   where that is dug away. What lies still of it makes up for what ran out: a
   small lake that is all in motion goes down as any water does.
-- **What a save has of it** is the sea itself and what is not as it was made.
+- **What a save has of it** is the sea itself and what is not as it was made,
+  with the dry places of squares that were dug: a flooded cave that rests is 70
+  bytes. Caves nobody changed are found again.
 - **What is drawn of it.** Whoever draws a sea draws all of it, so its water is
   not in the triangles of `World::patches`. `World::changes` tells column by
   column how much higher or lower the sea is in a tile and where there is none
   (`src/world/shown.rs`). Water is the sea's surface while it stands within 2 m
   of the level and nothing is between them; beyond that it falls, and is in the
   triangles. The room under a sea's bed is told too: an eye there is not in it.
+  A dry cave near who looks (`World::see`) is told without anything of it in the
+  world.
 
 ## Mixtures
 

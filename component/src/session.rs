@@ -10,6 +10,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
 use editor_task_queue::{ServiceDescription, ServiceHandle, ThreadRole};
+use engine_backend::scene::level_streaming::sources::streaming_sources;
 use fluids_sim::{Amount, BodySpec, Contents, FluidId, Place, Spot};
 use glam::{DMat4, DVec3};
 use helio_water_api::{LiveSurface, SurfaceChange};
@@ -207,6 +208,8 @@ pub struct FluidSession {
     sources: Vec<Source>,
     globes: Arc<Globes>,
     rules: Rules,
+    /// Somebody sees it: this is no server.
+    draws: bool,
     /// The scene's [`kept`] objects are of this session's world.
     keeps: bool,
     /// It began with a saved world, and not every component has had its turn
@@ -244,6 +247,7 @@ impl FluidSession {
             sources: Vec::new(),
             globes: Arc::default(),
             rules,
+            draws,
             keeps: false,
             came_back: false,
             events: None,
@@ -398,6 +402,15 @@ impl FluidSession {
             }
         }
         all_told
+    }
+
+    /// Tells the fluid world from where it is looked at.
+    fn see(&self, world: &World) {
+        if self.draws {
+            let sources = streaming_sources(world);
+            let from = sources.iter().map(|source| DVec3::from_array(source.position));
+            self.shared.set_eyes(from.map(|eye| self.globes.spot(eye)).collect());
+        }
     }
 
     fn is_idle(&self) -> bool {
@@ -585,6 +598,7 @@ pub fn step(ctx: &mut SystemContext<'_>) {
         session.carry(ctx.world);
     }
     session.shared.set_air(pulsar_air::air(ctx.world));
+    session.see(ctx.world);
     let seas = seas::seas(ctx.world, &session.globes);
     let mut all_told = session.tell_of(ctx.world, seas);
     let world: &World = ctx.world;

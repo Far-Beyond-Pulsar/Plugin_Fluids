@@ -128,7 +128,7 @@ impl Footprint {
 
 /// What a square's patches were made from: the same while they are.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct Stamp([u64; 9]);
+pub struct Stamp([u64; 10]);
 
 impl World {
     /// The squares with fluid in them.
@@ -157,7 +157,7 @@ impl World {
         let [a, b, c, d] = corners;
         let [left, right, near, far] = Edge::ALL.map(beside);
         let keys = [key, left, right, near, far, a, b, c, d];
-        Stamp(keys.map(|key| {
+        let squares = keys.map(|key| {
             if let Some(&slot) = self.by_key.get(&key) {
                 self.tile(slot).revision
             } else if let Some(rest) = self.rests.get(&key) {
@@ -165,7 +165,11 @@ impl World {
             } else {
                 0
             }
-        }))
+        });
+        let mut stamp = [0; 10];
+        stamp[..9].copy_from_slice(&squares);
+        stamp[9] = self.hollows.seen().get(&key).map_or(0, |seen| seen.made);
+        Stamp(stamp)
     }
 
     /// A frame to draw some squares in that stands upright at `key`.

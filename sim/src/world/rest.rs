@@ -2,8 +2,10 @@
 //! tiles made and folded away, and edits of the ground.
 
 use std::collections::HashSet;
+use std::sync::Arc;
 
 use super::World;
+use super::hollow::DryPlaces;
 use crate::area::Area;
 use crate::body::{Body, BodyId, BodySpec, NOT_WET, Rest, Supply, no_floors};
 use crate::contents::Contents;
@@ -38,8 +40,8 @@ impl World {
                 .unwrap_or(self.bodies.len()) as u32,
         );
         for key in squares {
-            self.look(key, terrain);
-            match self.fill(id, &spec, key, terrain) {
+            self.look_now(key, terrain);
+            match self.fill(id, &spec, key, &DryPlaces::default(), terrain) {
                 Some(square) if square.units > 0 => filled.push((key, square)),
                 Some(_) => {}
                 None => waiting.push(key),
@@ -99,9 +101,16 @@ impl World {
         self.grid.squares(&spec.area, 0, usize::MAX).unwrap_or_default()
     }
 
-    /// Finds the columns of one square that a body fills, or `None` while the
-    /// ground is unknown.
-    pub(super) fn fill(&self, id: BodyId, spec: &BodySpec, key: TileKey, terrain: &dyn Terrain) -> Option<Filled> {
+    /// Finds the columns of one square that a body fills, all but its `dry`
+    /// places, or `None` while the ground is unknown.
+    pub(super) fn fill(
+        &self,
+        id: BodyId,
+        spec: &BodySpec,
+        key: TileKey,
+        dry: &DryPlaces,
+        terrain: &dyn Terrain,
+    ) -> Option<Filled> {
         let columns = self.ground(key, terrain)?;
         let (level, bottom) = (depth(spec.level), depth(spec.bottom));
         let within: Vec<bool> = key.ringed().cells().map(self.grid.holds(&spec.area)).collect();
@@ -114,7 +123,8 @@ impl World {
             .flat_map(|j| (1..=N).map(move |i| (i, j)))
             .filter(|&(i, j)| inside(i, j))
         {
-            for span in columns.column(j * width + i).iter().filter(|span| fills(span)) {
+            let its = columns.column(j * width + i).iter();
+            for span in its.filter(|span| fills(span) && !dry.has([i, j], **span)) {
                 units += i64::from(level.min(span.ceiling) - span.floor);
                 live |= !span.is_open();
                 floor[at(i, j)] = span.floor;
@@ -238,6 +248,13 @@ impl World {
             !self.rests.contains_key(&key),
             "a square at rest becomes a tile in `enter`"
         );
+        // Where it is not known yet what a sea has there, nothing is.
+        if !self.look(key, terrain) {
+            return None;
+        }
+        if self.rests.contains_key(&key) {
+            return self.enter(key, fluid, terrain);
+        }
         let tile = self.tile_over(key, fluid, terrain)?;
         self.meet(fluid);
         Some(self.insert(tile))
@@ -251,6 +268,7 @@ impl World {
             return Some(slot);
         }
         let Some(rest) = self.rests.get(&key) else {
+            // (Looking at it may have put a body there, that is entered then.)
             let slot = self.tile_for(key, fluid, terrain)?;
             self.wake(slot);
             return Some(slot);
@@ -273,12 +291,13 @@ impl World {
         let level = body.level;
         body.uncover(key, &rest);
         if rest.as_made && body.spec.is_sea() {
-            // Its caves are full too, which a square at rest does not say.
-            let bottom = depth(body.spec.bottom);
+            // Its caves may be full too, which a square at rest does not say.
+            let spec = body.spec.clone();
+            let dry = self.hollows.dry(key).cloned().unwrap_or_default();
             tile.home = Some(id);
-            let slot = self.insert(tile);
-            let units = self.raise(slot, own, bottom, level, &rest);
+            let units = self.pour_sea(&mut tile, &spec, &dry);
             self.give_from(id, units);
+            let slot = self.insert(tile);
             self.wake(slot);
             return Some(slot);
         }
@@ -366,6 +385,7 @@ impl World {
         tile.revision = self.touch() << 32;
         let key = tile.key;
         self.stirred.insert(key);
+        self.keep_as_found(key);
         self.seas.look_beside(tile.beside.map(|(next, _)| next));
         for edge in Edge::ALL {
             let (next, joint) = tile.beside[edge as usize];
@@ -495,8 +515,11 @@ impl World {
     /// calm in it goes with the last of its waves.
     fn fold(&mut self, slot: u32, calm_in: Option<BodyId>, terrain: &dyn Terrain) -> bool {
         let tile = self.tile(slot);
+        let key = tile.key;
         let has_caves = !tile.links.is_empty() || tile.sheets[1..].iter().any(|sheet| !sheet.is_dry());
-        if has_caves && !tile.home.is_some_and(|home| self.is_full_below(tile, home)) {
+        // Of a sea they are full, or as dry as they were.
+        let below = self.as_a_sea_has(tile);
+        if has_caves && below.is_none() {
             return false;
         }
         // What stands in it holds part of the level up: it sleeps as a tile.
@@ -539,14 +562,17 @@ impl World {
         // under a lake sleeps in its tile.
         let is_under = |(floor, ceiling): (&i32, &i32)| *ceiling != SOLID && *floor < high;
         let mut others = tile.sheets[1..].iter();
-        if !has_caves && others.any(|sheet| sheet.floor.iter().zip(sheet.ceiling.iter()).any(is_under)) {
-            return false;
-        }
-        if high == i32::MIN {
+        let has_room = has_caves || others.any(|sheet| sheet.floor.iter().zip(sheet.ceiling.iter()).any(is_under));
+        if has_room && below.is_none() {
             return false;
         }
         let (id, level) = match (calm_in, calm_at) {
             (Some(id), Some(level)) => (id, level),
+            // Land over a cave that has the sea.
+            _ if high == i32::MIN => match &below {
+                Some((id, _)) if has_caves => (*id, self.sea(*id).level),
+                _ => return false,
+            },
             _ if high - low > 2 * self.limits.wake || brim.saturating_add(self.limits.spill) < high => return false,
             _ => {
                 // Folding evens out a swell of a few millimetres.
@@ -554,10 +580,20 @@ impl World {
                 (self.body_for(slot, level), level)
             }
         };
-        let as_made = self.as_made(id, self.tile(slot).key, &floor, level, terrain);
-        // Only of one that is as a sea made it is it known that they are full.
-        if has_caves && as_made.is_none() {
+        let below = below.filter(|(sea, _)| *sea == id);
+        let dry = below.map_or_else(|| self.hollows.dry(key).cloned().unwrap_or_default(), |(_, dry)| dry);
+        let as_made = self.as_made(id, key, &floor, level, &dry, terrain);
+        // Only of one that is as a sea made it is it known what is in them.
+        if has_room && as_made.is_none() {
             return false;
+        }
+        if as_made.is_some() {
+            if self.hollows.dry(key).is_some_and(|were| *were != dry) {
+                // The water got everywhere: from now on it is the sea's.
+                self.keep_dry(key, (*dry).clone());
+            } else {
+                self.is_as_found(key);
+            }
         }
         let tile = self.remove(slot);
         let per_depth = self.limits.amount_per_depth;
@@ -580,29 +616,39 @@ impl World {
         true
     }
 
-    /// Whether the caves of a tile are as a sea has them: full where they are
-    /// below it, and dry above.
-    fn is_full_below(&self, tile: &Tile, id: BodyId) -> bool {
-        let Some(sea) = self.body(id).filter(|body| body.spec.is_sea()) else {
-            return false;
-        };
+    /// The sea over a tile, and its dry places there, when all that is under
+    /// other ground in the tile is as the sea has it: full, but for the places
+    /// that were dry as it was made, or for none any more.
+    fn as_a_sea_has(&self, tile: &Tile) -> Option<(BodyId, Arc<DryPlaces>)> {
+        let is_sea = |id: &BodyId| self.body(*id).is_some_and(|body| body.spec.is_sea());
+        let id = tile.home.filter(is_sea);
+        let id = id.or_else(|| self.sea_over(tile.key).map(|(id, _)| id))?;
+        let sea = self.sea(id);
         let bottom = depth(sea.spec.bottom);
         let in_sea = self.grid.holds(&sea.spec.area);
-        let cells = tile.key.cells().enumerate();
-        cells
-            .map(|(n, cell)| (at(n % N + 1, n / N + 1), cell))
-            .all(|(at, cell)| {
-                let mut caves = tile.sheets[1..].iter().filter(|sheet| sheet.floor[at] != SOLID);
-                caves.all(|sheet| {
-                    let (floor, ceiling) = (sheet.floor[at], sheet.ceiling[at]);
-                    if floor >= sea.level || ceiling <= bottom || !in_sea(cell) {
+        let is_with = |dry: &DryPlaces| {
+            let mut cells = tile.key.cells().enumerate();
+            cells.all(|(n, cell)| {
+                let place = [n % N + 1, n / N + 1];
+                let at = at(place[0], place[1]);
+                let mut caves = tile.sheets.iter().filter_map(|sheet| Some((sheet, sheet.span(at)?)));
+                caves.all(|(sheet, span)| {
+                    if span.is_open() {
+                        return true;
+                    }
+                    let is_its = span.floor < sea.level && span.ceiling > bottom && in_sea(cell);
+                    if !is_its || dry.has(place, span) {
                         return sheet.depth[at] == 0;
                     }
                     let [step, _] = self.consts(tile, sheet.fluid);
-                    let head = step.head(floor, ceiling, sheet.depth[at]);
-                    head.abs_diff(sea.level) <= self.limits.calm as u32
+                    let head = step.head(span.floor, span.ceiling, sheet.depth[at]);
+                    sheet.depth[at] > 0 && head.abs_diff(sea.level) <= self.limits.calm as u32
                 })
             })
+        };
+        let were = self.hollows.dry(tile.key).cloned().unwrap_or_default();
+        let ways = [were, Arc::default()];
+        ways.into_iter().find(|dry| is_with(dry)).map(|dry| (id, dry))
     }
 
     /// Adds a square's columns to a body that stands at `level`, and measures
@@ -619,12 +665,20 @@ impl World {
 
     /// A square as its body made it, when that says as much about `floor`, the
     /// wet columns there: then nothing of the square has to be saved.
-    fn as_made(&self, id: BodyId, key: TileKey, floor: &Ints, level: i32, terrain: &dyn Terrain) -> Option<Rest> {
+    fn as_made(
+        &self,
+        id: BodyId,
+        key: TileKey,
+        floor: &Ints,
+        level: i32,
+        dry: &DryPlaces,
+        terrain: &dyn Terrain,
+    ) -> Option<Rest> {
         let spec = &self.body(id).filter(|body| !body.found)?.spec;
         if !self.changed.contains(&key) {
             return None;
         }
-        let made = self.fill(id, spec, key, terrain)?;
+        let made = self.fill(id, spec, key, dry, terrain)?;
         // A sea lies over its caves, as when it was looked at.
         let made = (!made.live || spec.is_sea()).then_some(made.rest)?;
         let near = made.precision().max(self.limits.wake);
@@ -713,13 +767,15 @@ impl World {
     /// heights, else [`Self::terrain_changed`]. The ground is as it is after
     /// all of them, and is read once however many are at one place.
     pub fn ground_changed(&mut self, changes: &[GroundChange], terrain: &dyn Terrain) {
+        let dug = changes.iter().filter(|change| change.heights.is_some());
+        let before = self.ground_before(dug.map(|change| change.area));
         for change in changes {
             self.known.changed(&change.area, &self.grid);
         }
         for GroundChange { area, heights } in changes {
             let mut known = HashSet::new();
             match heights {
-                Some(heights) if self.settings.flows => known = self.dig(area, *heights, terrain),
+                Some(heights) if self.settings.flows => known = self.dig(area, *heights, &before, terrain),
                 Some(_) => {}
                 None => self.look_again(area),
             }
@@ -744,7 +800,7 @@ impl World {
                     .partition(|key| meets(*key))
             };
             for key in due {
-                match self.fill(id, &spec, key, terrain) {
+                match self.fill(id, &spec, key, &DryPlaces::default(), terrain) {
                     Some(square) if square.units > 0 => {
                         self.place_square(id, key, square, terrain);
                         filled.insert(key);

@@ -12,6 +12,7 @@ mod displace;
 mod dry;
 mod fire;
 mod follow;
+mod hollow;
 mod known;
 mod moves;
 mod rest;
@@ -26,6 +27,7 @@ use std::sync::Arc;
 
 pub use displace::{Hull, HullColumn};
 pub use fire::{Fire, FirePlace};
+pub(crate) use hollow::DryPlaces;
 pub use known::Ahead;
 pub use moves::{ContainerId, End, Place, PortId, Sample};
 pub use sea::{LARGEST_LAKE, Side};
@@ -186,6 +188,8 @@ pub struct World {
     coming: BTreeMap<TileKey, SavedTile>,
     /// What of the seas was looked at.
     seas: sea::Seas,
+    /// Where the seas are not.
+    hollows: hollow::Hollows,
     /// What of the ground was read.
     known: Arc<known::Known>,
     air: Air,
@@ -264,6 +268,7 @@ impl World {
             stirred: HashSet::new(),
             coming: BTreeMap::new(),
             seas: sea::Seas::default(),
+            hollows: hollow::Hollows::default(),
             known: Arc::default(),
             air,
             fires: fire::Fires::default(),
@@ -357,6 +362,7 @@ impl World {
         self.stirred.retain(|key| !on_it(key.land));
         self.displaced.retain(|key| !on_it(key.land));
         self.seas.retain(|key| !on_it(key.land));
+        self.hollows.retain(|key| !on_it(key.land));
         self.known.retain(|land| !on_it(land));
         for (fluid, amount) in self.air.remove_ball(id).parts() {
             self.ledger.given.add(fluid, -amount);

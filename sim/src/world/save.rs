@@ -4,6 +4,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use super::World;
+use super::hollow::DryPlaces;
 use super::rest::{Filled, house};
 use crate::area::Area;
 use crate::body::{Body, BodyId};
@@ -64,12 +65,21 @@ impl World {
         let areas: Vec<_> = made.map(|body| self.grid.may_meet(&body.spec.area, 0)).collect();
         let dry = self.changed.iter().filter(move |key| {
             let holds = self.by_key.contains_key(key) || self.rests.contains_key(key) || self.coming.contains_key(key);
-            !holds && areas.iter().any(|holds| holds(**key))
+            !holds && !self.is_kept(**key) && areas.iter().any(|holds| holds(**key))
+        });
+        let kept = self.hollows.all_kept().filter(|(key, _)| {
+            let is_told = self.by_key.contains_key(key) || self.coming.contains_key(key);
+            !is_told && self.rests.get(key).is_none_or(|rest| rest.as_made)
         });
         tiles
             .chain(rests.map(|(key, rest)| (*key, rest.made)))
             .chain(self.coming.keys().map(|key| (*key, u64::MAX)))
             .chain(dry.map(|key| (*key, 0)))
+            .chain(kept.map(|(key, kept)| (*key, kept.made)))
+    }
+
+    fn is_kept(&self, key: TileKey) -> bool {
+        self.hollows.kept(key).is_some()
     }
 
     /// One of [`Self::changed_squares`]. None when it is as it was made.
@@ -80,17 +90,24 @@ impl World {
             Kind::Tile(tile.clone())
         } else if let Some(rest) = self.rests.get(&key) {
             if rest.as_made {
-                return None;
+                if !self.is_kept(key) {
+                    return None;
+                }
+                Kind::AsMade
+            } else {
+                let mut rest = rest.clone();
+                rest.made = 0;
+                Kind::Rest(rest)
             }
-            let mut rest = rest.clone();
-            rest.made = 0;
-            Kind::Rest(rest)
         } else if self.changed.contains(&key) {
             Kind::Dry
+        } else if self.is_kept(key) {
+            Kind::AsMade
         } else {
             return None;
         };
-        Some(SavedSquare(kind))
+        let dry = self.hollows.kept(key).map(|kept| kept.dry.clone());
+        Some(SavedSquare { kind, dry })
     }
 
     /// Puts what was saved in a world that has no fluid yet, and returns the
@@ -126,7 +143,9 @@ impl World {
             body.contents().parts().for_each(|part| self.meet(part.0));
             let mut body = Body::saved(body);
             if !body.found {
-                let elsewhere: HashSet<&TileKey> = saved.squares.keys().chain(&body.waiting).collect();
+                let squares = saved.squares.iter();
+                let others = squares.filter(|(_, square)| !matches!(square.kind, Kind::AsMade));
+                let elsewhere: HashSet<&TileKey> = others.map(|(key, _)| key).chain(&body.waiting).collect();
                 body.coming_back = self.squares_of(&body.spec);
                 body.coming_back.retain(|key| !elsewhere.contains(key));
             }
@@ -137,7 +156,11 @@ impl World {
                 continue;
             }
             square.rename(known);
-            match square.0 {
+            if let Some(dry) = square.dry {
+                self.keep_dry(key, (*dry).clone());
+            }
+            match square.kind {
+                Kind::AsMade => continue,
                 Kind::Dry => {}
                 Kind::Rest(mut rest) => {
                     // Without its body it holds nothing.
@@ -217,7 +240,7 @@ impl World {
                 std::mem::take(&mut body.coming_back).into_iter().partition(within);
             let mut run_out = Vec::new();
             for key in due {
-                match self.fill(id, &spec, key, terrain) {
+                match self.fill(id, &spec, key, &DryPlaces::default(), terrain) {
                     Some(Filled { rest, units, live }) if units > 0 => {
                         if self.by_key.contains_key(&key) || self.rests.contains_key(&key) {
                             continue;
