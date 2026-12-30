@@ -171,10 +171,13 @@ something comes to it (`src/world/sea.rs`).
   the sea was made and that nothing came to for 512 steps is let go.
   `World::sample` answers for the others without looking: the ground there is
   not known, so its floor is infinitely deep.
-- **Caves under it.** A square at rest names one floor of a column. Under a sea as
-  it was made the caves are full, so a tile beside it finds them full and not dry:
-  a wave over caves wakes the squares it reaches, as one over rock does. A tile
-  whose caves are as the sea has them rests again (`tests/sea.rs`).
+- **Caves under it** hold its water only where they are open to it. A place under
+  the level is the sea's when a way through open space, all of it under the
+  level, leads from there to ground of the sea that is open to the sky. Every
+  other place is dry as the world begins (`src/world/hollow.rs`), and stays dry
+  until fluid runs in. That is found once for a cave, when something first comes
+  to it, by going along the cave and no farther. A cave in more than 4096 squares
+  is taken to be open somewhere, whichever end is looked at first.
 - **Edits of the ground** go through `World::dug`, with the heights between which
   it changed. What they open below the level is dry at first when the sea was
   not there, and a mine under the sea stays dry until something joins them. A
