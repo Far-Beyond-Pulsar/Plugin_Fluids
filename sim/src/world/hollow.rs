@@ -33,6 +33,10 @@ use crate::units::{HEIGHT_LIMIT, SOLID, depth};
 const LARGEST_CAVE: usize = 4096;
 /// Squares that are searched in a step.
 const A_STEP: usize = 64;
+/// Those of them whose ground is read in it. To read it takes far longer than
+/// all else, so where somebody reads it beside the steps ([`World::ahead`])
+/// none of it is.
+const READ_A_STEP: usize = 1;
 /// Squares around who looks that are first looked at in a step.
 const SEEN_A_STEP: usize = 32;
 /// The same for squares that somebody asked about.
@@ -197,6 +201,8 @@ pub(super) struct Hollows {
     blocked: HashSet<TileKey>,
     /// Squares that may be searched yet in this step.
     left: usize,
+    /// Those whose ground may be read for that.
+    reads: usize,
     /// From which squares the world is looked at.
     eyes: Vec<TileKey>,
     /// The squares around them, nearest first, and up to which they were
@@ -217,6 +223,7 @@ impl Default for Hollows {
             search: None,
             blocked: HashSet::new(),
             left: A_STEP,
+            reads: READ_A_STEP,
             eyes: Vec::new(),
             near: Vec::new(),
             unseen: Vec::new(),
@@ -299,8 +306,8 @@ impl Hollows {
         }
     }
 
-    /// The squares the next step reads: where the search goes on, and those
-    /// that come into sight.
+    /// The squares the next steps read, the first first: where the search goes
+    /// on, and those that come into sight or that somebody asked about.
     pub fn ahead(&self) -> impl Iterator<Item = TileKey> {
         let asked: Vec<TileKey> = self.asked().unseen.iter().take(ASKED_A_STEP).copied().collect();
         let front = self.search.iter().flat_map(|search| &search.front);
@@ -309,7 +316,7 @@ impl Hollows {
     }
 
     pub fn begin_step(&mut self) {
-        self.left = A_STEP;
+        (self.left, self.reads) = (A_STEP, READ_A_STEP);
         self.asked().begin_step();
     }
 }
@@ -422,6 +429,15 @@ struct Search {
     squares: HashMap<TileKey, (Parts, Vec<bool>)>,
 }
 
+/// How a search went.
+enum Went {
+    ToItsEnd,
+    /// It goes on in the next step.
+    Later,
+    /// It came to unknown ground, and is given up until that is known.
+    NoFarther,
+}
+
 /// The ground of some squares before it changed.
 pub(super) type Before = HashMap<TileKey, Arc<Columns>>;
 
@@ -503,34 +519,39 @@ impl World {
                 }
             };
             let from = search.from;
-            if !self.go_on(search, before, terrain) && (is_own || from == key || self.hollows.left == 0) {
-                return None;
+            match self.go_on(search, before, terrain) {
+                Went::ToItsEnd => {}
+                Went::NoFarther if !is_own && from != key => {}
+                Went::NoFarther | Went::Later => return None,
             }
         }
     }
 
-    /// Goes on with a search as far as this step may. Returns whether it came
-    /// to an end; one that comes to unknown ground is given up until that is
-    /// known.
-    fn go_on(&mut self, mut search: Search, before: &Before, terrain: &dyn Terrain) -> bool {
+    /// Whether the ground of a square is at hand or may be read in this step.
+    fn may_read(&mut self, key: TileKey) -> bool {
+        self.known.may_ask(key, &mut self.hollows.reads)
+    }
+
+    /// Goes on with a search as far as this step may.
+    fn go_on(&mut self, mut search: Search, before: &Before, terrain: &dyn Terrain) -> Went {
         let Some(spec) = self.body(search.sea).map(|body| body.spec.clone()) else {
-            return true;
+            return Went::ToItsEnd;
         };
         let state = loop {
             let Some((key, entries)) = search.front.pop_front() else {
                 break State::Dry;
             };
             if !search.squares.contains_key(&key) {
-                if self.hollows.left == 0 {
+                if self.hollows.left == 0 || !(before.contains_key(&key) || self.may_read(key)) {
                     search.front.push_front((key, entries));
                     self.hollows.search = Some(search);
-                    return false;
+                    return Went::Later;
                 }
                 self.hollows.left -= 1;
                 let columns = before.get(&key).cloned().or_else(|| self.ground(key, terrain));
                 let Some(columns) = columns else {
                     self.hollows.blocked.insert(search.from);
-                    return false;
+                    return Went::NoFarther;
                 };
                 let parts = Parts::of(&self.grid, &spec, key, &columns);
                 let reached = vec![false; parts.groups.len()];
@@ -553,7 +574,7 @@ impl World {
                 *known = state;
             }
         }
-        true
+        Went::ToItsEnd
     }
 
     /// Goes into a square of a cave. Returns what the cave is once that is
@@ -603,18 +624,20 @@ impl World {
     /// Puts what a sea has in a square in the world, however long the way along
     /// its caves is.
     pub(super) fn look_now(&mut self, key: TileKey, terrain: &dyn Terrain) {
-        let left = std::mem::replace(&mut self.hollows.left, usize::MAX);
+        let left = (self.hollows.left, self.hollows.reads);
+        (self.hollows.left, self.hollows.reads) = (usize::MAX, usize::MAX);
         self.look(key, terrain);
-        self.hollows.left = left;
+        (self.hollows.left, self.hollows.reads) = left;
     }
 
     /// [`Self::find_dry`] whatever it takes, of the ground as it was before an
     /// edit. Nothing where that is not known.
     pub(super) fn find_dry_now(&mut self, key: TileKey, before: &Before, terrain: &dyn Terrain) -> Arc<DryPlaces> {
-        let (left, search) = (self.hollows.left, self.hollows.search.take());
-        self.hollows.left = usize::MAX;
+        let left = (self.hollows.left, self.hollows.reads);
+        let search = self.hollows.search.take();
+        (self.hollows.left, self.hollows.reads) = (usize::MAX, usize::MAX);
         let dry = self.find_dry(key, before, terrain);
-        self.hollows.left = left;
+        (self.hollows.left, self.hollows.reads) = left;
         // One under way may have been in what is dug now.
         self.hollows.search = search.filter(|search| before.keys().all(|key| !search.squares.contains_key(key)));
         dry.unwrap_or_default()
@@ -738,6 +761,10 @@ impl World {
         let mut later = Vec::new();
         for _ in 0..SEEN_A_STEP {
             let Some(key) = self.hollows.unseen.pop() else { break };
+            if !self.may_read(key) {
+                later.push(key);
+                continue;
+            }
             let dry = self.find_dry(key, &Before::default(), terrain);
             match dry.and_then(|dry| Some((dry, self.ground(key, terrain)?))) {
                 Some((dry, columns)) => {
@@ -758,7 +785,7 @@ impl World {
         let due: Vec<TileKey> = asked.unseen.drain(..most).collect();
         drop(asked);
         for key in due {
-            if self.find_dry(key, &Before::default(), terrain).is_none() {
+            if !self.may_read(key) || self.find_dry(key, &Before::default(), terrain).is_none() {
                 self.hollows.asked().unseen.push_back(key);
             }
         }

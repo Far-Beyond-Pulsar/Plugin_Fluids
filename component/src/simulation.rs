@@ -50,6 +50,9 @@ const MOST_FAILURES: u32 = 3;
 /// Metres around who looks at the level in which caves under a sea are looked
 /// at, to be drawn dry where they are.
 const SEEN: f64 = 96.0;
+/// How long the ground of caves is read for before a step, a square more at the
+/// most.
+const LOOKS_FOR_CAVES: Duration = Duration::from_millis(8);
 
 /// Metres around what gives gas in which it is known where doors are before
 /// there is any.
@@ -1045,7 +1048,9 @@ impl Shared {
             (ahead, simulation.ground.clone())
         };
         // A ground that fails does so for the step too, which starts again then.
-        let _ = catch_unwind(AssertUnwindSafe(|| ahead.read(&ground)));
+        let begun = Instant::now();
+        let there_is_time = || begun.elapsed() < LOOKS_FOR_CAVES;
+        let _ = catch_unwind(AssertUnwindSafe(|| ahead.read(&ground, there_is_time)));
     }
 
     /// Reads the fluid world as the last step left it. None while it is not

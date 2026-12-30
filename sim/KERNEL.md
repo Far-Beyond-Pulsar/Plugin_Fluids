@@ -179,7 +179,10 @@ something comes to it (`src/world/sea.rs`).
   other place is dry as the world begins (`src/world/hollow.rs`), and stays dry
   until fluid runs in. That is found once for a cave, when something first comes
   to it, by going along the cave and no farther. A cave in more than 4096 squares
-  is taken to be open somewhere, whichever end is looked at first.
+  is taken to be open somewhere, whichever end is looked at first. To read the
+  ground of a hollow square takes milliseconds, so it is read beside the steps
+  (`World::ahead`), for as long as whoever does that has time, and a step waits
+  for none of it.
 - **Edits of the ground** go through `World::dug`, with the heights between which
   it changed. What they open below the level is dry at first when the sea was
   not there, and a mine under the sea stays dry until something joins them. What

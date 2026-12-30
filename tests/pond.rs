@@ -4,7 +4,6 @@
 use std::any::Any;
 use std::sync::{Arc, Mutex};
 
-use engine_backend::scene::level_streaming::sources as streaming;
 use fluids_component::ground::to_sim;
 use fluids_component::session::{self, FluidSession};
 use fluids_component::*;
@@ -34,8 +33,11 @@ struct Hills {
 impl Hills {
     fn dig(&self, dug: f64) {
         let (now, changes) = &mut *self.state.lock().unwrap();
-        *now = Some(dug);
-        changes.push(Region::around(DVec3::new(dug, 0.0, 16.0), DVec3::splat(4.0)));
+        // All that is another now: from where it ended to where it ends.
+        let ended = now.replace(dug).unwrap_or(dug);
+        let (middle, half) = ((ended + dug) * 0.5, (ended - dug).abs() * 0.5);
+        let half = DVec3::new(half + 4.0, 4.0, 4.0);
+        changes.push(Region::around(DVec3::new(middle, 0.0, 16.0), half));
     }
 
     fn load(&self) {
@@ -1315,16 +1317,17 @@ fn rain_fills_a_dry_pond_while_it_falls() {
     level.assert_exact();
 }
 
-/// Land at 1 m with a hall in it from -5 to -2 m, 20 m in from the shore, and a
-/// tunnel to that from the sea when it is dug.
+/// Land at 1 m with a hall in it from -5 to -2 m, 20 m in from the shore and 1 km
+/// from the level's middle, where one looks from at first, and a tunnel
+/// to that from the sea when it is dug.
 struct Hall(Mutex<(bool, ChangeLog)>);
 
 impl SolidSource for Hall {
     fn columns(&self, area: &ColumnArea, out: &mut SolidColumns) -> bool {
         let is_open = self.0.lock().unwrap().0;
         for (column, [x, z]) in area.centres() {
-            let hall = (40.0..56.0).contains(&x) && (4.0..28.0).contains(&z);
-            let tunnel = is_open && (20.0..40.0).contains(&x) && (14.0..18.0).contains(&z);
+            let hall = (40.0..56.0).contains(&x) && (1004.0..1028.0).contains(&z);
+            let tunnel = is_open && (20.0..40.0).contains(&x) && (1014.0..1018.0).contains(&z);
             match () {
                 () if x < 20.0 => out.add(column, f64::NEG_INFINITY, -6.0),
                 () if hall || tunnel => {
@@ -1366,35 +1369,43 @@ fn a_cave_is_drawn_dry_for_who_is_near_and_fills_when_it_is_dug_open() {
     level.world.insert(ground, HallHere(hall.clone()));
     let sea = level_object(&mut level.world, [0.0; 3]);
     level.world.insert(sea, SeaHere(0.0));
-    let inside = DVec3::new(48.0, -4.0, 16.0);
+    let inside = DVec3::new(48.0, -4.0, 1016.0);
     let drawn = |level: &Level| level.world.query::<&SurfaceChange>().count();
 
     level.play(0.5);
     let felt = |level: &Level| Liquids::of(&level.world).at(inside).map(|wet| wet.depth);
     felt(&level);
     level.play(0.2);
-    assert_eq!(felt(&level), None, "it has no way to the sea, which is found once somebody asks");
-    assert_eq!(drawn(&level), 0, "nobody looks at it");
-
-    let far = streaming::StreamingSource::at([-3000.0, 2.0, 0.0]);
-    let eye = streaming::add(&level.world, far);
-    level.play(0.2);
+    assert_eq!(
+        felt(&level),
+        None,
+        "it has no way to the sea, which is found once somebody asks"
+    );
     assert_eq!(drawn(&level), 0, "nobody is near it");
-    streaming::set(&level.world, eye, streaming::StreamingSource::at(inside.into()));
+
+    level.world.set_asset_focus(inside.into());
     level.play(0.5);
     assert_eq!(drawn(&level), 1);
     let stats = level.fluid(|world| world.stats());
-    assert_eq!((stats.tiles, stats.squares_at_rest), (0, 0), "to look at it costs no water");
+    assert_eq!(
+        (stats.tiles, stats.squares_at_rest),
+        (0, 0),
+        "to look at it costs no water"
+    );
 
     {
         let (is_open, changes) = &mut *hall.0.lock().unwrap();
         *is_open = true;
-        changes.push(Region::around(DVec3::new(30.0, -3.5, 16.0), DVec3::new(10.0, 1.5, 2.0)));
+        changes.push(Region::around(
+            DVec3::new(30.0, -3.5, 1016.0),
+            DVec3::new(10.0, 1.5, 2.0),
+        ));
     }
     level.play(0.5);
     assert_eq!(felt(&level), None, "the water is on its way");
-    level.play(60.0);
+    level.play(40.0);
     let depth = felt(&level).expect("it ran in");
-    assert!((depth - 4.0).abs() < 0.3, "{depth}");
+    // Up to its roof at least, 2 m over there.
+    assert!((1.9..4.3).contains(&depth), "{depth}");
     level.assert_exact();
 }

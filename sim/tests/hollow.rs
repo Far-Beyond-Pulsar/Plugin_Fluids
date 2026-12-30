@@ -54,9 +54,7 @@ fn at_sea(ground: &dyn Terrain) -> World {
 /// Looks at the world from a place for some steps.
 fn look(world: &mut World, ground: &dyn Terrain, x: f64, z: f64, steps: usize) {
     world.see(&[[x, 2.0, z].into()], 40.0);
-    for _ in 0..steps {
-        world.step(ground);
-    }
+    step(world, ground, steps);
 }
 
 fn is_wet(world: &World, x: f64) -> bool {
@@ -72,8 +70,12 @@ fn reload(world: &World, ground: &dyn Terrain) -> World {
     world
 }
 
+/// Steps as the engine takes them, with the ground read before each.
 fn step(world: &mut World, ground: &dyn Terrain, steps: usize) {
     for _ in 0..steps {
+        if let Some(ahead) = world.ahead(&[]) {
+            ahead.read(ground, || true);
+        }
         world.step(ground);
     }
 }
@@ -158,7 +160,7 @@ fn a_cave_has_the_sea_only_where_it_is_open_to_it() {
 fn a_dry_cave_costs_what_it_is_long_and_once() {
     let ground = Asked(Ground(tunnel((-1000.0, 100.0), |_| None)), Count::new(0));
     let mut world = at_sea(&ground);
-    look(&mut world, &ground, 20.0, -16.0, 40);
+    look(&mut world, &ground, 20.0, -16.0, 120);
     let asked = ground.1.take();
     // 1100 m of it, a square wide, and what is within 40 m.
     assert!((69..110).contains(&asked), "{asked}");
@@ -464,7 +466,7 @@ fn who_asks_about_a_cave_is_told_from_the_next_steps_on() {
     step(&mut world, &ground, 5);
     assert_eq!(ground.1.get(), 0, "nobody asked");
     assert!(is_wet(&world, 80.0), "nobody looked");
-    step(&mut world, &ground, 2);
+    step(&mut world, &ground, 6);
     assert!(!is_wet(&world, 80.0));
     let once = ground.1.get();
     // It is looked at once, however often somebody asks.
@@ -476,4 +478,22 @@ fn who_asks_about_a_cave_is_told_from_the_next_steps_on() {
     step(&mut world, &ground, 25_000);
     assert!(is_wet(&world, 80.0), "nobody asks any more, so it was forgotten");
     assert_eq!(world.stats().tiles, 0);
+}
+
+/// Whoever does not read the ground before the steps has no more than a square
+/// of it read in one, and gets there too.
+#[test]
+fn a_step_does_not_wait_for_the_ground_of_a_long_cave() {
+    let ground = Asked(Ground(tunnel((60.0, 460.0), |_| None)), Count::new(0));
+    let mut world = at_sea(&ground);
+    world.see(&[[80.0, 2.0, -17.0].into()], 40.0);
+    let mut steps = 0;
+    while is_wet(&world, 80.0) {
+        let before = ground.1.get();
+        world.step(&ground);
+        assert!(ground.1.get() <= before + 1);
+        steps += 1;
+        assert!(steps < 200);
+    }
+    assert!(steps > 20, "{steps}");
 }
