@@ -593,6 +593,7 @@ impl World {
             return (body.level > floor).then(|| made(fluid, floor, body.level, [0.0; 2]));
         }
         let Some(&slot) = self.by_key.get(&column.key) else {
+            self.ask_of(column.key, z);
             let sea = self.unseen_sea(column.key, [column.i, column.j], z)?;
             return Some(Sample {
                 floor: f64::NEG_INFINITY,

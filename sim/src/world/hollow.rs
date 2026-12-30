@@ -17,7 +17,7 @@
 //! was opened is dry behind the opening until the water gets there.
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use super::World;
 use crate::body::{BodyId, BodySpec};
@@ -35,6 +35,12 @@ const LARGEST_CAVE: usize = 4096;
 const A_STEP: usize = 64;
 /// Squares around who looks that are first looked at in a step.
 const SEEN_A_STEP: usize = 32;
+/// The same for squares that somebody asked about.
+const ASKED_A_STEP: usize = 8;
+/// Steps after which a square that nobody asked about any more is forgotten, or
+/// sooner, when so many others were asked about.
+const ASKED_FOR: u32 = 10_000;
+const MOST_ASKED: usize = 1024;
 
 /// The places of a square under a sea's level that the sea is not in.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -133,6 +139,53 @@ enum State {
     Dry,
 }
 
+/// The squares nothing is in that somebody asked about ([`World::sample`]), who
+/// is told of the sea until it is known better.
+#[derive(Default)]
+struct Asked {
+    /// Lately, and in the while before that.
+    now: HashSet<TileKey>,
+    before: HashSet<TileKey>,
+    /// Those of them that are to be looked at.
+    unseen: VecDeque<TileKey>,
+    steps: u32,
+}
+
+impl Asked {
+    fn has(&self, key: &TileKey) -> bool {
+        self.now.contains(key) || self.before.contains(key)
+    }
+
+    fn note(&mut self, key: TileKey) {
+        if self.now.insert(key) && !self.before.contains(&key) {
+            self.unseen.push_back(key);
+        }
+        if self.now.len() >= MOST_ASKED {
+            self.forget_old();
+        }
+    }
+
+    fn forget_old(&mut self) {
+        self.steps = 0;
+        self.before = std::mem::take(&mut self.now);
+        let before = &self.before;
+        self.unseen.retain(|key| before.contains(key));
+    }
+
+    fn retain(&mut self, keep: impl Fn(&TileKey) -> bool) {
+        self.now.retain(&keep);
+        self.before.retain(&keep);
+        self.unseen.retain(&keep);
+    }
+
+    fn begin_step(&mut self) {
+        self.steps += 1;
+        if self.steps > ASKED_FOR {
+            self.forget_old();
+        }
+    }
+}
+
 pub(super) struct Hollows {
     /// What was found of each [`Parts::groups`] of a square.
     states: HashMap<(BodyId, TileKey), Box<[State]>>,
@@ -151,6 +204,8 @@ pub(super) struct Hollows {
     near: Vec<TileKey>,
     unseen: Vec<TileKey>,
     seen: BTreeMap<TileKey, Seen>,
+    /// Whoever asks only reads the world.
+    asked: Mutex<Asked>,
 }
 
 impl Default for Hollows {
@@ -166,6 +221,7 @@ impl Default for Hollows {
             near: Vec::new(),
             unseen: Vec::new(),
             seen: BTreeMap::new(),
+            asked: Mutex::default(),
         }
     }
 }
@@ -196,11 +252,24 @@ impl Hollows {
         self.near.retain(&keep);
         self.unseen.retain(&keep);
         self.eyes.clear();
+        self.asked().retain(&keep);
+    }
+
+    fn asked(&self) -> MutexGuard<'_, Asked> {
+        self.asked.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Somebody asks what is in a square that nothing is in: the next steps
+    /// look at it.
+    pub fn ask(&self, key: TileKey) {
+        self.asked().note(key);
     }
 
     /// Keeps what is known of the squares in use, and of what was changed.
     pub fn leave(&mut self, is_used: impl Fn(&TileKey) -> bool) {
-        self.found.retain(|key, _| self.seen.contains_key(key) || is_used(key));
+        let asked = self.asked.get_mut().unwrap_or_else(PoisonError::into_inner);
+        self.found
+            .retain(|key, _| self.seen.contains_key(key) || asked.has(key) || is_used(key));
         if self.states.len() > 4 * LARGEST_CAVE {
             self.states.clear();
         }
@@ -213,11 +282,13 @@ impl Hollows {
         self.search = None;
         self.unseen.clone_from(&self.near);
         self.unseen.reverse();
+        *self.asked() = Asked::default();
     }
 
     /// [`Self::forget`], when an area is in what is known of any cave.
     pub fn forget_in(&mut self, meets: impl Fn(&TileKey) -> bool) {
         self.found.retain(|key, _| !meets(key));
+        self.asked().retain(|key| !meets(key));
         let in_search = |search: &Search| search.squares.keys().any(&meets);
         if !self.blocked.is_empty()
             || self.states.keys().any(|(_, key)| meets(key))
@@ -231,13 +302,15 @@ impl Hollows {
     /// The squares the next step reads: where the search goes on, and those
     /// that come into sight.
     pub fn ahead(&self) -> impl Iterator<Item = TileKey> {
+        let asked: Vec<TileKey> = self.asked().unseen.iter().take(ASKED_A_STEP).copied().collect();
         let front = self.search.iter().flat_map(|search| &search.front);
         let unseen = self.unseen.iter().rev().take(SEEN_A_STEP).copied();
-        front.take(A_STEP).map(|(key, _)| *key).chain(unseen)
+        front.take(A_STEP).map(|(key, _)| *key).chain(unseen).chain(asked)
     }
 
     pub fn begin_step(&mut self) {
         self.left = A_STEP;
+        self.asked().begin_step();
     }
 }
 
@@ -659,7 +732,8 @@ impl World {
         }
     }
 
-    /// Looks at the squares that came into sight.
+    /// Looks at the squares that came into sight, and at those that somebody
+    /// asked about.
     pub(super) fn look_about(&mut self, terrain: &dyn Terrain) {
         let mut later = Vec::new();
         for _ in 0..SEEN_A_STEP {
@@ -678,6 +752,16 @@ impl World {
         // Others may be known by now.
         later.reverse();
         self.hollows.unseen.splice(0..0, later);
+
+        let mut asked = self.hollows.asked();
+        let most = asked.unseen.len().min(ASKED_A_STEP);
+        let due: Vec<TileKey> = asked.unseen.drain(..most).collect();
+        drop(asked);
+        for key in due {
+            if self.find_dry(key, &Before::default(), terrain).is_none() {
+                self.hollows.asked().unseen.push_back(key);
+            }
+        }
     }
 
     /// The dry places of a square after an edit, by what it was before, and

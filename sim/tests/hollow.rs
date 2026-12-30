@@ -454,3 +454,26 @@ fn a_cave_on_a_ball_goes_over_its_sides() {
         assert_eq!(world.sample(spot).is_some(), is_open);
     }
 }
+
+/// Whoever swims or floats asks where nothing moves, on a server too, where
+/// nobody looks.
+#[test]
+fn who_asks_about_a_cave_is_told_from_the_next_steps_on() {
+    let ground = Asked(Ground(tunnel((60.0, 100.0), |_| None)), Count::new(0));
+    let mut world = at_sea(&ground);
+    step(&mut world, &ground, 5);
+    assert_eq!(ground.1.get(), 0, "nobody asked");
+    assert!(is_wet(&world, 80.0), "nobody looked");
+    step(&mut world, &ground, 2);
+    assert!(!is_wet(&world, 80.0));
+    let once = ground.1.get();
+    // It is looked at once, however often somebody asks.
+    for _ in 0..1000 {
+        assert!(!is_wet(&world, 80.0));
+        step(&mut world, &ground, 1);
+    }
+    assert_eq!(ground.1.get(), once);
+    step(&mut world, &ground, 25_000);
+    assert!(is_wet(&world, 80.0), "nobody asks any more, so it was forgotten");
+    assert_eq!(world.stats().tiles, 0);
+}

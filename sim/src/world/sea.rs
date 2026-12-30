@@ -362,6 +362,15 @@ impl World {
         seas.into_iter().find(|sea| self.grid.holds(&sea.spec.area)(cell))
     }
 
+    /// Has the next steps look at a square nobody looked at, if a sea may be at
+    /// a height in it.
+    pub(super) fn ask_of(&self, key: TileKey, z: i32) {
+        let seas = self.seas.ids.iter().map(|id| depth(self.sea(*id).spec.level));
+        if !self.is_looked_at(key) && seas.max().is_some_and(|level| z < level) {
+            self.hollows.ask(key);
+        }
+    }
+
     /// Whether a height in a column is known to be in a place that no sea is in.
     pub(super) fn is_dry_at(&self, key: TileKey, at: [usize; 2], z: i32) -> bool {
         // A point on the ground may be a little under it.

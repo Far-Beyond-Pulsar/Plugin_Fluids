@@ -132,8 +132,17 @@ large it is (`sim/KERNEL.md`). From then on:
 - a boat, or anything that falls in, makes waves that run out into it, and a fast one leaves white water;
 - a port or a bucket takes from it, and its level stays.
 
-Ground that is hollow below its level when the level begins is full of it: nothing
-says whether a cave of the terrain is open to the sea. A level with a sea and no
+A cave below its level has its water only if it is open to it: a way through the cave,
+all of it below the level, leads to ground that the sea lies on under the open sky.
+Every other cave is dry, also one whose mouth is on land. This is found when something
+first comes near a cave, so it costs nothing for the rest of a planet. Swimming,
+floating, buckets, the picture and the fog under water all follow the same answer.
+Dig from the sea into a dry cave and it runs full; wall off a flooded one and it stays
+full. A cave larger than about a square kilometre counts as open to the sea without
+being searched to its end. While a level is only edited, no fluid world runs, so caves
+look flooded in the editor until it plays.
+
+A level with a sea and no
 ground at all has no waves in it, and things float in it as before.
 
 A lake or a pool (a bounded water volume) is a sea that ends at the sides of its box,
