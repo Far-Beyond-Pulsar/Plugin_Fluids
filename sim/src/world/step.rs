@@ -4,14 +4,14 @@
 //! only what the phases before it wrote, so the order of tiles does not
 //! matter. A tile fills its halo from its neighbours between phases.
 
-use super::{SOAK_EVERY, World};
+use super::{DryPlaces, SOAK_EVERY, World};
 use crate::body::{Body, BodyId, Rest};
 use crate::contents::Contents;
 use crate::fluid::FluidId;
 use crate::grid::Joint;
 use crate::kernel::{self, CELLS, FOAM_EVERY, Flow, Gap, Ints, N, STRIDE, Step, at};
 use crate::mix::{self, Way};
-use crate::terrain::Terrain;
+use crate::terrain::{Span, Terrain};
 use crate::tile::{Around, Edge, Link, LinkEnd, NONE, Sheet, Tile, TileKey};
 use crate::units::{Amount, SOLID, depth};
 
@@ -34,7 +34,9 @@ impl World {
     pub fn step(&mut self, terrain: &dyn Terrain) {
         self.run_ports(terrain);
         self.step_air(terrain);
+        self.hollows.begin_step();
         self.look_around(terrain);
+        self.look_about(terrain);
         let foams = self.taken.is_multiple_of(u64::from(FOAM_EVERY));
         let mut scratch = std::mem::take(&mut self.scratch);
         let awake = std::mem::take(&mut self.awake);
@@ -199,8 +201,7 @@ impl World {
                     }
                 }
                 Around::Ground => {
-                    let rest = self.rests.get(&next);
-                    let rest = rest.and_then(|rest| Some((rest, self.body(rest.body)?)));
+                    let rest = self.resting(next);
                     let step = self.consts(tile, tile.sheets[0].fluid)[0];
                     for sheet in &mut tile.sheets {
                         still_halo(sheet.flow_mut(), edge);
@@ -208,7 +209,7 @@ impl World {
                             let halo = edge.beyond(row);
                             let floor = sheet.floor[halo];
                             let rests = rest.filter(|rest| rests_at(*rest, sheet, (edge, joint), row));
-                            let surface = rests.map_or(floor, |(_, body)| body.level.max(floor));
+                            let surface = rests.map_or(floor, |rest| rest.body.level.max(floor));
                             let depth = step.depth_at(floor, sheet.ceiling[halo], surface);
                             quiet_halo(sheet, edge, row, surface, depth);
                             let flow = sheet.flow_mut();
@@ -218,6 +219,13 @@ impl World {
                 }
             }
         }
+    }
+
+    fn resting(&self, key: TileKey) -> Option<Resting<'_>> {
+        let rest = self.rests.get(&key)?;
+        let body = self.body(rest.body)?;
+        let dry = self.hollows.dry(key).map(|dry| &**dry);
+        Some(Resting { rest, body, dry })
     }
 
     /// The surface or head of a column of a tile asleep.
@@ -283,9 +291,8 @@ impl World {
                     }
                 }
                 Around::Ground => {
-                    let rest = self.rests.get(&key);
-                    let rest = rest.and_then(|rest| Some((rest, self.body(rest.body)?)));
-                    let has_end = rest.is_none_or(|(_, body)| !body.spec.is_endless());
+                    let rest = self.resting(key);
+                    let has_end = rest.is_none_or(|rest| !rest.body.spec.is_endless());
                     let disturb = if has_end {
                         self.limits.disturb
                     } else {
@@ -756,16 +763,31 @@ enum Push {
     In,
 }
 
+/// A square at rest beside a tile.
+#[derive(Clone, Copy)]
+struct Resting<'a> {
+    rest: &'a Rest,
+    body: &'a Body,
+    dry: Option<&'a DryPlaces>,
+}
+
 /// Whether what the halo has at `row` beyond a side is a body's. A square at
 /// rest names one floor a column. Of a sea that is as it was made what is under
-/// that is full too, so its caves draw nothing and water at the mouth of one
-/// stands still.
-fn rests_at((rest, body): (&Rest, &Body), sheet: &Sheet, (edge, joint): (Edge, Joint), row: usize) -> bool {
+/// that is full too but for its dry places, so its caves draw nothing and water
+/// at the mouth of one stands still.
+fn rests_at(Resting { rest, body, dry }: Resting<'_>, sheet: &Sheet, (edge, joint): (Edge, Joint), row: usize) -> bool {
     let halo = edge.beyond(row);
     let (floor, ceiling) = (sheet.floor[halo], sheet.ceiling[halo]);
     let cell = joint.inside(row);
-    let is_full = || rest.as_made && body.spec.is_sea() && floor < body.level && ceiling > depth(body.spec.bottom);
-    floor != SOLID && (ceiling == SOLID || is_full()) && rest.floor(cell % STRIDE, cell / STRIDE).is_some()
+    let place = [cell % STRIDE, cell / STRIDE];
+    let is_full = || {
+        rest.as_made
+            && body.spec.is_sea()
+            && floor < body.level
+            && ceiling > depth(body.spec.bottom)
+            && !dry.is_some_and(|dry| dry.has(place, Span { floor, ceiling }))
+    };
+    floor != SOLID && (ceiling == SOLID || is_full()) && rest.floor(place[0], place[1]).is_some()
 }
 
 /// An edge face: its gap, and the surfaces inside the tile and beyond it.

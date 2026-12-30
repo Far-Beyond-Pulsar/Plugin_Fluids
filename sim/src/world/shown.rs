@@ -9,10 +9,10 @@ use std::collections::BTreeMap;
 
 use super::World;
 use super::surface::{Column, Layer, Point, View};
-use crate::body::{Body, BodyId};
+use crate::body::{Body, BodyId, BodySpec};
 use crate::grid::{Cell, Frame};
 use crate::kernel::{CELLS, N, STRIDE, at};
-use crate::tile::{Tile, TileKey};
+use crate::tile::{Edge, Sheet, Tile, TileKey};
 use crate::units::{SOLID, depth, metres};
 
 /// Metres that water may stand over or under a sea's level and still be its
@@ -68,7 +68,7 @@ pub(super) type Rows = [u64; N + 2];
 
 impl World {
     /// The sea over a square, if it has one.
-    fn sea_over(&self, key: TileKey) -> Option<(BodyId, &Body)> {
+    pub(super) fn sea_over(&self, key: TileKey) -> Option<(BodyId, &Body)> {
         let mut seas = self.seas.ids().iter().map(|id| (*id, self.sea(*id)));
         seas.find(|(_, sea)| self.grid.may_meet(&sea.spec.area, 0)(key))
     }
@@ -87,17 +87,25 @@ impl World {
         }
     }
 
-    /// Whether a tile has a dry place under the level of a sea there. Nothing
-    /// else says so: a square at rest is as deep as the sea.
+    /// Whether a tile has a dry place under the level of a sea there that
+    /// nothing else tells of. Of one that is open to the sky the picture has to
+    /// know from far away, and of one under other ground a square at rest says
+    /// so if it was there before ([`super::hollow`]).
     pub(super) fn has_a_hole(&self, tile: &Tile) -> bool {
         let Some((_, sea)) = self.sea_over(tile.key) else {
             return false;
         };
         let is_in_sea = self.is_in_sea(sea, tile.key);
+        let dry = self.hollows.dry(tile.key);
         let mut own = (1..=N).flat_map(|j| (1..=N).map(move |i| at(i, j)));
         own.any(|cell| {
             let mut sheets = tile.sheets.iter();
-            sheets.any(|sheet| sheet.depth[cell] == 0 && sheet.floor[cell] < sea.level) && is_in_sea(cell)
+            let is_told = |sheet: &Sheet| {
+                let span = sheet.span(cell).filter(|span| !span.is_open());
+                span.is_some_and(|span| dry.is_some_and(|dry| dry.has([cell % STRIDE, cell / STRIDE], span)))
+            };
+            let is_hole = |sheet: &Sheet| sheet.depth[cell] == 0 && sheet.floor[cell] < sea.level && !is_told(sheet);
+            sheets.any(is_hole) && is_in_sea(cell)
         })
     }
 
@@ -128,8 +136,15 @@ impl World {
     /// What there is to show of the sea in a square, in `frame` as
     /// [`Self::patches`]. None where it is as it was made.
     pub fn changes(&self, key: TileKey, frame: &Frame) -> Option<SeaChange> {
-        let tile = self.tile(*self.by_key.get(&key)?);
         let (id, sea) = self.sea_over(key)?;
+        let made;
+        let tile = match self.by_key.get(&key) {
+            Some(&slot) => self.tile(slot),
+            None => {
+                made = self.as_seen(key, &sea.spec)?;
+                &made
+            }
+        };
         let is_in_sea = self.is_in_sea(sea, key);
         let mut found = [Found::Nothing; CELLS];
         // The highest floor of the sea, and whether anything lower is wet or dry.
@@ -187,6 +202,40 @@ impl World {
             sea: id,
             points: points.collect(),
         })
+    }
+
+    /// The squares that [`Self::patches`] or [`Self::changes`] may have
+    /// something of.
+    pub fn squares_to_show(&self) -> impl Iterator<Item = TileKey> + '_ {
+        let is_in_use = |key: &TileKey| self.by_key.contains_key(key) || self.rests.contains_key(key);
+        let seen = self.hollows.seen().keys().copied();
+        self.squares_in_use().chain(seen.filter(move |key| !is_in_use(key)))
+    }
+
+    /// What a square that nothing happened in would be as a tile, if it has
+    /// dry places and somebody looks at it.
+    fn as_seen(&self, key: TileKey, spec: &BodySpec) -> Option<Tile> {
+        let seen = self.hollows.seen().get(&key)?;
+        let dry = self.hollows.dry(key)?;
+        let mut tile = Tile::over(&self.grid, key, &seen.columns, spec.fluid);
+        Edge::ALL.into_iter().for_each(|edge| tile.meet_ground(edge));
+        self.pour_sea(&mut tile, spec, dry);
+        // The ring is as wet as what it goes on from.
+        let level = depth(spec.level);
+        let [step, _] = self.consts(&tile, spec.fluid);
+        for sheet in &mut tile.sheets {
+            for (edge, row) in Edge::ALL
+                .into_iter()
+                .flat_map(|edge| (1..=N).map(move |row| (edge, row)))
+            {
+                let (own, halo) = (edge.inside(row), edge.beyond(row));
+                let is_sea = sheet.floor[own] >= level && sheet.ceiling[halo] == SOLID;
+                if sheet.floor[halo] < level && (is_sea || sheet.depth[own] > 0) {
+                    sheet.depth[halo] = step.depth_at(sheet.floor[halo], sheet.ceiling[halo], level);
+                }
+            }
+        }
+        Some(tile)
     }
 
     /// The surface where it goes on into the ground of a column: as high as

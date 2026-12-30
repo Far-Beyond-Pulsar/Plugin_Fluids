@@ -7,6 +7,7 @@
 use std::collections::BTreeSet;
 
 use super::World;
+use super::hollow::DryPlaces;
 use super::rest::Filled;
 use super::save::save_tile;
 use crate::body::{Body, BodyId, Rest};
@@ -104,13 +105,22 @@ impl World {
                 continue;
             }
             self.clear_square(key);
+            self.forget_dry(key);
             self.stirred.insert(key);
-            let Some(square) = square else {
+            let Some(SavedSquare { kind, dry }) = square else {
                 self.make_square(key, terrain);
                 continue;
             };
+            if let Some(dry) = dry {
+                self.keep_dry(key, (*dry).clone());
+            }
+            if matches!(kind, Kind::AsMade) {
+                self.make_square(key, terrain);
+                continue;
+            }
             self.changed.insert(key);
-            match square.0 {
+            match kind {
+                Kind::AsMade => {}
                 Kind::Dry => {}
                 Kind::Rest(rest) if self.body(rest.body).is_some() => self.put_rest(key, rest),
                 // Without its body it holds nothing.
@@ -189,7 +199,7 @@ impl World {
             if spec.is_sea() || !self.grid.may_meet(&spec.area, 0)(key) {
                 continue;
             }
-            match self.fill(id, &spec, key, terrain) {
+            match self.fill(id, &spec, key, &DryPlaces::default(), terrain) {
                 Some(Filled { rest, units, .. }) if units > 0 => return self.put_rest(key, rest.made_so()),
                 Some(_) => {}
                 None => self.body_mut(id).expect("looked for").waiting.push(key),
@@ -201,7 +211,11 @@ impl World {
     /// most any column differs in height, or in depth where one is dry. None
     /// as the bodies were made.
     pub fn off(&self, key: TileKey, square: Option<&SavedSquare>) -> f64 {
-        let Some(square) = square else {
+        let its = square.and_then(|square| square.dry.as_deref());
+        if self.hollows.kept(key).map(|kept| &*kept.dry) != its {
+            return f64::INFINITY;
+        }
+        let Some(square) = square.filter(|square| !matches!(square.kind, Kind::AsMade)) else {
             let here = self.by_key.contains_key(&key) || self.coming.contains_key(&key);
             let changed = self.changed.contains(&key) || self.rests.get(&key).is_some_and(|rest| !rest.as_made);
             return if here || changed { f64::INFINITY } else { 0.0 };
@@ -229,8 +243,8 @@ impl World {
     }
 
     fn columns_of(&self, square: &SavedSquare) -> Vec<Column> {
-        match &square.0 {
-            Kind::Dry => vec![None; COLUMNS],
+        match &square.kind {
+            Kind::Dry | Kind::AsMade => vec![None; COLUMNS],
             Kind::Rest(rest) => self.rest_columns(rest),
             Kind::Tile(tile) => tile_columns(tile),
         }

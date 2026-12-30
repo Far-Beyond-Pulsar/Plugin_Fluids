@@ -357,7 +357,7 @@ impl World {
     /// The body every one of these columns rests in, when so small a change
     /// would not show: then the body's amount changes and nothing moves. Where
     /// nothing flows no change is too large.
-    fn still_body(&self, columns: &[Column], amount: Amount) -> Option<crate::body::BodyId> {
+    fn still_body(&self, columns: &[Column], z: i32, amount: Amount) -> Option<crate::body::BodyId> {
         let limits = &self.limits;
         let mut found = None;
         for column in columns {
@@ -369,6 +369,9 @@ impl World {
                 continue;
             };
             if rest.floor(column.i, column.j).is_some() {
+                if rest.as_made && self.is_dry_at(column.key, [column.i, column.j], z) {
+                    return None;
+                }
                 if found.is_some_and(|body| body != rest.body) {
                     return None;
                 }
@@ -403,7 +406,8 @@ impl World {
         let columns = self.columns(place);
         self.look_at(columns.iter().map(|column| column.key), terrain);
         let per_depth = self.limits.amount_per_depth;
-        if let Some(id) = self.still_body(&columns, amount) {
+        let z = depth(place.at.at[2]);
+        if let Some(id) = self.still_body(&columns, z, amount) {
             let body = self.body_mut(id).expect("found above");
             if body.spec.is_endless() {
                 body.contents.add(body.spec.fluid, -amount);
@@ -411,7 +415,6 @@ impl World {
             }
             return body.contents.take(amount);
         }
-        let z = depth(place.at.at[2]);
         let mut cells = Vec::new();
         for column in columns {
             if self
@@ -456,7 +459,8 @@ impl World {
         let columns = self.columns(place);
         self.look_at(columns.iter().map(|column| column.key), terrain);
         let per_depth = self.limits.amount_per_depth;
-        if let Some(id) = self.still_body(&columns, contents.total()) {
+        let z = depth(place.at.at[2]);
+        if let Some(id) = self.still_body(&columns, z, contents.total()) {
             contents.parts().for_each(|part| self.meet(part.0));
             self.body_mut(id).expect("found above").contents.add_all(&contents);
             return Contents::default();
@@ -466,7 +470,6 @@ impl World {
             return Contents::default();
         }
         let main = contents.main().expect("a give of something");
-        let z = depth(place.at.at[2]);
         let mut cells = Vec::new();
         for column in columns {
             let rests = self.rests.contains_key(&column.key);
@@ -549,6 +552,9 @@ impl World {
         if let Some(rest) = self.rests.get(&column.key) {
             let floor = rest.floor(column.i, column.j)?;
             let body = self.body(rest.body)?;
+            if rest.as_made && self.is_dry_at(column.key, [column.i, column.j], z) {
+                return None;
+            }
             let fluid = body
                 .contents
                 .main()
@@ -557,7 +563,7 @@ impl World {
             return (body.level > floor).then(|| made(fluid, floor, body.level, [0.0; 2]));
         }
         let Some(&slot) = self.by_key.get(&column.key) else {
-            let sea = self.unseen_sea(column.key, [column.i, column.j])?;
+            let sea = self.unseen_sea(column.key, [column.i, column.j], z)?;
             return Some(Sample {
                 floor: f64::NEG_INFINITY,
                 depth: f64::INFINITY,

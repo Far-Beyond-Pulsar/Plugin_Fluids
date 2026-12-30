@@ -18,13 +18,15 @@
 //! [`Supply::Sea`]: crate::Supply::Sea
 
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
+use std::sync::Arc;
 
+use super::hollow::{Before, DryPlaces};
 use super::{Hull, World};
 use crate::area::Area;
 use crate::body::{Body, BodyId, BodySpec};
 use crate::grid::Cell;
 use crate::kernel::{N, at};
-use crate::terrain::{Span, Terrain};
+use crate::terrain::{Columns, Span, Terrain};
 use crate::tile::{Edge, Tile, TileKey};
 use crate::units::{Amount, depth};
 
@@ -71,6 +73,11 @@ impl Seas {
         if !self.ids.is_empty() {
             self.due.extend(squares);
         }
+    }
+
+    /// Squares that nothing is in, but in use.
+    pub fn is_near(&self, key: &TileKey) -> bool {
+        self.dry.contains(key) || self.due.contains(key) || self.used.contains(key)
     }
 
     pub fn forget(&mut self, id: BodyId) {
@@ -150,6 +157,7 @@ impl World {
         self.touch();
         self.seas.ids.push(id);
         self.seas.dry.clear();
+        self.hollows.forget();
         let within = self.grid.may_meet(area, 1);
         let tiles = self.by_key.keys().filter(|key| within(**key));
         let beside = tiles.flat_map(|key| Edge::ALL.map(|edge| self.grid.neighbour(*key, edge)));
@@ -176,17 +184,20 @@ impl World {
     }
 
     /// Puts what a sea has in a square in the world. Returns whether that is
-    /// known.
+    /// known: the ground there, and whether its caves are open to the sea.
     pub(super) fn look(&mut self, key: TileKey, terrain: &dyn Terrain) -> bool {
         if self.seas.ids.is_empty() || self.is_looked_at(key) || !self.grid.has(key) {
             return true;
         }
+        let Some(dry) = self.find_dry(key, &Before::default(), terrain) else {
+            return false;
+        };
         for id in self.seas.ids.clone() {
             let spec = self.sea(id).spec.clone();
             if !self.grid.may_meet(&spec.area, 0)(key) {
                 continue;
             }
-            match self.fill(id, &spec, key, terrain) {
+            match self.fill(id, &spec, key, &dry, terrain) {
                 Some(filled) if filled.units > 0 => {
                     self.rest_square(key, filled.rest.made_so());
                     return true;
@@ -256,6 +267,9 @@ impl World {
         let mut dry = std::mem::take(&mut self.seas.dry);
         dry.retain(|key| used.contains(key) || self.is_beside_a_tile(*key));
         self.seas.dry = dry;
+        let (rests, tiles, seas) = (&self.rests, &self.by_key, &self.seas);
+        self.hollows
+            .leave(|key| rests.contains_key(key) || tiles.contains_key(key) || seas.is_near(key));
     }
 
     /// Takes squares that are as the sea was made out of the world. The sea
@@ -310,6 +324,9 @@ impl World {
     /// Lets go of what was only looked at in an area whose ground is another
     /// now.
     pub(super) fn look_again(&mut self, area: &Area) {
+        if self.seas.ids.is_empty() {
+            return;
+        }
         for id in self.seas.ids.clone() {
             let as_made = |key: &TileKey| self.rests.get(key).is_some_and(|rest| rest.as_made);
             let squares = self.sea(id).squares.iter().copied().filter(as_made);
@@ -319,6 +336,8 @@ impl World {
         }
         let dry: Vec<TileKey> = self.seas.dry.iter().copied().filter(self.reads(area)).collect();
         dry.into_iter().for_each(|key| self.forget_look(key));
+        let meets = self.grid.may_meet(area, 1);
+        self.hollows.forget_in(|key| meets(*key));
     }
 
     /// Whether a square reads the ground of an area.
@@ -327,10 +346,10 @@ impl World {
         move |key| meets(*key)
     }
 
-    /// The sea that has fluid in a column of a square nobody looked at, if its
-    /// ground is as deep.
-    pub(super) fn unseen_sea(&self, key: TileKey, [i, j]: [usize; 2]) -> Option<&Body> {
-        if self.is_looked_at(key) {
+    /// The sea that has fluid at a height in a column of a square nobody looked
+    /// at, if its ground is as deep.
+    pub(super) fn unseen_sea(&self, key: TileKey, [i, j]: [usize; 2], z: i32) -> Option<&Body> {
+        if self.is_looked_at(key) || self.is_dry_at(key, [i, j], z) {
             return None;
         }
         let [x, y] = key.origin();
@@ -343,6 +362,13 @@ impl World {
         seas.into_iter().find(|sea| self.grid.holds(&sea.spec.area)(cell))
     }
 
+    /// Whether a height in a column is known to be in a place that no sea is in.
+    pub(super) fn is_dry_at(&self, key: TileKey, at: [usize; 2], z: i32) -> bool {
+        // A point on the ground may be a little under it.
+        let slack = depth(self.settings.cell.metres());
+        self.hollows.dry(key).is_some_and(|dry| dry.holds(at, z, slack))
+    }
+
     /// Takes depth units out of a sea, which is not less for it.
     pub(super) fn give_from(&mut self, id: BodyId, units: i64) {
         let amount = Amount(units * self.limits.amount_per_depth);
@@ -351,10 +377,29 @@ impl World {
         }
     }
 
-    /// Finds what an edit of the ground opened below the seas in the squares
-    /// nothing else happened in, and leaves it dry. Returns those that are in
-    /// the world for it.
-    pub(super) fn dig(&mut self, area: &Area, heights: [f64; 2], terrain: &dyn Terrain) -> HashSet<TileKey> {
+    /// The ground, before an edit is known, of the squares that some are dug
+    /// in, as far as it was read lately.
+    pub(super) fn ground_before(&self, areas: impl Iterator<Item = Area>) -> Before {
+        let squares = areas.filter_map(|area| self.grid.squares(&area, 1, MOST_DUG));
+        let mut before = Before::new();
+        if !self.seas.ids.is_empty() {
+            for key in squares.flatten() {
+                before.extend(self.ground_at_hand(key).map(|columns| (key, columns)));
+            }
+        }
+        before
+    }
+
+    /// Finds what an edit of the ground opened below the seas, and leaves it
+    /// dry. Returns those of the squares nothing else happened in that are in
+    /// the world for it. `before` is the ground as it was, where that is known.
+    pub(super) fn dig(
+        &mut self,
+        area: &Area,
+        heights: [f64; 2],
+        before: &Before,
+        terrain: &dyn Terrain,
+    ) -> HashSet<TileKey> {
         let mut known = HashSet::new();
         // What was measured in metres is a little off.
         let near = self.limits.wake;
@@ -364,31 +409,85 @@ impl World {
             if low >= level {
                 continue;
             }
-            let Some(mut squares) = self.grid.squares(area, 0, MOST_DUG) else {
+            // Those beside it too: a cave there may end now, that went on here.
+            let Some(mut squares) = self.grid.squares(area, 1, MOST_DUG) else {
                 self.look_again(area);
                 return known;
             };
-            squares.retain(|key| {
-                let untouched = match self.rests.get(key) {
-                    Some(rest) => rest.body == id && rest.as_made,
-                    None => self.seas.dry.contains(key) || !self.is_looked_at(*key),
-                };
-                untouched && self.grid.may_meet(&spec.area, 0)(*key)
-            });
+            squares.retain(|key| self.grid.may_meet(&spec.area, 0)(*key));
             let edit = Edit {
                 area: *area,
                 low,
                 high,
                 level,
             };
-            let was_wet = self.sound(&squares, &spec, &edit, terrain);
-            for key in squares {
-                if self.open(key, id, &edit, &was_wet, terrain) {
-                    known.insert(key);
+            let unread: Vec<TileKey> = squares
+                .iter()
+                .filter(|key| !before.contains_key(key))
+                .copied()
+                .collect();
+            let was_wet = self.sound(&unread, &spec, &edit, terrain);
+            // As it must have been, where that was not read.
+            let mut ground = before.clone();
+            for key in unread {
+                ground.extend(self.unmade(key, &edit, terrain).map(|columns| (key, columns)));
+            }
+            let mut old: Vec<(TileKey, Arc<DryPlaces>)> = Vec::new();
+            for key in &squares {
+                old.push((*key, self.find_dry_now(*key, &ground, terrain)));
+            }
+            // The search goes by all of them from here on.
+            let mut dug = Vec::new();
+            for (key, old) in old {
+                let bottom = depth(spec.bottom);
+                let was_there = |cell: Cell, span: Span| match before.get(&key) {
+                    Some(columns) => {
+                        let (_, [i, j]) = TileKey::holding(cell);
+                        let mut were = columns.column(j * (N + 2) + i).iter();
+                        were.any(|was| was.floor < level && was.ceiling > bottom && was.meets(span))
+                    }
+                    None if span.is_open() => was_wet.get(&cell).copied().unwrap_or(true),
+                    None => !(self.grid.holds(&edit.area)(cell) && edit.made(&span)),
+                };
+                let after = self.dry_after(key, &spec, &old, was_there, terrain);
+                let Some((dry, has_roof)) = after else {
+                    continue;
+                };
+                let is_new = !dry.is_empty() && dry != *old;
+                if has_roof || !dry.is_empty() {
+                    self.keep_dry(key, dry.clone());
+                } else {
+                    self.forget_dry(key);
+                }
+                dug.push((key, dry, is_new));
+            }
+            for (key, dry, is_new) in dug {
+                let untouched = match self.rests.get(&key) {
+                    Some(rest) => rest.body == id && rest.as_made,
+                    None => self.seas.dry.contains(&key) || !self.is_looked_at(key),
+                };
+                if untouched {
+                    let opened = is_new || self.leaks(key, &spec, &dry, &ground, terrain);
+                    if self.open(key, id, opened.then_some(&dry), terrain) {
+                        known.insert(key);
+                    }
                 }
             }
         }
         known
+    }
+
+    /// The ground of a square without what an edit may have dug.
+    fn unmade(&self, key: TileKey, edit: &Edit, terrain: &dyn Terrain) -> Option<Arc<Columns>> {
+        let now = self.ground(key, terrain)?;
+        let in_edit = self.grid.holds(&edit.area);
+        let mut before = Columns::default();
+        for (index, cell) in key.ringed().cells().enumerate() {
+            let dug = self.grid.column(cell).is_some_and(&in_edit);
+            let were = now.column(index).iter().filter(|span| !(dug && edit.made(span)));
+            before.push(were.copied());
+        }
+        Some(Arc::new(before))
     }
 
     /// Whether the sea was in the columns of some squares before an edit. Of
@@ -451,70 +550,20 @@ impl World {
         self.is_looked_at(key).then_some(false)
     }
 
-    /// The spans of a tile below a sea that were there before an edit, and
-    /// whether there are others.
-    fn old_and_new(
-        &self,
-        tile: &Tile,
-        spec: &BodySpec,
-        edit: &Edit,
-        was_wet: &HashMap<Cell, bool>,
-    ) -> (Vec<Place>, bool) {
-        let bottom = depth(spec.bottom);
-        let (in_sea, in_edit) = (self.grid.holds(&spec.area), self.grid.holds(&edit.area));
-        let (mut old, mut opened) = (Vec::new(), false);
-        for (index, cell) in tile.key.cells().enumerate().filter(|(_, cell)| in_sea(*cell)) {
-            let place = at(index % N + 1, index / N + 1);
-            let spans = tile.sheets.iter().map(|sheet| sheet.span(place));
-            for (sheet, span) in spans.enumerate() {
-                let Some(span) = span.filter(|span| span.floor < edit.level && span.ceiling > bottom) else {
-                    continue;
-                };
-                let was_there = if span.is_open() {
-                    was_wet.get(&cell).copied().unwrap_or(true)
-                } else {
-                    !(in_edit(cell) && edit.made(&span))
-                };
-                if was_there {
-                    old.push((sheet, place, span));
-                } else {
-                    opened = true;
-                }
-            }
-        }
-        (old, opened)
-    }
-
-    /// Makes a tile of a square with something in it that an edit opened, and
-    /// fills what was the sea's before. Returns whether there is such a thing:
-    /// else the square is as the ground says it is.
-    fn open(
-        &mut self,
-        key: TileKey,
-        id: BodyId,
-        edit: &Edit,
-        was_wet: &HashMap<Cell, bool>,
-        terrain: &dyn Terrain,
-    ) -> bool {
+    /// Makes a tile of a square that an edit opened something in, with the sea
+    /// in all but its `dry` places. Returns whether there is one: without any
+    /// the square is as the ground says it is.
+    fn open(&mut self, key: TileKey, id: BodyId, dry: Option<&DryPlaces>, terrain: &dyn Terrain) -> bool {
         let spec = self.sea(id).spec.clone();
         let Some(mut tile) = self.tile_over(key, spec.fluid, terrain) else {
             return false;
         };
-        let (full, opened) = self.old_and_new(&tile, &spec, edit, was_wet);
         if self.rests.contains_key(&key) {
             self.let_go(id, HashSet::from([key]));
         }
         self.forget_look(key);
-        if !opened {
-            return false;
-        }
-        let [step, _] = self.consts(&tile, spec.fluid);
-        let mut units = 0;
-        for (sheet, place, span) in full {
-            let deep = step.depth_at(span.floor, span.ceiling, edit.level);
-            tile.sheets[sheet].pour(place, spec.fluid, deep);
-            units += i64::from(deep);
-        }
+        let Some(dry) = dry else { return false };
+        let units = self.pour_sea(&mut tile, &spec, dry);
         tile.home = Some(id);
         self.meet(spec.fluid);
         self.changed.insert(key);
@@ -526,10 +575,28 @@ impl World {
         self.wake(slot);
         true
     }
-}
 
-/// A span of a tile: its sheet, its column and its heights.
-type Place = (usize, usize, Span);
+    /// Fills an empty tile as a sea did when it was made, and returns the depth
+    /// units that took.
+    pub(super) fn pour_sea(&self, tile: &mut Tile, spec: &BodySpec, dry: &DryPlaces) -> i64 {
+        let (level, bottom) = (depth(spec.level), depth(spec.bottom));
+        let in_sea = self.grid.holds(&spec.area);
+        let [step, _] = self.consts(tile, spec.fluid);
+        let mut units = 0;
+        for (index, _) in tile.key.cells().enumerate().filter(|(_, cell)| in_sea(*cell)) {
+            let [i, j] = [index % N + 1, index / N + 1];
+            for sheet in &mut tile.sheets {
+                let Some(span) = sheet.span(at(i, j)) else { continue };
+                if span.floor < level && span.ceiling > bottom && !dry.has([i, j], span) {
+                    let deep = step.depth_at(span.floor, span.ceiling, level);
+                    sheet.pour(at(i, j), spec.fluid, deep);
+                    units += i64::from(deep);
+                }
+            }
+        }
+        units
+    }
+}
 
 /// A change of the ground between two heights, as a sea sees it.
 struct Edit {

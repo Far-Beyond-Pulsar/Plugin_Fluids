@@ -155,10 +155,15 @@ impl Known {
         Some(columns)
     }
 
-    fn has(&self, key: TileKey) -> bool {
+    /// The columns of a square as they were read, if they did not change since.
+    fn at_hand(&self, key: TileKey) -> Option<Arc<Columns>> {
         let squares = self.squares();
-        let square = squares.now.get(&key).or_else(|| squares.before.get(&key));
-        square.is_some_and(|square| square.stale.is_none())
+        let square = squares.now.get(&key).or_else(|| squares.before.get(&key))?;
+        square.stale.is_none().then(|| square.columns.clone())
+    }
+
+    fn has(&self, key: TileKey) -> bool {
+        self.at_hand(key).is_some()
     }
 
     /// The ground of an area is another now.
@@ -217,6 +222,11 @@ impl World {
         self.known.columns(key, &self.grid, terrain)
     }
 
+    /// [`Self::ground`], if it was read lately.
+    pub(super) fn ground_at_hand(&self, key: TileKey) -> Option<Arc<Columns>> {
+        self.known.at_hand(key)
+    }
+
     /// A tile over the ground of a square, with nothing in it. None while the
     /// ground is not known.
     pub(super) fn tile_over(&self, key: TileKey, fluid: FluidId, terrain: &dyn Terrain) -> Option<Tile> {
@@ -225,11 +235,11 @@ impl World {
     }
 
     /// The squares whose ground the next step will ask for and that nobody
-    /// read yet, if there are any: those beside fluid that moves, and those
-    /// `hulls` are over or near. To read a square may take longer than a
+    /// read yet, if there are any: those beside fluid that moves, those
+    /// `hulls` are over or near, and where a cave under a sea goes on. To read a square may take longer than a
     /// step, and it can be done while others have the world.
     pub fn ahead(&self, hulls: &[Hull]) -> Option<Ahead> {
-        let mut squares: BTreeSet<TileKey> = self.seas.due().collect();
+        let mut squares: BTreeSet<TileKey> = self.seas.due().chain(self.hollows.ahead()).collect();
         if !self.seas.ids().is_empty() {
             for hull in hulls {
                 let mut lands: BTreeMap<Land, [[i32; 2]; 2]> = BTreeMap::new();

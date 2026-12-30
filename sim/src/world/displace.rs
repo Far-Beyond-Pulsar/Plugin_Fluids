@@ -133,6 +133,9 @@ impl World {
         let (key, [i, j]) = TileKey::holding(cell);
         if let Some(rest) = self.rests.get(&key) {
             let floor = rest.floor(i, j)?;
+            if rest.as_made && self.is_dry_at(key, [i, j], z) {
+                return None;
+            }
             return Some(self.body(rest.body)?.level).filter(|&level| level > floor);
         }
         let slot = *self.by_key.get(&key)?;

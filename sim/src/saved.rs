@@ -11,6 +11,7 @@
 //! [`World::restore`]: crate::World::restore
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use crate::air::{BrickKey, SavedBrick};
 use crate::area::Area;
@@ -21,6 +22,7 @@ use crate::grid::{Ball, BallId, Land};
 use crate::kernel::N;
 use crate::tile::TileKey;
 use crate::units::{Amount, CellSize, HEIGHT_LIMIT, metres};
+use crate::world::DryPlaces;
 
 /// The columns of a square.
 pub(crate) const COLUMNS: usize = N * N;
@@ -32,6 +34,8 @@ const SPEED_STEPS: f32 = 256.0;
 /// Metres. A body is read with no box wider or farther out than this.
 const FARTHEST: f64 = 1.0e7;
 const WIDEST: f64 = 2.0e5;
+/// Marks a saved square that says where it was dry.
+const HAS_DRY: u8 = 8;
 /// The most parts one mixture is read with.
 const MOST_FLUIDS: usize = 64;
 
@@ -74,7 +78,12 @@ pub struct Standing {
 
 /// What a square of the world holds.
 #[derive(Clone, Debug, PartialEq)]
-pub struct SavedSquare(pub(crate) Kind);
+pub struct SavedSquare {
+    pub(crate) kind: Kind,
+    /// Where the seas were not in it before its ground was changed, or water
+    /// ran in. None: the ground says so.
+    pub(crate) dry: Option<Arc<DryPlaces>>,
+}
 
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum Kind {
@@ -82,6 +91,8 @@ pub(crate) enum Kind {
     Dry,
     Rest(Rest),
     Tile(SavedTile),
+    /// What the bodies there made of it.
+    AsMade,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -187,8 +198,8 @@ impl SavedTile {
 impl SavedSquare {
     /// The body whose resting water it is, or whose water it returns to.
     pub fn body(&self) -> Option<BodyId> {
-        match &self.0 {
-            Kind::Dry => None,
+        match &self.kind {
+            Kind::Dry | Kind::AsMade => None,
             Kind::Rest(rest) => Some(rest.body),
             Kind::Tile(tile) => tile.home,
         }
@@ -196,13 +207,13 @@ impl SavedSquare {
 
     /// Whether it was in motion.
     pub fn moves(&self) -> bool {
-        matches!(&self.0, Kind::Tile(tile) if tile.awake)
+        matches!(&self.kind, Kind::Tile(tile) if tile.awake)
     }
 
     /// Gives it to a body of another world, in place of the one it had.
     pub fn keep_in(&mut self, id: BodyId) {
-        match &mut self.0 {
-            Kind::Dry => {}
+        match &mut self.kind {
+            Kind::Dry | Kind::AsMade => {}
             Kind::Rest(rest) => rest.body = id,
             Kind::Tile(tile) => tile.home = Some(id),
         }
@@ -211,7 +222,7 @@ impl SavedSquare {
     /// Names every fluid in it anew: a fluid is a place in a list, and the
     /// list may be another by now.
     pub fn rename(&mut self, name: impl Fn(FluidId) -> FluidId) {
-        if let Kind::Tile(tile) = &mut self.0 {
+        if let Kind::Tile(tile) = &mut self.kind {
             for layer in &mut tile.layers {
                 layer.fluid = name(layer.fluid);
                 // Two that are one now are one part of the column.
@@ -233,14 +244,22 @@ impl SavedSquare {
 
     pub fn write(&self, out: &mut Vec<u8>) {
         let mut out = Writer(out);
-        match &self.0 {
-            Kind::Dry => out.byte(0),
+        let kind = match &self.kind {
+            Kind::Dry => 0,
+            Kind::Rest(_) => 1,
+            Kind::Tile(tile) => 2 + u8::from(tile.awake),
+            Kind::AsMade => 4,
+        };
+        out.byte(kind | if self.dry.is_some() { HAS_DRY } else { 0 });
+        if let Some(dry) = &self.dry {
+            dry.write(&mut out);
+        }
+        match &self.kind {
+            Kind::Dry | Kind::AsMade => {}
             Kind::Rest(rest) => {
-                out.byte(1);
                 rest.write(&mut out);
             }
             Kind::Tile(tile) => {
-                out.byte(2 + u8::from(tile.awake));
                 out.count(tile.home.map_or(0, |home| home.0 as usize + 1));
                 out.count(tile.layers.len());
                 for layer in &tile.layers {
@@ -254,7 +273,12 @@ impl SavedSquare {
     /// are not one.
     pub fn read(bytes: &mut &[u8]) -> Option<Self> {
         let mut from = Reader(bytes);
-        let kind = match from.byte()? {
+        let first = from.byte()?;
+        let dry = match first & HAS_DRY {
+            0 => None,
+            _ => Some(Arc::new(DryPlaces::read(&mut from)?)),
+        };
+        let kind = match first & !HAS_DRY {
             0 => Kind::Dry,
             1 => Kind::Rest(Rest::read(&mut from)?),
             kind @ (2 | 3) => {
@@ -268,9 +292,10 @@ impl SavedSquare {
                         .collect::<Option<_>>()?,
                 })
             }
+            4 => Kind::AsMade,
             _ => return None,
         };
-        Some(Self(kind))
+        Some(Self { kind, dry })
     }
 }
 
