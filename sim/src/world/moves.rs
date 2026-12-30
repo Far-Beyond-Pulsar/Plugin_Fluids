@@ -5,11 +5,12 @@
 //! and hand back what the other end had no room for. It returns what moved.
 
 use super::World;
+use crate::body::Body;
 use crate::contents::Contents;
 use crate::fluid::FluidId;
 use crate::grid::{Cell, Spot};
 use crate::kernel::{N, STRIDE, at};
-use crate::terrain::Terrain;
+use crate::terrain::{Span, Terrain};
 use crate::tile::TileKey;
 use crate::units::{AMOUNT_PER_M3, Amount, SOLID, depth, metres};
 
@@ -534,6 +535,33 @@ impl World {
         }
     }
 
+    /// What a sea has at a height under the ground of a square at rest, which
+    /// is as it was made.
+    fn in_a_cave(&self, column: Column, z: i32, slack: i32, sea: &Body) -> Option<Sample> {
+        let at = [column.i, column.j];
+        if self.is_dry_at(column.key, at, z) {
+            return None;
+        }
+        let floor = match self.ground_at_hand(column.key) {
+            Some(columns) => {
+                let mut spans = columns.column(column.j * (N + 2) + column.i).iter();
+                let holds = |span: &&Span| span.floor <= z.saturating_add(slack) && z < span.ceiling;
+                metres(spans.find(holds).filter(|span| span.floor < sea.level)?.floor)
+            }
+            // It is there, as deep as the ground is.
+            None => f64::NEG_INFINITY,
+        };
+        let surface = metres(sea.level);
+        Some(Sample {
+            fluid: sea.spec.fluid,
+            floor,
+            surface,
+            depth: surface - floor,
+            velocity: [0.0; 2],
+            under: surface - metres(z),
+        })
+    }
+
     /// What is in the column at a point: in the span of open space the point
     /// is in, or the nearest under it. `None` where that is dry.
     pub fn sample(&self, spot: impl Into<Spot>) -> Option<Sample> {
@@ -541,6 +569,8 @@ impl World {
         let [x, y] = [0, 1].map(|axis| (point[axis] / self.settings.cell.metres()).floor() as i32);
         let column = Column::of(self.grid.column(Cell { land, x, y })?);
         let z = depth(point[2]);
+        // A point on the ground may be a little under it.
+        let slack = depth(self.settings.cell.metres());
         let made = |fluid, floor: i32, surface: i32, velocity| Sample {
             fluid,
             floor: metres(floor),
@@ -552,8 +582,8 @@ impl World {
         if let Some(rest) = self.rests.get(&column.key) {
             let floor = rest.floor(column.i, column.j)?;
             let body = self.body(rest.body)?;
-            if rest.as_made && self.is_dry_at(column.key, [column.i, column.j], z) {
-                return None;
+            if rest.as_made && z.saturating_add(slack) < floor && body.spec.is_sea() {
+                return self.in_a_cave(column, z, slack, body);
             }
             let fluid = body
                 .contents
