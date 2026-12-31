@@ -75,6 +75,13 @@ pub fn built_in_names() -> Vec<String> {
     builtin::all().into_iter().map(|(name, _)| name.to_owned()).collect()
 }
 
+/// The engine's own of this name, in any case.
+pub fn built_in_fluid(name: &str) -> Option<FluidFile> {
+    let mut all = builtin::all().into_iter();
+    let is_it = |own: &str| own.eq_ignore_ascii_case(name.trim());
+    all.find(|(own, _)| is_it(own)).map(|(_, says)| says)
+}
+
 fn flow(name: &str, says: &FluidFile, burns: Option<Burning>) -> Fluid {
     Fluid {
         name: name.into(),
@@ -219,7 +226,7 @@ impl List {
 
 /// The file a text names, relative to the project or its `assets` folder, and
 /// how the project names it.
-fn place(project: Option<&str>, text: &str) -> Option<(PathBuf, String)> {
+pub fn place(project: Option<&str>, text: &str) -> Option<(PathBuf, String)> {
     let path = Path::new(text);
     let there = match project.map(Path::new) {
         Some(project) if !path.is_absolute() => vec![project.join(path), project.join("assets").join(path)],

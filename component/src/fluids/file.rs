@@ -200,6 +200,22 @@ impl FluidFile {
         all
     }
 
+    /// How far each number of a file goes: its name, from and to.
+    pub fn ranges() -> Vec<(&'static str, f32, f32)> {
+        let mut every = Self {
+            burns: Some(Burns::default()),
+            ..Self::default()
+        };
+        let mut ranges: Vec<_> = every
+            .limits()
+            .into_iter()
+            .map(|(what, _, from, to)| (what, from, to))
+            .collect();
+        // A colour has one for each of its parts.
+        ranges.dedup_by_key(|(what, ..)| *what);
+        ranges
+    }
+
     /// Says what no fluid can be.
     fn check(&self) -> Result<(), String> {
         for (what, value, from, to) in self.clone().limits() {

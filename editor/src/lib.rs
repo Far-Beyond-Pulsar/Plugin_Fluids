@@ -8,6 +8,7 @@
 //! | `panel` | the tab a file opens in |
 //! | [`mode`] | the Fluid tool mode: outlines, drag handles and the preview |
 //! | [`settle`] | where a liquid comes to rest, from the ground's heights |
+//! | [`assistant`] | what the asset tools need to read and write a file |
 //! | [`level_editor`] | the Create menu's entries, named by [`labels`] |
 //!
 //! It registers nothing itself: the plugin's root crate does (feature
@@ -15,6 +16,7 @@
 
 rust_i18n::i18n!("locales", fallback = "en");
 
+pub mod assistant;
 mod document;
 pub mod labels;
 pub mod level_editor;

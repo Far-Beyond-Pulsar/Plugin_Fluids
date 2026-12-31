@@ -119,6 +119,41 @@ fn a_fluid_is_changed_undone_and_saved(cx: &mut TestAppContext) {
     assert_eq!(on_disk(&open.path), FluidFile { gas: true, ..read });
 }
 
+/// The asset tools replace an open fluid as one step each time, and it is saved.
+#[gpui::test]
+fn an_open_fluid_is_replaced_as_one_step_and_saved(cx: &mut TestAppContext) {
+    use plugin_editor_api::{AssetEditor, OpenAssetState};
+
+    let (open, cx) = open(cx, SLIME);
+    let read = fluid(&open, cx);
+    let tools = AssetEditor::of::<crate::document::Document>();
+    let look = |cx: &mut VisualTestContext| match cx.update(|_, cx| (tools.look)(&open.path, cx)) {
+        Some(OpenAssetState::Ready { text, saved, .. }) => (FluidFile::parse(&text).unwrap(), saved),
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(look(cx), (read.clone(), true));
+
+    // The second comes right after the first, and is not one step with it.
+    for density in [900.0, 800.0] {
+        let next = FluidFile {
+            density,
+            ..FluidFile::default()
+        };
+        let text = crate::document::text(&next);
+        cx.update(|_, cx| (tools.replace)(&open.path, &text, cx)).unwrap();
+        until(cx, "it is saved", |cx| look(cx).1);
+        assert_eq!((look(cx).0, on_disk(&open.path)), (next.clone(), next));
+    }
+    let undo = |cx: &mut VisualTestContext| {
+        open.editor.update(cx, |editor, cx| {
+            editor.document.update(cx, |document, cx| document.undo(cx))
+        });
+        fluid(&open, cx)
+    };
+    assert_eq!(undo(cx).density, 900.0);
+    assert_eq!(undo(cx), read);
+}
+
 #[gpui::test]
 fn what_someone_else_wrote_is_taken_or_asked_about(cx: &mut TestAppContext) {
     let (open, cx) = open(cx, SLIME);

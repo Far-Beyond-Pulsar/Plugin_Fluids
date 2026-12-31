@@ -103,6 +103,8 @@ pub(crate) fn build(p: &mut pulsar_plugins::PluginBuilder) {
         id: PROVIDER,
         create: || Arc::new(FluidFilesProvider),
     });
+    // Reading and writing them with the asset tools.
+    p.add(fluids_editor::assistant::format(p.origin()));
 
     // Outlines, drag handles and the preview of where a liquid comes to rest.
     p.add(ToolModeRegistration {

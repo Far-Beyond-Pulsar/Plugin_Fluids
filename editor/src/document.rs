@@ -5,9 +5,9 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use fluids_component::fluids::FluidFile;
-use gpui::{Context, Task};
+use gpui::{App, Context, Task};
 use plugin_editor_api::undo::lock;
-use plugin_editor_api::{DocumentId, SharedHistory, UndoEntry, UndoService};
+use plugin_editor_api::{DocumentId, EditsAsset, OpenAssetState, SharedHistory, UndoEntry, UndoService, track_asset};
 use ui::collab::Change;
 use ui_common::document_io;
 
@@ -15,6 +15,8 @@ use ui_common::document_io;
 const TOGETHER: Duration = Duration::from_millis(900);
 /// A burst of file events (a save, a checkout) is one change.
 const SETTLE: Duration = Duration::from_millis(150);
+/// The whole fluid was replaced: always a step of its own.
+const REPLACED: &str = "replaced";
 
 /// One step to undo: only what it changed.
 struct Edit {
@@ -25,7 +27,8 @@ struct Edit {
 
 impl UndoEntry for Edit {
     fn merge(&mut self, next: &Self) -> bool {
-        let one = self.what == next.what && next.at.saturating_duration_since(self.at) < TOGETHER;
+        let same = self.what == next.what && self.what != REPLACED;
+        let one = same && next.at.saturating_duration_since(self.at) < TOGETHER;
         if one {
             self.at = next.at;
             self.change.merge(&next.change);
@@ -56,12 +59,45 @@ fn json(fluid: &FluidFile) -> serde_json::Value {
     serde_json::to_value(fluid).unwrap_or_default()
 }
 
-fn text(fluid: &FluidFile) -> String {
+/// A fluid's file.
+pub(crate) fn text(fluid: &FluidFile) -> String {
     serde_json::to_string_pretty(fluid).unwrap_or_default() + "\n"
+}
+
+/// How the asset tools read and replace an open fluid.
+impl EditsAsset for Document {
+    fn asset_path(&self) -> Option<&Path> {
+        Some(&self.path)
+    }
+
+    fn asset_state(&self, _: &App) -> OpenAssetState {
+        if self.is_reading() {
+            return OpenAssetState::Reading;
+        }
+        if let Some(why) = &self.unreadable {
+            return OpenAssetState::Unreadable(why.clone());
+        }
+        OpenAssetState::Ready {
+            text: text(&self.fluid),
+            saved: !self.is_changed(),
+            save_failed: self.not_saved.clone(),
+        }
+    }
+
+    fn replace_asset(&mut self, text: &str, cx: &mut Context<Self>) -> Result<(), String> {
+        if !self.can_edit() || self.is_contested() {
+            return Err("its editor cannot save it".to_owned());
+        }
+        let fluid = FluidFile::parse(text)?;
+        self.edit(REPLACED, cx, |held| *held = fluid);
+        self.save(cx);
+        Ok(())
+    }
 }
 
 impl Document {
     pub fn open(path: PathBuf, undo: Option<&UndoService>, cx: &mut Context<Self>) -> Self {
+        track_asset(cx);
         let history = SharedHistory::default();
         if let Some(undo) = undo {
             undo.adopt(&DocumentId::for_path(&path), &history);
