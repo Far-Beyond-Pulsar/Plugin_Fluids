@@ -6,3 +6,6 @@ description = "The fluid world: exact amounts, shallow flow over any ground, bod
 publish = false
 
 [dependencies]
+
+[lints]
+workspace = true
