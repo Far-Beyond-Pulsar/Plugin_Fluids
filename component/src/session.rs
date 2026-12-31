@@ -24,6 +24,7 @@ use pulsar_scenedb::{Component, Entity, World};
 use pulsar_world_registry::SystemContext;
 
 use crate::events::{self, Ids};
+use crate::findings::{self, Limit, SettingFindings};
 use crate::fluids;
 use crate::globes::Globes;
 use crate::ground::{self, Source};
@@ -44,6 +45,9 @@ const RAIN_AGAIN: u64 = 60;
 
 /// A component that puts something in the fluid world.
 pub(crate) trait InFluid: Component {
+    /// Its numbers, each with how far it goes. With one that is not in there it
+    /// puts nothing.
+    fn limits(&self) -> Vec<Limit>;
     /// What it puts there now, or why it can not.
     fn thing(&self, scene: &mut Scene<'_>) -> Result<Thing, Not>;
 }
@@ -153,7 +157,11 @@ impl Names {
 type Describe = fn(&World, Entity, &mut Scene<'_>) -> Option<Result<Thing, Not>>;
 
 fn describe<T: InFluid>(world: &World, instance: Entity, scene: &mut Scene<'_>) -> Option<Result<Thing, Not>> {
-    world.get::<T>(instance).map(|component| component.thing(scene))
+    let component = world.get::<T>(instance)?;
+    Some(match findings::check(&component.limits()) {
+        Ok(()) => component.thing(scene),
+        Err(problem) => Err(Not::Ever(problem)),
+    })
 }
 
 struct Member {
@@ -208,6 +216,7 @@ pub struct FluidSession {
     sources: Vec<Source>,
     globes: Arc<Globes>,
     rules: Rules,
+    findings: SettingFindings,
     /// Somebody sees it: this is no server.
     draws: bool,
     /// The scene's [`kept`] objects are of this session's world.
@@ -247,6 +256,7 @@ impl FluidSession {
             sources: Vec::new(),
             globes: Arc::default(),
             rules,
+            findings: SettingFindings::default(),
             draws,
             keeps: false,
             came_back: false,
@@ -488,12 +498,14 @@ impl FluidLink {
 /// The session's fluid world, and the thread that it runs on.
 fn running(scope: &mut SessionScope) -> &mut FluidSession {
     let kind = scope.kind();
-    let rules = Rules::of(scope);
+    let mut problems = Vec::new();
+    let rules = Rules::of(scope, &mut problems);
     let session = scope.get_or_insert_with(|| FluidSession::start(kind, rules.clone()));
     if session.rules != rules {
         session.shared.set_rules(rules.clone());
         session.rules = rules;
     }
+    session.findings.tell(problems);
     session
 }
 

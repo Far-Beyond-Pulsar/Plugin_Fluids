@@ -4,6 +4,7 @@ use engine_class_derive::{engine_class, world_component};
 use pulsar_reflection::Reflectable;
 use serde::{Deserialize, Serialize};
 
+use crate::findings::{Limit, MOST_LITRES};
 use crate::fluids::{self, FluidName};
 use crate::session::{InFluid, Not, Scene};
 use crate::simulation::{Point, Thing};
@@ -71,6 +72,14 @@ impl Default for FluidPortComponent {
 impl FluidPortComponent {}
 
 impl InFluid for FluidPortComponent {
+    fn limits(&self) -> Vec<Limit> {
+        vec![
+            ("litres_per_second", self.litres_per_second, 0.0, MOST_LITRES),
+            ("catchment_m2", self.catchment_m2, 0.0, 1.0e12),
+            ("radius", self.radius, 0.0, 50.0),
+        ]
+    }
+
     fn thing(&self, scene: &mut Scene<'_>) -> Result<Thing, Not> {
         let gas = match self.kind {
             FluidPortKind::Rain => None,
@@ -81,7 +90,7 @@ impl InFluid for FluidPortComponent {
         }
         let here = scene.end_at(scene.owner, self.radius, gas)?;
         let outside = || fluids::named(&self.fluid).map(Point::Outside);
-        let mut rate = f64::from(self.litres_per_second.max(0.0)) / 1000.0;
+        let mut rate = f64::from(self.litres_per_second) / 1000.0;
         let (from, to) = match self.kind {
             FluidPortKind::Spring => (outside()?, here),
             // Outside takes any fluid.
@@ -93,7 +102,7 @@ impl InFluid for FluidPortComponent {
                 (here, scene.end_at(target, self.radius, gas)?)
             }
             FluidPortKind::Rain => {
-                rate = scene.rain()? * f64::from(self.catchment_m2.max(0.0));
+                rate = scene.rain()? * f64::from(self.catchment_m2);
                 (Point::Outside(fluids::named(fluids::DEFAULT)?), here)
             }
         };

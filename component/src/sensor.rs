@@ -5,6 +5,7 @@ use fluids_sim::{AirSample, FluidId};
 use glam::Vec3;
 use pulsar_scenedb::{Entity, World, component_methods};
 
+use crate::findings::{ANY, Limit};
 use crate::fluids;
 use crate::session::{FluidLink, InFluid, Not, Scene};
 use crate::simulation::{Felt, Reading, Thing};
@@ -44,11 +45,17 @@ impl Default for FluidSensorComponent {
 impl FluidSensorComponent {}
 
 impl InFluid for FluidSensorComponent {
+    fn limits(&self) -> Vec<Limit> {
+        let mut limits = vec![("gas_from", self.gas_from, TRACE, 1.0)];
+        limits.extend(self.offset.map(|metres| ("offset", metres, -ANY, ANY)));
+        limits
+    }
+
     fn thing(&self, scene: &mut Scene<'_>) -> Result<Thing, Not> {
         Ok(Thing::Sensor {
             owner: scene.owner,
             at: scene.spot(self.offset)?,
-            gas_from: self.gas_from.clamp(TRACE, 1.0),
+            gas_from: self.gas_from,
         })
     }
 }

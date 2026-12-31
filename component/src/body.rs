@@ -5,6 +5,7 @@ use engine_class_derive::{engine_class, world_component};
 use fluids_sim::{Area, BodySpec, Supply};
 use glam::{DMat4, DVec3};
 
+use crate::findings::{self, ANY, Limit};
 use crate::fluids::{self, FluidName};
 use crate::globes::{Globe, Globes};
 use crate::ground::to_sim;
@@ -62,14 +63,15 @@ impl FluidBodyComponent {}
 impl FluidBodyComponent {
     /// The body with its object at a place in the world.
     pub(crate) fn spec(&self, globes: &Globes, object: DMat4) -> Result<BodySpec, String> {
-        let half = self.size.map(|size| f64::from(size.max(0.0)) * 0.5);
+        findings::check(&self.limits())?;
+        let half = self.size.map(|size| f64::from(size) * 0.5);
         let at = object.w_axis.truncate();
         let axes = [object.x_axis, object.z_axis].map(|axis| axis.truncate());
         let (area, level) = around(globes.over(at), at, axes, half)?;
         Ok(BodySpec {
             fluid: fluids::named(&self.fluid)?,
             area,
-            bottom: level - f64::from(self.depth.max(0.0)),
+            bottom: level - f64::from(self.depth),
             level,
             supply: if self.endless { Supply::Endless } else { Supply::Own },
         })
@@ -112,6 +114,14 @@ pub(crate) fn around(
 }
 
 impl InFluid for FluidBodyComponent {
+    fn limits(&self) -> Vec<Limit> {
+        vec![
+            ("size", self.size[0], 0.01, ANY),
+            ("size", self.size[1], 0.01, ANY),
+            ("depth", self.depth, 0.01, ANY),
+        ]
+    }
+
     fn thing(&self, scene: &mut Scene<'_>) -> Result<Thing, Not> {
         let object = scene.object_at(scene.owner)?;
         let mut spec = self.spec(scene.globes, object)?;

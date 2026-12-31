@@ -18,6 +18,7 @@
 //! - [`kept`]: what of it a saved game keeps.
 //! - [`online`]: what a server tells its players of it.
 //! - [`at_rest`]: what a body looks like while its level is edited.
+//! - [`findings`]: what the Problems panel says of the components.
 //! - [`events`]: what the components tell scripts.
 //!
 //! The crate registers nothing: the plugin's root (`fluids_plugin`) does.
@@ -26,6 +27,7 @@ pub mod at_rest;
 pub mod body;
 pub mod container;
 pub mod events;
+pub mod findings;
 pub mod fire;
 pub mod fluids;
 pub mod globes;

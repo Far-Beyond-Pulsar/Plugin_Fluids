@@ -4,6 +4,7 @@ use engine_class_derive::{engine_class, world_component};
 use glam::Vec3;
 use pulsar_scenedb::{Entity, World, component_methods};
 
+use crate::findings::Limit;
 use crate::session::{FluidLink, InFluid, Not, Scene};
 use crate::simulation::Thing;
 
@@ -40,15 +41,15 @@ impl Default for FluidFireComponent {
 impl FluidFireComponent {}
 
 impl InFluid for FluidFireComponent {
+    fn limits(&self) -> Vec<Limit> {
+        vec![("radius", self.radius, 0.0, 32.0)]
+    }
+
     fn thing(&self, scene: &mut Scene<'_>) -> Result<Thing, Not> {
         Ok(Thing::Flame {
             at: scene.spot([0.0; 3])?,
             // Below zero it lights nothing.
-            radius: if self.burning {
-                f64::from(self.radius.max(0.0))
-            } else {
-                -1.0
-            },
+            radius: if self.burning { f64::from(self.radius) } else { -1.0 },
         })
     }
 }

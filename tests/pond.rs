@@ -1409,3 +1409,107 @@ fn a_cave_is_drawn_dry_for_who_is_near_and_fills_when_it_is_dug_open() {
     assert!((1.9..4.3).contains(&depth), "{depth}");
     level.assert_exact();
 }
+
+/// A game that is paused still ticks, so that its menus work, and no time goes
+/// by in it.
+#[test]
+fn water_that_runs_waits_while_the_game_is_paused() {
+    let mut level = Level::new();
+    level.pond();
+    let bucket = level.bucket(1000.0);
+    level.play(0.2);
+    for metre in 21..=40 {
+        level.ground.dig(f64::from(metre));
+        level.play(0.05);
+    }
+    let paused = |level: &mut Level, frames: usize| {
+        for _ in 0..frames {
+            tick_live_components(&mut level.world, &level.hub, 0.0, 1, &mut level.state);
+            level.session().unwrap().wait();
+            level.hub.flush(FlushPoint::AfterSystems);
+        }
+    };
+    let all = |level: &Level| -> Vec<_> {
+        level.fluid(|world| world.tiles().flat_map(fluids_sim::TileView::wet_columns).collect())
+    };
+    level.fluid(|world| assert!(world.stats().awake > 0, "it runs through the channel"));
+    let before = all(&level);
+    paused(&mut level, 120);
+    assert!(all(&level) == before, "a column moved while the game was paused");
+
+    // A menu can still use a bucket, exactly.
+    let water: Box<dyn Any> = Box::new(Vec3::new(16.0, -1.5, 16.0));
+    let filled: f64 = level
+        .call::<FluidContainerComponent, _>(bucket, "fill_from", vec![water, Box::new(50.0f64)])
+        .unwrap();
+    assert!(filled > 0.0);
+    paused(&mut level, 10);
+    assert_eq!(level.litres(bucket), filled);
+    level.assert_exact();
+
+    // The time it was paused does not come back in a jump: a tenth of a second
+    // later no more has run than in that.
+    let valley = |level: &Level| {
+        level.fluid(|world| {
+            let tiles = world.tiles().flat_map(fluids_sim::TileView::wet_columns);
+            tiles.count()
+        })
+    };
+    let wet = valley(&level);
+    level.play(0.1);
+    assert!(all(&level) != before, "it runs on");
+    assert!(
+        valley(&level) < wet + 200,
+        "{wet} columns were wet, and now {}",
+        valley(&level)
+    );
+    level.play_until_still();
+    level.assert_exact();
+    let below = level.surface([60.0, -5.0, 16.0]).expect("the water is in the valley");
+    assert!(below > -5.95, "{below}");
+}
+
+/// What no fluid world can go by does nothing, and the Problems panel says
+/// why, while the level is edited too.
+#[test]
+fn a_component_with_a_bad_number_says_so_and_does_nothing() {
+    let mut level = Level::new();
+    let pond = level.pond();
+    let vent = level.object("Vent", [16.0, 0.5, 8.0]);
+    let vent = level.attach(vent, FluidPortComponent::default());
+    level.bucket(10.0);
+    assert_eq!(findings::findings(&level.world), []);
+
+    let bad_sizes = [0.0, -5.0, f32::NAN, f32::INFINITY];
+    for size in bad_sizes {
+        level.world.get_mut::<FluidBodyComponent>(pond).unwrap().size = [28.0, size];
+        let found = findings::findings(&level.world);
+        assert_eq!(found.len(), 1, "{size}: {found:?}");
+        assert!(found[0].title.contains("Pond"), "{found:?}");
+        assert!(found[0].detail.contains(&format!("size is {size}")), "{found:?}");
+        level.play(0.1);
+        assert_eq!(level.surface([16.0, -1.0, 16.0]), None, "{size}");
+        level.assert_exact();
+    }
+    level.world.get_mut::<FluidBodyComponent>(pond).unwrap().size = [28.0; 2];
+    for litres in [-1.0, f32::NAN, f32::INFINITY, 1.0e30] {
+        level
+            .world
+            .get_mut::<FluidPortComponent>(vent)
+            .unwrap()
+            .litres_per_second = litres;
+        let found = findings::findings(&level.world);
+        assert!(found[0].detail.starts_with("litres_per_second is"), "{found:?}");
+        level.play(0.1);
+        level.assert_exact();
+    }
+    // Put right, all of it is there again.
+    level
+        .world
+        .get_mut::<FluidPortComponent>(vent)
+        .unwrap()
+        .litres_per_second = 0.0;
+    level.play(0.1);
+    assert_eq!(findings::findings(&level.world), []);
+    assert_eq!(level.surface([16.0, -1.0, 16.0]), Some(-0.5));
+}
