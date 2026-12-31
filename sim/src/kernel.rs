@@ -480,10 +480,6 @@ pub fn velocities(steps: &[Step; 2], floor: &Ints, ceiling: &Ints, flow: &mut Fl
 
 /// One row of faces. `BACK` steps to the column behind a face, `SIDE` along it.
 #[inline(always)]
-#[allow(
-    clippy::too_many_arguments,
-    reason = "the inputs of one stencil; a struct would only rename them"
-)]
 fn face_row<const BACK: usize, const SIDE: usize, const LEN: usize>(
     step: &Step,
     floor: &Ints,
