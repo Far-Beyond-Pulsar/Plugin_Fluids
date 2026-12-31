@@ -240,6 +240,8 @@ pub struct Simulation {
     failures: u32,
     /// How the server's fluid is, on a player's machine.
     follower: Follower,
+    /// It was said that the fluid stopped spreading ([`World::is_full`]).
+    told_full: bool,
 }
 
 impl Default for Simulation {
@@ -260,6 +262,7 @@ impl Default for Simulation {
             rebuilt: 0,
             failures: 0,
             follower: Follower::default(),
+            told_full: false,
         }
     }
 }
@@ -634,6 +637,14 @@ impl Simulation {
         self.world.see(&self.eyes, SEEN);
         self.world.displace(&self.hulls, &self.ground);
         self.world.advance(seconds, &self.ground);
+        if self.world.is_full() && !self.told_full {
+            self.told_full = true;
+            tracing::warn!(
+                "fluid moves in {} squares, the most there may be: it spreads no further until \
+                 some of them come to rest or dry up",
+                self.world.stats().tiles
+            );
+        }
         self.follower.look(&mut self.world, &self.ground);
     }
 

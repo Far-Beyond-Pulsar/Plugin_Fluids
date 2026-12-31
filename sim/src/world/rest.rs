@@ -230,7 +230,7 @@ impl World {
     }
 
     /// Wakes the tiles beside a square: what they meet there changed.
-    fn wake_around(&mut self, key: TileKey) {
+    pub(super) fn wake_around(&mut self, key: TileKey) {
         for edge in Edge::ALL {
             if let Some(&slot) = self.by_key.get(&self.grid.neighbour(key, edge)) {
                 self.wake(slot);

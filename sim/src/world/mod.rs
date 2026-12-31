@@ -58,6 +58,11 @@ pub struct Settings {
     pub flows: bool,
     /// Steps [`World::advance`] runs at most. The rest of a long frame is dropped.
     pub most_steps: u32,
+    /// Squares of 32 by 32 cells that hold fluid off its rest. With this many,
+    /// fluid stands at the edge of the next one as at a wall until there is
+    /// room, so a flood takes no more memory and time. Bodies that are made,
+    /// ground that is dug and saved worlds may go over it.
+    pub most_tiles: usize,
     /// Metres. A drop between a tile asleep and one awake that wakes it.
     pub wake: f64,
     /// Metres. A drop from a body at rest that makes tiles of its edge.
@@ -88,6 +93,8 @@ impl Default for Settings {
             steps_per_second: 30,
             flows: true,
             most_steps: 4,
+            // Water in all of them takes most of a core.
+            most_tiles: 2048,
             wake: 0.002,
             disturb: 0.02,
             swell: 0.1,
@@ -439,6 +446,11 @@ impl World {
             awake: self.awake.len(),
             squares_at_rest: self.rests.len(),
         }
+    }
+
+    /// Whether fluid runs into no further square ([`Settings::most_tiles`]).
+    pub fn is_full(&self) -> bool {
+        self.by_key.len() >= self.settings.most_tiles
     }
 
     /// Every fluid in the world and its accounts, less what came in. Each is
