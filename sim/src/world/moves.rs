@@ -476,6 +476,8 @@ impl World {
             let rests = self.rests.contains_key(&column.key);
             let slot = if rests {
                 self.enter(column.key, main, terrain)
+            } else if self.is_full() && !self.by_key.contains_key(&column.key) {
+                None
             } else {
                 self.tile_for(column.key, main, terrain)
             };

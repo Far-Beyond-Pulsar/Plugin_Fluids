@@ -278,6 +278,10 @@ and the smoke as made, so the balance stays zero though one fluid became another
   reaches it. Without that, films creep down rough hills and nothing sleeps.
 - A tile with a solid in it sleeps as a tile. It wakes when the solid moved by
   more than `wake`.
+- `Settings::most_tiles` bounds how many tiles move at once, so a flood cannot
+  take all memory. At the bound (`World::is_full`) fluid stands at the edge of
+  the last tiles instead of making new ones, and what is poured on a dry square
+  is given back. Nothing is lost, and it spreads on when tiles rest or dry up.
 - A tile that stands level becomes part of a body: a level, an amount and one
   byte a column. A body exchanges fluid with the moving tiles beside it, and a
   drop of `disturb` makes a tile of its next square.

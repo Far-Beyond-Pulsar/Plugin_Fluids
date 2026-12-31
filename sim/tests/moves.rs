@@ -260,3 +260,51 @@ fn where_nothing_flows_a_tank_leaves_no_hole() {
     assert_eq!(world.advance(1.0, &ground), 0);
     lies(&world);
 }
+
+/// A spring on wide flat ground: the world stops growing at its limit and loses
+/// nothing, and takes fluid elsewhere again once the flood is gone.
+#[test]
+fn a_flood_stays_within_the_most_tiles() {
+    let ground = HeightField(|_: f64, _: f64| 0.0);
+    let mut world = world(Settings {
+        most_tiles: 9,
+        ..Settings::default()
+    });
+    let spring = world.add_port(End::Outside(WATER), place(16.0, 16.0, 0.0, 2.0), 200.0);
+    for _ in 0..30 * 60 {
+        world.step(&ground);
+        assert!(world.stats().tiles <= 9, "{:?}", world.stats());
+    }
+    assert!(world.is_full());
+    assert_exact(&world);
+    // Poured outside the flood there is no room for it, and the bucket keeps it.
+    let bucket = world.add_container(Amount::from_litres(10.0));
+    world.transfer(End::Outside(OIL), End::Container(bucket), Amount::MAX, &ground);
+    let poured = world.transfer(
+        End::Container(bucket),
+        place(900.0, 900.0, 0.0, 0.5),
+        Amount::MAX,
+        &ground,
+    );
+    assert!(poured.is_empty());
+    assert_eq!(
+        world.container(bucket).expect("made").total(),
+        Amount::from_litres(10.0)
+    );
+
+    world.remove_port(spring);
+    let tank = world.add_container(Amount::MAX);
+    world.add_port(place(16.0, 16.0, 0.0, 70.0), End::Container(tank), 1000.0);
+    for _ in 0..30 * 300 {
+        world.step(&ground);
+    }
+    assert!(!world.is_full(), "{:?}", world.stats());
+    let poured = world.transfer(
+        End::Container(bucket),
+        place(900.0, 900.0, 0.0, 0.5),
+        Amount::MAX,
+        &ground,
+    );
+    assert!(!poured.is_empty());
+    assert_exact(&world);
+}

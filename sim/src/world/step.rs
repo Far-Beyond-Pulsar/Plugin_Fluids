@@ -106,7 +106,12 @@ impl World {
             self.wake(slot);
         }
         for (key, fluid) in scratch.enter.drain(..) {
-            self.enter(key, fluid, terrain);
+            if self.is_full() && !self.by_key.contains_key(&key) {
+                // What stands at its edge stays awake, to run on once there is room.
+                self.wake_around(key);
+            } else {
+                self.enter(key, fluid, terrain);
+            }
         }
         self.scratch = scratch;
         self.level_bodies(terrain);
