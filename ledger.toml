@@ -72,3 +72,13 @@ disposition = "gameplay, no GPU row. Lights what burns around it in the session'
 target_contract = "Pulsar-Native#2446; plugins/vendor/fluids/README.md"
 test = "plugins/installed/tests/fluids_gas.rs (oil_burns_until_its_smoke_puts_it_out)"
 status = "verified"
+
+[[site]]
+pattern = "change-cursor"
+file = "plugins/vendor/fluids/component/src/findings.rs"
+count = 8
+owner = "fluids_component::findings"
+disposition = "keep: independent FluidBody, FluidPort, FluidContainer, FluidSensor, FluidFire, ComponentOwner and Name cursors; what is wrong with the fluid components is looked for again only when one of them reports a change, or a journal overflows"
+target_contract = "Phase 5; 04-state-notifications.md"
+test = "plugins/vendor/fluids/tests/pond.rs (a_component_with_a_bad_number_says_so_and_does_nothing)"
+status = "verified"
