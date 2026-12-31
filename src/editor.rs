@@ -192,7 +192,7 @@ mod tests {
                 .map(|(key, value)| (key.to_owned(), json(value)))
                 .collect(),
         );
-        Rules::of(&scope)
+        Rules::of(&scope, &mut Vec::new())
     }
 
     #[test]

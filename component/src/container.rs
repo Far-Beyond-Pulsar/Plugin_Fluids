@@ -9,6 +9,7 @@ use pulsar_air::clouds;
 use pulsar_class::replication::has_authority;
 use pulsar_scenedb::{Entity, World, component_methods};
 
+use crate::findings::{Limit, MOST_LITRES};
 use crate::fluids::{self, FluidName};
 use crate::session::{FluidLink, InFluid, Not, Scene};
 use crate::simulation::{Point, Reading, Thing};
@@ -90,6 +91,14 @@ impl FluidContainerComponent {
 }
 
 impl InFluid for FluidContainerComponent {
+    fn limits(&self) -> Vec<Limit> {
+        vec![
+            ("capacity_litres", self.capacity_litres, 0.0, MOST_LITRES),
+            ("start_litres", self.start_litres, 0.0, MOST_LITRES),
+            ("mouth_radius", self.mouth_radius, 0.0, 50.0),
+        ]
+    }
+
     fn thing(&self, scene: &mut Scene<'_>) -> Result<Thing, Not> {
         Ok(Thing::Container {
             owner: scene.owner,

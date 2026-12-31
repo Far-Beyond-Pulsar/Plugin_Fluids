@@ -4,6 +4,7 @@ use engine_backend::scene::class_spec::ActorTable;
 use engine_backend::scene::game_hooks::{AssetChangedRegistration, BeforeSaveRegistration, LevelEndRegistration};
 use engine_backend::scene::{ClassSpec, ComponentsBuilder};
 use fluids_component::at_rest::BodiesAtRest;
+use fluids_component::findings::FluidFindings;
 use fluids_component::fluids::{FluidFile, file};
 use fluids_component::{
     FluidBodyComponent, FluidContainerComponent, FluidFireComponent, FluidPortComponent, FluidSensorComponent,
@@ -71,6 +72,13 @@ pub(crate) fn build(p: &mut pulsar_plugins::PluginBuilder) {
         origin: p.origin(),
         name: BodiesAtRest::NAME,
         install: |scene| scene.register_subsystem(BodiesAtRest::default()),
+    });
+
+    // The Problems panel says what no fluid world can go by.
+    p.add(SceneSubsystemRegistration {
+        origin: p.origin(),
+        name: FluidFindings::NAME,
+        install: |scene| scene.register_subsystem(FluidFindings::default()),
     });
 
     // What floats or swims asks where the fluid is, how deep and how it flows.
