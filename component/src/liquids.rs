@@ -76,23 +76,25 @@ fn wet(object: Entity, sample: &Sample, spot: Spot, world: &FluidWorld, globes: 
 struct Live {
     object: Entity,
     shared: Arc<Shared>,
+    /// Where the planets were when it was asked for. Points are told in the
+    /// world, and what reads them on another thread has them as it was then.
+    globes: Arc<Globes>,
 }
 
 impl LiveLiquid for Live {
     fn is_near(&self, p: DVec3, reach: f64) -> bool {
-        let globes = self.shared.globes();
         // A point is somewhere too.
         self.shared
-            .squares(|squares| squares.is_near(p, reach.max(0.01), &globes))
+            .squares(|squares| squares.is_near(p, reach.max(0.01), &self.globes))
     }
 
     fn read(&self, points: &[DVec3], out: &mut [Option<Wet>]) {
-        let globes = self.shared.globes();
+        let globes = &self.globes;
         self.shared.look(|world| {
             for (&p, out) in points.iter().zip(out) {
                 let spot = globes.spot(p);
                 let sample = world.sample(spot);
-                if let Some(wet) = sample.and_then(|sample| wet(self.object, &sample, spot, world, &globes)) {
+                if let Some(wet) = sample.and_then(|sample| wet(self.object, &sample, spot, world, globes)) {
                     *out = Some(wet);
                 }
             }
@@ -118,6 +120,7 @@ pub fn liquids(world: &World, liquids: &mut Liquids) {
         liquids.live.push(Arc::new(Live {
             object: world.get::<ComponentOwner>(on).map_or(on, ComponentOwner::entity),
             shared: link.shared().clone(),
+            globes: link.shared().globes(),
         }));
     }
 }
