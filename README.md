@@ -1,22 +1,22 @@
-# Plugin_Fluids
+# Fluids
 
 Water, lava and other liquids that flow over whatever ground a level has, smoke and other gases that fill its
 rooms, and the fires between the two: one fluid world and the gameplay components. The clouds of the sky are water
 of the same accounts (`pulsar_air`).
 
-`pulsar.fluids` ("Fluids") is a plugin of
-[Pulsar-Native](https://github.com/Far-Beyond-Pulsar/Pulsar-Native), the engine and editor that renders with
-[Helio](https://github.com/Far-Beyond-Pulsar/Helio). Pulsar-Native vendors this repository as a git submodule
-at `plugins/vendor/fluids`.
-[How Pulsar fits together](https://github.com/Far-Beyond-Pulsar/Pulsar-Native/blob/main/ARCHITECTURE.md) explains the engine, the renderer and the plugins on one page.
+## Getting started
 
-## Design
+The [fluids guide](https://pulsarnative.com/docs/guides/game-dev/fluids) walks through it.
 
-Every fluid is a rest shape plus the difference from it. A pond nobody touched
-is a level and an amount, and costs nothing. Where a player digs, pours or
-pumps, the world makes tiles of columns that flow, and folds them back when
-they settle. Every interaction is one operation, `World::transfer`: move an
-exact amount between two ends and return what really moved.
+1. Open your project in the Pulsar editor.
+2. In the level editor's Create menu, add a **Pond**, **Fluid Spring**, **Fluid Drain** or **Fluid Fire**.
+3. Play the level and dig, pour or pump to see it flow.
+
+## What you need
+
+- [Pulsar-Native](https://github.com/Far-Beyond-Pulsar/Pulsar-Native). The plugin comes with its source (`plugins/vendor/fluids`), so there is nothing else to download. It is on by default. To turn it off for a project, add `"pulsar.fluids" = false` under `[plugins]` in the project's `Pulsar.toml`.
+- Ground to hold the fluid: voxel terrain or fixed physics colliders.
+- Optional: the water plugin draws the surface (without it the fluid is there but unseen), the fog plugin draws smoke and flames, and the lights plugin lights walls with them.
 
 ## Components
 
@@ -175,16 +175,6 @@ Not in it: the flow a sensor reads is without the planet's own motion; columns
 near an edge of the cube they are laid out on are up to 1.4 times narrower, and a
 flood that starts there runs up to an eighth less far.
 
-## Running beside the game
-
-A play session has one fluid world while any fluid component or sea is in play, on a
-thread of its own at 30 steps a second. The game thread hands over what changed
-each frame and never waits for a step, except when a script moves fluid: that
-waits for the step or the picture under way, at most. A body in fluid or right over it
-waits for the step, on the physics thread, and never for the picture; one with no fluid
-under it is told so without waiting. The next level starts without this
-one's water; a container that outlives the level keeps what it holds.
-
 ## Saving it
 
 What is not as the level made it is saved with the game, kept by a server that
@@ -275,7 +265,33 @@ in the simulation changes.
 While a level is edited nothing is simulated: every body is shown at rest, flat over
 its whole box, and the ground hides what lies under it (`fluids_component::at_rest`).
 
-## State
+## License
+
+MPL-2.0, as the rest of Pulsar (`LICENSE`).
+
+## For developers
+
+Pulsar-Native vendors this repository as a git submodule at `plugins/vendor/fluids`. It builds only inside a Pulsar-Native checkout. [How Pulsar fits together](https://github.com/Far-Beyond-Pulsar/Pulsar-Native/blob/main/ARCHITECTURE.md) explains the engine, the renderer and the plugins on one page. The [developer page](https://pulsarnative.com/docs/engine-dev/gameplay/fluids) says how the plugin works.
+
+### Design
+
+Every fluid is a rest shape plus the difference from it. A pond nobody touched
+is a level and an amount, and costs nothing. Where a player digs, pours or
+pumps, the world makes tiles of columns that flow, and folds them back when
+they settle. Every interaction is one operation, `World::transfer`: move an
+exact amount between two ends and return what really moved.
+
+### Running beside the game
+
+A play session has one fluid world while any fluid component or sea is in play, on a
+thread of its own at 30 steps a second. The game thread hands over what changed
+each frame and never waits for a step, except when a script moves fluid: that
+waits for the step or the picture under way, at most. A body in fluid or right over it
+waits for the step, on the physics thread, and never for the picture; one with no fluid
+under it is told so without waiting. The next level starts without this
+one's water; a container that outlives the level keeps what it holds.
+
+### State
 
 Phase F1 (pond and bucket) is built and was tried in the editor on an RTX 3060, in a
 mesh and in a voxel level. Phase F2 (looks right) is built. Phase F3 (whole world) is built: fluids are
@@ -283,18 +299,7 @@ saved with a game, players see the server's, and planets, seas and lakes have th
 is built: one wind, and clouds that are collected, made and rained out. Phase F5 (gas and fire) is built.
 Phase F6 (a game's own) is built: its fluids, the rules of a level and the events.
 
-How to use it, and how it works, is on the website: the
-[guide](https://pulsarnative.com/docs/guides/game-dev/fluids) and the
-[developer page](https://pulsarnative.com/docs/engine-dev/gameplay/fluids).
-
-| Crate | Path | What |
-|---|---|---|
-| `fluids_plugin` | `.` | The root: the descriptor and everything the plugin registers |
-| `fluids_component` | `component/` | The components, the session and its thread, the ground, the surface to draw, the events |
-| `fluids_editor` | `editor/` | The editor of `.fluid` files |
-| `fluids_sim` | `sim/` | The fluid world: ponds at rest, gas in rooms, fire, flow over any ground with caves, digging, soaking, buckets, pumps, springs, mixtures. No dependency, no GPU. `sim/KERNEL.md` |
-
-## Build and test
+### Build and test
 
 From the root of Pulsar-Native:
 
@@ -310,7 +315,3 @@ cargo test -p installed_plugins --test fluids_online   a server and its players,
 cargo test -p installed_plugins --test fluids_own      a game's own fluid, from its file to its package
 cargo test -p installed_plugins --test fluids_render   the picture, on any GPU
 ```
-
-## License
-
-MPL-2.0, as the rest of Pulsar (`LICENSE`).
