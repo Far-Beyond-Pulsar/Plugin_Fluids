@@ -3,14 +3,12 @@
 //! Blueprint. It is a unit test because an integration test links only the
 //! registrations it happens to touch.
 //!
-//! After a change on purpose: `PULSAR_UPDATE_SNAPSHOT=1 cargo test -p
-//! fluids_plugin golden`, and review the file's diff.
+//! After a change on purpose: `cargo insta review` (or `INSTA_UPDATE=always
+//! cargo test -p fluids_plugin golden`), and review the file's diff.
 
 use std::collections::BTreeSet;
 
 use pulsar_world_registry::{WorldComponentRegistration, find_overloaded_methods, metadata_snapshot_json};
-
-const SNAPSHOT: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/expected_registry_snapshot.json");
 
 /// The checked-in file is this crate's, not the project's.
 #[test]
@@ -26,13 +24,14 @@ fn scripts_see_what_they_did() {
         .as_array_mut()
         .expect("the snapshot lists classes")
         .retain(|class| class["name"].as_str().is_some_and(|name| own.contains(name)));
-    if std::env::var_os("PULSAR_UPDATE_SNAPSHOT").is_some() {
-        let text = serde_json::to_string_pretty(&now).expect("it is JSON") + "\n";
-        std::fs::write(SNAPSHOT, text).expect("the file is written");
-    }
-    let expected = std::fs::read_to_string(SNAPSHOT).expect("the file is checked in");
-    let expected: serde_json::Value = serde_json::from_str(&expected).expect("it is JSON");
-    assert_eq!(now, expected);
+    // Maps are sorted: whether `serde_json` keeps their order depends on the build.
+    insta::with_settings!({
+        snapshot_path => "../tests/snapshots",
+        prepend_module_to_snapshot => false,
+        sort_maps => true,
+    }, {
+        insta::assert_json_snapshot!("registry_snapshot", now);
+    });
 }
 
 #[test]
