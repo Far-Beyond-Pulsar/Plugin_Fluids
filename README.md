@@ -265,10 +265,6 @@ in the simulation changes.
 While a level is edited nothing is simulated: every body is shown at rest, flat over
 its whole box, and the ground hides what lies under it (`fluids_component::at_rest`).
 
-## License
-
-MPL-2.0, as the rest of Pulsar (`LICENSE`).
-
 ## For developers
 
 Pulsar-Native vendors this repository as a git submodule at `plugins/vendor/fluids`. It builds only inside a Pulsar-Native checkout. [How Pulsar fits together](https://github.com/Far-Beyond-Pulsar/Pulsar-Native/blob/main/ARCHITECTURE.md) explains the engine, the renderer and the plugins on one page. The [developer page](https://pulsarnative.com/docs/engine-dev/gameplay/fluids) says how the plugin works.
@@ -315,3 +311,7 @@ cargo test -p installed_plugins --test fluids_online   a server and its players,
 cargo test -p installed_plugins --test fluids_own      a game's own fluid, from its file to its package
 cargo test -p installed_plugins --test fluids_render   the picture, on any GPU
 ```
+
+## License
+
+MPL-2.0, as the rest of Pulsar (`LICENSE`).
