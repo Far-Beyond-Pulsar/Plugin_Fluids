@@ -89,7 +89,7 @@ pub(crate) struct Ids {
 impl Ids {
     pub fn on(hub: &EventHub) -> Self {
         let register = |event: Told| {
-            hub.register(event.descriptor(), EventCategory::Physics)
+            hub.register(event.descriptor(), EventCategory::Simulation)
                 .inspect_err(|error| tracing::warn!(?event, %error, "fluid event could not be registered"))
                 .ok()
         };
