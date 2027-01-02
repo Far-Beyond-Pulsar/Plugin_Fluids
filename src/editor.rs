@@ -201,7 +201,7 @@ mod tests {
             .filter(|field| field.section == "Fluids")
             .collect();
         let default = |field: &&WorldSettingField| Some((field.key, field.default_value()?));
-        let defaults: Vec<_> = fields.iter().filter_map(|field| default(field)).collect();
+        let defaults: Vec<_> = fields.iter().filter_map(default).collect();
         assert_eq!(rules(defaults.iter().copied()), Rules::default());
         // Every preset sets every rule, and the first is what a level has.
         for preset in PRESETS {
