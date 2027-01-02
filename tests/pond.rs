@@ -415,7 +415,7 @@ fn a_sensor_tells_when_it_goes_under_and_surfaces() {
         .map(|event| {
             let id = level
                 .hub
-                .register(event.descriptor(), pulsar_events::EventCategory::Physics)
+                .register(event.descriptor(), pulsar_events::EventCategory::Simulation)
                 .unwrap();
             let told = told.clone();
             level.hub.bus().subscribe_dyn(
@@ -464,7 +464,7 @@ fn a_sensor_tells_which_gas_comes_and_goes() {
         .map(|event| {
             let id = level
                 .hub
-                .register(event.descriptor(), pulsar_events::EventCategory::Physics)
+                .register(event.descriptor(), pulsar_events::EventCategory::Simulation)
                 .unwrap();
             let told = told.clone();
             level.hub.bus().subscribe_dyn(
@@ -961,7 +961,7 @@ fn told_of(level: &Level, container: Entity) -> (Arc<Mutex<Vec<String>>>, impl S
         .map(|event| {
             let id = level
                 .hub
-                .register(event.descriptor(), pulsar_events::EventCategory::Physics)
+                .register(event.descriptor(), pulsar_events::EventCategory::Simulation)
                 .unwrap();
             let told = told.clone();
             level.hub.bus().subscribe_dyn(
