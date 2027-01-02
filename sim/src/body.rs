@@ -133,6 +133,10 @@ impl Rest {
         if rest.step < 1 || rest.lowest < -HEIGHT_LIMIT || highest > i64::from(HEIGHT_LIMIT) + 255 {
             return None;
         }
+        #[expect(
+            clippy::needless_collect,
+            reason = "the loop writes to what the columns are read from"
+        )]
         for (j, i) in rest.columns().collect::<Vec<_>>() {
             rest.floors[j][i] = from.byte()?;
         }

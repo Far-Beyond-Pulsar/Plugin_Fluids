@@ -334,6 +334,7 @@ impl World {
             self.let_go(id, left.clone());
             left.into_iter().for_each(|key| self.forget_look(key));
         }
+        #[expect(clippy::needless_collect, reason = "forgetting a tile changes all of `self`")]
         let dry: Vec<TileKey> = self.seas.dry.iter().copied().filter(self.reads(area)).collect();
         dry.into_iter().for_each(|key| self.forget_look(key));
         let meets = self.grid.may_meet(area, 1);
