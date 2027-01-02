@@ -6,6 +6,8 @@
 //! After a change on purpose: `PULSAR_UPDATE_SNAPSHOT=1 cargo test -p
 //! fluids_plugin golden`, and review the file's diff.
 
+#![cfg_attr(test, expect(clippy::disallowed_methods))]
+
 use std::collections::BTreeSet;
 
 use pulsar_world_registry::{WorldComponentRegistration, find_overloaded_methods, metadata_snapshot_json};
