@@ -5,6 +5,10 @@ edition = "2024"
 publish = false
 description = "Fluids (pulsar.fluids): the editor of a game's own fluids (`.fluid`) and the level editor's fluid tools. The plugin's root registers them behind `editor`"
 
+[package.metadata.cargo-shear]
+# Named only by what the macros expand to.
+ignored = ["serde"]
+
 [dependencies]
 fluids_component = { workspace = true, features = ["editor"] }
 engine_class_derive = { workspace = true }
