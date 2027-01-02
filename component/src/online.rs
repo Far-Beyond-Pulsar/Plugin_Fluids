@@ -782,6 +782,10 @@ impl Follower {
         });
         self.put(world, ground, squares);
 
+        #[expect(
+            clippy::needless_collect,
+            reason = "the loop changes the world the bodies are read from"
+        )]
         for id in world.bodies().collect::<Vec<_>>() {
             let should = self.bodies.get(&id).cloned().or_else(|| {
                 // One that was found here is gone when its squares are.

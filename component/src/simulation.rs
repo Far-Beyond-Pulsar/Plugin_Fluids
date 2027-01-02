@@ -718,6 +718,10 @@ impl Simulation {
         }
         let globes = self.ground.globes();
         let balls = self.world.balls().map(|(id, _)| id);
+        #[expect(
+            clippy::needless_collect,
+            reason = "the loop removes from the world the balls are read from"
+        )]
         for id in balls.filter(|id| globes.get(*id).is_none()).collect::<Vec<_>>() {
             self.world.remove_ball(id);
         }
