@@ -1,0 +1,840 @@
+---
+source: plugins/vendor/fluids/src/golden_metadata.rs
+expression: now
+---
+{
+  "classes": [
+    {
+      "methods": [
+        {
+          "category": "Fluid",
+          "display_name": "Get Depth",
+          "flags": {
+            "deterministic": false,
+            "side_effect_free": true
+          },
+          "name": "get_depth",
+          "params": [],
+          "return_type": "f32"
+        },
+        {
+          "category": "Fluid",
+          "display_name": "Get Enabled",
+          "flags": {
+            "deterministic": false,
+            "side_effect_free": true
+          },
+          "name": "get_enabled",
+          "params": [],
+          "return_type": "bool"
+        },
+        {
+          "category": "Fluid",
+          "display_name": "Get Endless",
+          "flags": {
+            "deterministic": false,
+            "side_effect_free": true
+          },
+          "name": "get_endless",
+          "params": [],
+          "return_type": "bool"
+        },
+        {
+          "category": "Fluid",
+          "display_name": "Get Fluid",
+          "flags": {
+            "deterministic": false,
+            "side_effect_free": true
+          },
+          "name": "get_fluid",
+          "params": [],
+          "return_type": "FluidName"
+        },
+        {
+          "category": "Fluid",
+          "display_name": "Get Size",
+          "flags": {
+            "deterministic": false,
+            "side_effect_free": true
+          },
+          "name": "get_size",
+          "params": [],
+          "return_type": "[f32; 2]"
+        },
+        {
+          "category": "Fluid",
+          "display_name": "Set Depth",
+          "flags": {
+            "deterministic": false,
+            "side_effect_free": false
+          },
+          "name": "set_depth",
+          "params": [
+            {
+              "name": "value",
+              "type": "f32"
+            }
+          ],
+          "return_type": null
+        },
+        {
+          "category": "Fluid",
+          "display_name": "Set Enabled",
+          "flags": {
+            "deterministic": false,
+            "side_effect_free": false
+          },
+          "name": "set_enabled",
+          "params": [
+            {
+              "name": "value",
+              "type": "bool"
+            }
+          ],
+          "return_type": null
+        },
+        {
+          "category": "Fluid",
+          "display_name": "Set Endless",
+          "flags": {
+            "deterministic": false,
+            "side_effect_free": false
+          },
+          "name": "set_endless",
+          "params": [
+            {
+              "name": "value",
+              "type": "bool"
+            }
+          ],
+          "return_type": null
+        },
+        {
+          "category": "Fluid",
+          "display_name": "Set Fluid",
+          "flags": {
+            "deterministic": false,
+            "side_effect_free": false
+          },
+          "name": "set_fluid",
+          "params": [
+            {
+              "name": "value",
+              "type": "FluidName"
+            }
+          ],
+          "return_type": null
+        },
+        {
+          "category": "Fluid",
+          "display_name": "Set Size",
+          "flags": {
+            "deterministic": false,
+            "side_effect_free": false
+          },
+          "name": "set_size",
+          "params": [
+            {
+              "name": "value",
+              "type": "[f32; 2]"
+            }
+          ],
+          "return_type": null
+        }
+      ],
+      "name": "FluidBodyComponent",
+      "properties": [
+        {
+          "category": "Fluid",
+          "display_name": "Depth",
+          "name": "depth",
+          "type": "f32"
+        },
+        {
+          "category": "Fluid",
+          "display_name": "Enabled",
+          "name": "enabled",
+          "type": "bool"
+        },
+        {
+          "category": "Fluid",
+          "display_name": "Endless",
+          "name": "endless",
+          "type": "bool"
+        },
+        {
+          "category": "Fluid",
+          "display_name": "Fluid",
+          "name": "fluid",
+          "type": "FluidName"
+        },
+        {
+          "category": "Fluid",
+          "display_name": "Size",
+          "name": "size",
+          "type": "[f32; 2]"
+        }
+      ]
+    },
+    {
+      "methods": [
+        {
+          "category": "Container",
+          "display_name": "Get Capacity_litres",
+          "flags": {
+            "deterministic": false,
+            "side_effect_free": true
+          },
+          "name": "get_capacity_litres",
+          "params": [],
+          "return_type": "f32"
+        },
+        {
+          "category": "Container",
+          "display_name": "Get Enabled",
+          "flags": {
+            "deterministic": false,
+            "side_effect_free": true
+          },
+          "name": "get_enabled",
+          "params": [],
+          "return_type": "bool"
+        },
+        {
+          "category": "Container",
+          "display_name": "Get Fluid",
+          "flags": {
+            "deterministic": false,
+            "side_effect_free": true
+          },
+          "name": "get_fluid",
+          "params": [],
+          "return_type": "FluidName"
+        },
+        {
+          "category": "Container",
+          "display_name": "Get Mouth_radius",
+          "flags": {
+            "deterministic": false,
+            "side_effect_free": true
+          },
+          "name": "get_mouth_radius",
+          "params": [],
+          "return_type": "f32"
+        },
+        {
+          "category": "Container",
+          "display_name": "Get Start_litres",
+          "flags": {
+            "deterministic": false,
+            "side_effect_free": true
+          },
+          "name": "get_start_litres",
+          "params": [],
+          "return_type": "f32"
+        },
+        {
+          "category": "Container",
+          "display_name": "Get Takes",
+          "flags": {
+            "deterministic": false,
+            "side_effect_free": true
+          },
+          "name": "get_takes",
+          "params": [],
+          "return_type": "String"
+        },
+        {
+          "category": "Container",
+          "display_name": "Set Capacity_litres",
+          "flags": {
+            "deterministic": false,
+            "side_effect_free": false
+          },
+          "name": "set_capacity_litres",
+          "params": [
+            {
+              "name": "value",
+              "type": "f32"
+            }
+          ],
+          "return_type": null
+        },
+        {
+          "category": "Container",
+          "display_name": "Set Enabled",
+          "flags": {
+            "deterministic": false,
+            "side_effect_free": false
+          },
+          "name": "set_enabled",
+          "params": [
+            {
+              "name": "value",
+              "type": "bool"
+            }
+          ],
+          "return_type": null
+        },
+        {
+          "category": "Container",
+          "display_name": "Set Fluid",
+          "flags": {
+            "deterministic": false,
+            "side_effect_free": false
+          },
+          "name": "set_fluid",
+          "params": [
+            {
+              "name": "value",
+              "type": "FluidName"
+            }
+          ],
+          "return_type": null
+        },
+        {
+          "category": "Container",
+          "display_name": "Set Mouth_radius",
+          "flags": {
+            "deterministic": false,
+            "side_effect_free": false
+          },
+          "name": "set_mouth_radius",
+          "params": [
+            {
+              "name": "value",
+              "type": "f32"
+            }
+          ],
+          "return_type": null
+        },
+        {
+          "category": "Container",
+          "display_name": "Set Start_litres",
+          "flags": {
+            "deterministic": false,
+            "side_effect_free": false
+          },
+          "name": "set_start_litres",
+          "params": [
+            {
+              "name": "value",
+              "type": "f32"
+            }
+          ],
+          "return_type": null
+        },
+        {
+          "category": "Container",
+          "display_name": "Set Takes",
+          "flags": {
+            "deterministic": false,
+            "side_effect_free": false
+          },
+          "name": "set_takes",
+          "params": [
+            {
+              "name": "value",
+              "type": "String"
+            }
+          ],
+          "return_type": null
+        }
+      ],
+      "name": "FluidContainerComponent",
+      "properties": [
+        {
+          "category": "Container",
+          "display_name": "Capacity Litres",
+          "name": "capacity_litres",
+          "type": "f32"
+        },
+        {
+          "category": "Container",
+          "display_name": "Enabled",
+          "name": "enabled",
+          "type": "bool"
+        },
+        {
+          "category": "Container",
+          "display_name": "Fluid",
+          "name": "fluid",
+          "type": "FluidName"
+        },
+        {
+          "category": "Container",
+          "display_name": "Mouth Radius",
+          "name": "mouth_radius",
+          "type": "f32"
+        },
+        {
+          "category": "Container",
+          "display_name": "Start Litres",
+          "name": "start_litres",
+          "type": "f32"
+        },
+        {
+          "category": "Container",
+          "display_name": "Takes",
+          "name": "takes",
+          "type": "String"
+        }
+      ]
+    },
+    {
+      "methods": [
+        {
+          "category": "Fire",
+          "display_name": "Get Burning",
+          "flags": {
+            "deterministic": false,
+            "side_effect_free": true
+          },
+          "name": "get_burning",
+          "params": [],
+          "return_type": "bool"
+        },
+        {
+          "category": "Fire",
+          "display_name": "Get Enabled",
+          "flags": {
+            "deterministic": false,
+            "side_effect_free": true
+          },
+          "name": "get_enabled",
+          "params": [],
+          "return_type": "bool"
+        },
+        {
+          "category": "Fire",
+          "display_name": "Get Radius",
+          "flags": {
+            "deterministic": false,
+            "side_effect_free": true
+          },
+          "name": "get_radius",
+          "params": [],
+          "return_type": "f32"
+        },
+        {
+          "category": "Fire",
+          "display_name": "Set Burning",
+          "flags": {
+            "deterministic": false,
+            "side_effect_free": false
+          },
+          "name": "set_burning",
+          "params": [
+            {
+              "name": "value",
+              "type": "bool"
+            }
+          ],
+          "return_type": null
+        },
+        {
+          "category": "Fire",
+          "display_name": "Set Enabled",
+          "flags": {
+            "deterministic": false,
+            "side_effect_free": false
+          },
+          "name": "set_enabled",
+          "params": [
+            {
+              "name": "value",
+              "type": "bool"
+            }
+          ],
+          "return_type": null
+        },
+        {
+          "category": "Fire",
+          "display_name": "Set Radius",
+          "flags": {
+            "deterministic": false,
+            "side_effect_free": false
+          },
+          "name": "set_radius",
+          "params": [
+            {
+              "name": "value",
+              "type": "f32"
+            }
+          ],
+          "return_type": null
+        }
+      ],
+      "name": "FluidFireComponent",
+      "properties": [
+        {
+          "category": "Fire",
+          "display_name": "Burning",
+          "name": "burning",
+          "type": "bool"
+        },
+        {
+          "category": "Fire",
+          "display_name": "Enabled",
+          "name": "enabled",
+          "type": "bool"
+        },
+        {
+          "category": "Fire",
+          "display_name": "Radius",
+          "name": "radius",
+          "type": "f32"
+        }
+      ]
+    },
+    {
+      "methods": [
+        {
+          "category": "Port",
+          "display_name": "Get Catchment_m2",
+          "flags": {
+            "deterministic": false,
+            "side_effect_free": true
+          },
+          "name": "get_catchment_m2",
+          "params": [],
+          "return_type": "f32"
+        },
+        {
+          "category": "Port",
+          "display_name": "Get Enabled",
+          "flags": {
+            "deterministic": false,
+            "side_effect_free": true
+          },
+          "name": "get_enabled",
+          "params": [],
+          "return_type": "bool"
+        },
+        {
+          "category": "Port",
+          "display_name": "Get Fluid",
+          "flags": {
+            "deterministic": false,
+            "side_effect_free": true
+          },
+          "name": "get_fluid",
+          "params": [],
+          "return_type": "FluidName"
+        },
+        {
+          "category": "Port",
+          "display_name": "Get Kind",
+          "flags": {
+            "deterministic": false,
+            "side_effect_free": true
+          },
+          "name": "get_kind",
+          "params": [],
+          "return_type": "FluidPortKind"
+        },
+        {
+          "category": "Port",
+          "display_name": "Get Litres_per_second",
+          "flags": {
+            "deterministic": false,
+            "side_effect_free": true
+          },
+          "name": "get_litres_per_second",
+          "params": [],
+          "return_type": "f32"
+        },
+        {
+          "category": "Port",
+          "display_name": "Get Radius",
+          "flags": {
+            "deterministic": false,
+            "side_effect_free": true
+          },
+          "name": "get_radius",
+          "params": [],
+          "return_type": "f32"
+        },
+        {
+          "category": "Port",
+          "display_name": "Get Target",
+          "flags": {
+            "deterministic": false,
+            "side_effect_free": true
+          },
+          "name": "get_target",
+          "params": [],
+          "return_type": "String"
+        },
+        {
+          "category": "Port",
+          "display_name": "Set Catchment_m2",
+          "flags": {
+            "deterministic": false,
+            "side_effect_free": false
+          },
+          "name": "set_catchment_m2",
+          "params": [
+            {
+              "name": "value",
+              "type": "f32"
+            }
+          ],
+          "return_type": null
+        },
+        {
+          "category": "Port",
+          "display_name": "Set Enabled",
+          "flags": {
+            "deterministic": false,
+            "side_effect_free": false
+          },
+          "name": "set_enabled",
+          "params": [
+            {
+              "name": "value",
+              "type": "bool"
+            }
+          ],
+          "return_type": null
+        },
+        {
+          "category": "Port",
+          "display_name": "Set Fluid",
+          "flags": {
+            "deterministic": false,
+            "side_effect_free": false
+          },
+          "name": "set_fluid",
+          "params": [
+            {
+              "name": "value",
+              "type": "FluidName"
+            }
+          ],
+          "return_type": null
+        },
+        {
+          "category": "Port",
+          "display_name": "Set Kind",
+          "flags": {
+            "deterministic": false,
+            "side_effect_free": false
+          },
+          "name": "set_kind",
+          "params": [
+            {
+              "name": "value",
+              "type": "FluidPortKind"
+            }
+          ],
+          "return_type": null
+        },
+        {
+          "category": "Port",
+          "display_name": "Set Litres_per_second",
+          "flags": {
+            "deterministic": false,
+            "side_effect_free": false
+          },
+          "name": "set_litres_per_second",
+          "params": [
+            {
+              "name": "value",
+              "type": "f32"
+            }
+          ],
+          "return_type": null
+        },
+        {
+          "category": "Port",
+          "display_name": "Set Radius",
+          "flags": {
+            "deterministic": false,
+            "side_effect_free": false
+          },
+          "name": "set_radius",
+          "params": [
+            {
+              "name": "value",
+              "type": "f32"
+            }
+          ],
+          "return_type": null
+        },
+        {
+          "category": "Port",
+          "display_name": "Set Target",
+          "flags": {
+            "deterministic": false,
+            "side_effect_free": false
+          },
+          "name": "set_target",
+          "params": [
+            {
+              "name": "value",
+              "type": "String"
+            }
+          ],
+          "return_type": null
+        }
+      ],
+      "name": "FluidPortComponent",
+      "properties": [
+        {
+          "category": "Port",
+          "display_name": "Catchment M2",
+          "name": "catchment_m2",
+          "type": "f32"
+        },
+        {
+          "category": "Port",
+          "display_name": "Enabled",
+          "name": "enabled",
+          "type": "bool"
+        },
+        {
+          "category": "Port",
+          "display_name": "Fluid",
+          "name": "fluid",
+          "type": "FluidName"
+        },
+        {
+          "category": "Port",
+          "display_name": "Kind",
+          "name": "kind",
+          "type": "FluidPortKind"
+        },
+        {
+          "category": "Port",
+          "display_name": "Litres Per Second",
+          "name": "litres_per_second",
+          "type": "f32"
+        },
+        {
+          "category": "Port",
+          "display_name": "Radius",
+          "name": "radius",
+          "type": "f32"
+        },
+        {
+          "category": "Port",
+          "display_name": "Target",
+          "name": "target",
+          "type": "String"
+        }
+      ]
+    },
+    {
+      "methods": [
+        {
+          "category": "Sensor",
+          "display_name": "Get Enabled",
+          "flags": {
+            "deterministic": false,
+            "side_effect_free": true
+          },
+          "name": "get_enabled",
+          "params": [],
+          "return_type": "bool"
+        },
+        {
+          "category": "Sensor",
+          "display_name": "Get Gas_from",
+          "flags": {
+            "deterministic": false,
+            "side_effect_free": true
+          },
+          "name": "get_gas_from",
+          "params": [],
+          "return_type": "f32"
+        },
+        {
+          "category": "Sensor",
+          "display_name": "Get Offset",
+          "flags": {
+            "deterministic": false,
+            "side_effect_free": true
+          },
+          "name": "get_offset",
+          "params": [],
+          "return_type": "[f32; 3]"
+        },
+        {
+          "category": "Sensor",
+          "display_name": "Set Enabled",
+          "flags": {
+            "deterministic": false,
+            "side_effect_free": false
+          },
+          "name": "set_enabled",
+          "params": [
+            {
+              "name": "value",
+              "type": "bool"
+            }
+          ],
+          "return_type": null
+        },
+        {
+          "category": "Sensor",
+          "display_name": "Set Gas_from",
+          "flags": {
+            "deterministic": false,
+            "side_effect_free": false
+          },
+          "name": "set_gas_from",
+          "params": [
+            {
+              "name": "value",
+              "type": "f32"
+            }
+          ],
+          "return_type": null
+        },
+        {
+          "category": "Sensor",
+          "display_name": "Set Offset",
+          "flags": {
+            "deterministic": false,
+            "side_effect_free": false
+          },
+          "name": "set_offset",
+          "params": [
+            {
+              "name": "value",
+              "type": "[f32; 3]"
+            }
+          ],
+          "return_type": null
+        }
+      ],
+      "name": "FluidSensorComponent",
+      "properties": [
+        {
+          "category": "Sensor",
+          "display_name": "Enabled",
+          "name": "enabled",
+          "type": "bool"
+        },
+        {
+          "category": "Sensor",
+          "display_name": "Gas From",
+          "name": "gas_from",
+          "type": "f32"
+        },
+        {
+          "category": "Sensor",
+          "display_name": "Offset",
+          "name": "offset",
+          "type": "[f32; 3]"
+        }
+      ]
+    },
+    {
+      "methods": [],
+      "name": "FluidStateComponent",
+      "properties": []
+    }
+  ]
+}

@@ -33,6 +33,7 @@ pulsar_liquids = { workspace = true }
 inventory = { workspace = true }
 
 [dev-dependencies]
+insta = { workspace = true, features = ["json"] }
 pulsar_air = { workspace = true }
 helio-water-api = { workspace = true }
 pulsar_component_lifecycle = { workspace = true }
